@@ -23,7 +23,7 @@ Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run.
 
 ## Profile local and downstream KSP work
 
-Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module runs or restores KSP. It also rejects downstream KSP steps for the common-utils edit. It leaves import edits and the combined case out of that assertion. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
+Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module or any downstream module runs or restores KSP for a body edit or the single alias edit. Wildcards and the combined case can still require KSP. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
 
 ## Profile Metro edits and undo
 
@@ -31,9 +31,15 @@ Use the same setup and append `--metro` to the profiler command for a longer war
 
 The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
 
-### Local KSP reuse and cumulative savings
+### Downstream KSP after a DuckChat edit
 
-One paired run compared `438a8a0` on main with the updated PR. The same strict DuckDuckGo import, signing identity, JDK 21, three threads, 6 GiB heap and disabled action cache were used for both release binaries. Each used a fresh output directory, an initial build and a no-op before the timed edits. The table gives wall seconds and counts KSP steps on the edit, including restorations.
+The `PdfPageContextResolver` edit changed one string in one class. Kotlin's member snapshot stayed identical. The class index changed because it includes string references. The module also contained 1,422 local or anonymous classes without an exported shape. Rejecting all of those rows prevented reuse even though every one stayed identical. The dependency check now requires exact equality for those rows and compares the exported declarations for the rest.
+
+A focused replay verified that neither the edit nor its undo scheduled app KSP. The signed APK, generated files, schemas and normalized lookup rows matched `6b3cd42` at each step. DuckChat still needs the whole Kotlin compilation for generated delegation on the forward edit.
+
+### Earlier local KSP measurements
+
+One paired run compared `438a8a0` on main with `6b3cd42` on the PR. The same strict DuckDuckGo import, signing identity, JDK 21, three threads, 6 GiB heap and disabled action cache were used for both release binaries. Each used a fresh output directory, an initial build and a no-op before the timed edits. The table gives wall seconds and counts KSP steps on the edit, including restorations.
 
 | Edit | Main | PR | Undo on main | Undo on PR | KSP steps on main | KSP steps on PR |
 |---|---:|---:|---:|---:|---:|---:|

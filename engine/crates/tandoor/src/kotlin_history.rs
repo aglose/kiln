@@ -3,12 +3,12 @@
 //! incremental caches and lookup tracker must go back with the class files.
 use crate::{
     engine::{hash, Rec, Res},
-    files::{put, remove},
+    files::{put, remove, write},
     worker::Msg,
 };
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs, io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,10 +32,16 @@ pub struct History {
     recent: VecDeque<ResultFiles>,
 }
 
+struct StoredFile {
+    digest: blake3::Hash,
+    bytes: Vec<u8>,
+}
+
 struct ResultFiles {
+    at: PathBuf,
     key: String,
     size: u64,
-    files: BTreeMap<PathBuf, Arc<Vec<u8>>>,
+    files: BTreeMap<PathBuf, Arc<StoredFile>>,
     compressed: bool,
     source: Option<edit::Source>,
     warnings: Vec<String>,
@@ -87,11 +93,11 @@ fn visit(
 }
 
 impl ResultFiles {
-    fn read<'a>(
+    fn read(
         at: &Path,
         key: String,
         incremental: bool,
-        reserve: impl FnOnce(u64) -> Option<&'a Self>,
+        previous: Option<&Self>,
     ) -> io::Result<Self> {
         let mut paths = vec![];
         let cap = if incremental { MAX_INPUT } else { LIMIT };
@@ -116,36 +122,40 @@ impl ResultFiles {
         }
         // Check the size before reading any contents. A large application that
         // exceeds the limit should not pay for a partial copy on every edit.
-        // Charge the full size even for shared bytes. Evicting an older
-        // result must never leave the new result undercounted.
-        let input = cap - left;
-        let compressed = input > LIMIT;
-        let previous = reserve(input.min(LIMIT)).filter(|old| old.compressed == compressed);
+        // Compress sizeable library caches too. Otherwise a single delegated
+        // library can displace the app's undo entry despite little changing.
+        let compressed = incremental && cap - left > LIMIT / 4;
+        let previous = previous.filter(|old| old.compressed == compressed);
         let mut encoder = compressed.then(|| ZlibEncoder::new(Vec::new(), Compression::fast()));
-        let mut stored = 0;
+        let mut stored = at.as_os_str().len() as u64;
         let mut files = BTreeMap::new();
         for (path, size) in paths {
             let data = fs::read(at.join(&path))?;
             if data.len() as u64 != size {
                 return Err(io::Error::other("Kotlin output changed"));
             }
-            let data = if let Some(encoder) = &mut encoder {
-                encoder.write_all(&data)?;
-                let mut bytes = encoder.reset(Vec::new())?;
-                bytes.shrink_to_fit();
-                bytes
-            } else { data };
-            stored += data.capacity() as u64 + 128 + path.as_os_str().len() as u64;
+            // File names and lengths alone are not evidence. Compare the full
+            // content digest before spending time recompressing unchanged IC.
+            let digest = blake3::hash(&data);
+            let file = match previous.and_then(|old| old.files.get(&path)) {
+                Some(old) if old.digest == digest => old.clone(),
+                _ => {
+                    let bytes = if let Some(encoder) = &mut encoder {
+                        encoder.write_all(&data)?;
+                        let mut bytes = encoder.reset(Vec::new())?;
+                        bytes.shrink_to_fit();
+                        bytes
+                    } else { data };
+                    Arc::new(StoredFile { digest, bytes })
+                }
+            };
+            // A result must fit the per-entry cap even if all its peers go away.
+            stored += file.bytes.capacity() as u64 + 160 + path.as_os_str().len() as u64;
             if stored > LIMIT { return Err(io::Error::other("Kotlin result too large")); }
-            // Full KMP builds rewrite hundreds of unchanged classes per edit.
-            // Share a buffer only after comparing every byte. Names and IC
-            // state still belong to this exact set of outputs.
-            let same = previous
-                .and_then(|old| old.files.get(&path))
-                .filter(|old| old.as_slice() == data.as_slice());
-            files.insert(path, same.cloned().unwrap_or_else(|| Arc::new(data)));
+            files.insert(path, file);
         }
         Ok(Self {
+            at: at.to_owned(),
             key,
             size: stored,
             files,
@@ -189,14 +199,16 @@ impl ResultFiles {
             }
         }
         let mut buffer = Vec::new();
-        for (path, bytes) in &self.files {
+        for (path, file) in &self.files {
+            let dest = at.join(path);
             if self.compressed {
+                if fs::read(&dest).is_ok_and(|live| blake3::hash(&live) == file.digest) { continue; }
                 buffer.clear();
-                ZlibDecoder::new(bytes.as_slice()).read_to_end(&mut buffer)
+                ZlibDecoder::new(file.bytes.as_slice()).read_to_end(&mut buffer)
                     .map_err(|e| format!("cannot restore Kotlin output {}: {e}", path.display()))?;
-                put(&at.join(path), &buffer)?;
+                write(&dest, &buffer)?;
             } else {
-                put(&at.join(path), bytes)?;
+                put(&dest, &file.bytes)?;
             }
         }
         Ok(())
@@ -204,10 +216,24 @@ impl ResultFiles {
 }
 
 impl History {
-    fn reserve(&mut self, size: u64) {
-        let mut total = size + self.recent.iter().map(|r| r.size).sum::<u64>();
-        while self.recent.len() >= ENTRIES || total > BUDGET {
-            total -= self.recent.pop_front().unwrap().size;
+    fn trim(&mut self, mut budget: u64) {
+        while self.recent.len() > ENTRIES { self.recent.pop_front(); }
+        if self.recent.iter().map(|r| r.size).sum::<u64>() <= budget { return; }
+        // Charge each shared allocation to its newest owner. Evicting an
+        // older owner then never frees bytes still used by a newer one.
+        let mut seen = HashSet::new();
+        for (i, result) in self.recent.iter().enumerate().rev() {
+            let mut size = result.size;
+            for file in result.files.values() {
+                if Arc::strong_count(file) > 1 && !seen.insert(Arc::as_ptr(file)) {
+                    size -= file.bytes.capacity() as u64;
+                }
+            }
+            if size > budget {
+                self.recent.drain(..=i);
+                break;
+            }
+            budget -= size;
         }
     }
 
@@ -216,10 +242,8 @@ impl History {
         let notes = (warnings.capacity() * std::mem::size_of::<String>()
             + warnings.iter().map(String::capacity).sum::<usize>()) as u64;
         let extra = source.as_ref().map_or(0, edit::Source::size);
-        if let Ok(mut result) = ResultFiles::read(at, key, incremental, |size| {
-            self.reserve((size + notes + extra).min(LIMIT));
-            self.recent.back()
-        }) {
+        let previous = self.recent.iter().rev().find(|old| old.at == at);
+        if let Ok(mut result) = ResultFiles::read(at, key, incremental, previous) {
             if result.size + notes > LIMIT { return; }
             result.size += notes;
             result.warnings = warnings;
@@ -228,6 +252,7 @@ impl History {
                 result.source = source;
             }
             self.recent.push_back(result);
+            self.trim(BUDGET);
         }
     }
 
@@ -338,9 +363,9 @@ mod tests {
         h.remember(&dir, "extra".into(), true, None, vec![]);
         assert_eq!(h.recent.len(), ENTRIES);
         assert!(h.restore(&at.join("module1"), "module1").unwrap().is_none());
-        // Model two maximum-size entries without allocating 128 MiB.
+        // Only the newest result fits in the remaining space.
         h.recent.back_mut().unwrap().size = LIMIT;
-        h.reserve(LIMIT);
+        h.trim(LIMIT);
         assert_eq!(h.recent.len(), 1);
         assert_eq!(h.recent[0].key, "extra");
         remove(&at).unwrap();
@@ -401,13 +426,44 @@ mod tests {
         assert_eq!(a.size, b.size);
         assert!(Arc::ptr_eq(&a.files[shared], &b.files[shared]));
         assert!(!Arc::ptr_eq(&a.files[edited], &b.files[edited]));
+        let budget = a.size + b.size - a.files[shared].bytes.capacity() as u64;
+        history.trim(budget);
+        assert_eq!(history.recent.len(), 2);
         assert!(history.restore(&at, "first").unwrap().is_some());
         assert_eq!(fs::read(at.join(edited)).unwrap(), b"first");
-        history.recent.pop_front();
+        history.trim(budget - 1);
+        assert_eq!(history.recent.len(), 1);
         remove(&at).unwrap();
         assert!(history.restore(&at, "first").unwrap().is_some());
         assert_eq!(fs::read(at.join(shared)).unwrap(), b"unchanged");
         assert_eq!(fs::read(at.join("names")).unwrap(), b"first");
+        remove(&at).unwrap();
+    }
+
+    #[test]
+    fn compressed_results_reserve_only_the_space_they_use() {
+        let at = std::env::temp_dir().join(unique());
+        let mut h = History::default();
+        let cache = Path::new("ic/cache");
+        for module in ["app", "lib", "app"] {
+            let dir = at.join(module);
+            let revision = h.recent.len().to_string();
+            put(&dir.join("kotlin/A.class"), revision.as_bytes()).unwrap();
+            put(&dir.join("names"), revision.as_bytes()).unwrap();
+            put(&dir.join(cache), b"shared").unwrap();
+            fs::OpenOptions::new().write(true).open(dir.join(cache)).unwrap()
+                .set_len(LIMIT / 4).unwrap();
+            h.remember(&dir, revision, true, None, vec![]);
+            // Simulate a large app and library together occupying more than
+            // half the budget, without allocating those buffers in the test.
+            h.recent.back_mut().unwrap().size = LIMIT / 2 + 1;
+        }
+        assert_eq!(h.recent.len(), 3);
+        assert!(h.recent.iter().all(|r| r.compressed));
+        assert!(Arc::ptr_eq(&h.recent[0].files[cache], &h.recent[2].files[cache]));
+        assert!(!Arc::ptr_eq(&h.recent[0].files[cache], &h.recent[1].files[cache]));
+        assert!(h.restore(&at.join("app"), "0").unwrap().is_some());
+        assert_eq!(fs::read(at.join("app/kotlin/A.class")).unwrap(), b"0");
         remove(&at).unwrap();
     }
 
@@ -441,11 +497,7 @@ mod tests {
         let at = std::env::temp_dir().join(unique());
         put(&at.join("kotlin/A.class"), b"ok").unwrap();
         put(&at.join("ic/cache"), b"ok").unwrap();
-        let read = || {
-            ResultFiles::read(&at, String::new(), true, |_| {
-                panic!("invalid results must not evict anything")
-            })
-        };
+        let read = || ResultFiles::read(&at, String::new(), true, None);
         assert!(read().is_err());
         std::os::unix::fs::symlink("ic/cache", at.join("names")).unwrap();
         assert!(read().is_err());

@@ -73,7 +73,7 @@ class Person(val first: String, val last: String)
     Label("$greeting there $name")
 }
 fun display(p: Person): String = p.first
-fun count(x: Int): Int = x * 2 + 1
+public fun count(x: Int): Int = x * 2 + 1
 fun title(x: String): String {
     val prefix = "Hi "
     return decorate(prefix + x.trim())
