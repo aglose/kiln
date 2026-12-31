@@ -272,10 +272,27 @@ class LocalRace(unittest.TestCase):
         stability.compare(arms, "final")
         write(report, "b\na")
         arms["gradle-ic"].reports["edit"] = stability.findings(native, self.folder, out)
-        with self.assertRaisesRegex(ValueError, "gradle-ic"):
+        self.assertEqual(stability.compare(arms, "final"), {"edit": [(3, 2)]})
+        arms["candidate"].reports["edit"] = arms["gradle-ic"].reports["edit"]
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            stability.compare(arms, "final")
+        arms["candidate"].reports["edit"] = reference
+        del arms["gradle-ic"].reports["edit"]
+        with self.assertRaisesRegex(ValueError, "missing stability comparison"):
             stability.compare(arms, "final")
         with self.assertRaisesRegex(ValueError, "missing"):
             stability.compare(arms, "missing")
+
+    def test_disputed_gradle_ic_outputs_have_no_target_score(self):
+        values = {"gradle": 12, "gradle-ic": 8, "main": 4, "candidate": 1}
+        sample = {k: {c: dict(seconds=v, peak_mib=15) for c in ("first", "second")} for k, v in values.items()}
+        out = StringIO()
+        with redirect_stdout(out):
+            report([sample], "homesafe", True, [{"first": [(3, 2)]}])
+        rows = {line.split("|")[1].strip(): line for line in out.getvalue().splitlines()
+                if line.startswith(("| first |", "| second |"))}
+        self.assertIn("unverified | — | — | —", rows["first"])
+        self.assertIn("gradle-ic | 2.000 | -1.000 | 1/1", rows["second"])
 
     def test_stability_overlay_declares_report_directory_and_rejects_drift(self):
         import local_stability as stability

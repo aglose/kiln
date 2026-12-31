@@ -41,8 +41,8 @@ def findings(native, root, out, variant="debug"):
         else:
             folder = Path(out) / variant / Path(module).name / "plugins" / native.PLUGIN / "stabilityOutputDir"
         rows = sorted(native.gate.report((folder / "stability-info.json").read_text(encoding="utf-8")))
-        # Retain only a digest between edits, never the project's findings.
-        result[module] = sha256(json.dumps(rows).encode()).digest()
+        # Counts distinguish partial reports from changed findings without retaining source text.
+        result[module] = (len(rows), sha256(json.dumps(rows).encode()).digest())
     return result
 
 
@@ -50,8 +50,20 @@ def compare(arms, final):
     expected = arms["gradle"].reports
     if final not in expected:
         raise ValueError("missing Gradle stability control")
+    differences = {}
     for name, arm in arms.items():
-        for case in expected.keys() | arm.reports.keys():
-            if arm.reports.get(case) != expected.get(case):
-                print(f"Stability comparison failed for {name} after {case}", flush=True)
-                raise ValueError(f"stability findings differ for {name}")
+        if arm.reports.keys() != expected.keys():
+            raise ValueError(f"missing stability comparison for {name}")
+        for case, reference in expected.items():
+            observed = arm.reports[case]
+            if observed.keys() != reference.keys() or not reference:
+                raise ValueError(f"missing stability module for {name}")
+            if observed != reference:
+                counts = [(reference[m][0], observed[m][0]) for m in reference if observed[m] != reference[m]]
+                print(f"Stability mismatch for {name} after {case}, counts (default, observed) {counts}", flush=True)
+                # Preserve timings for this optional compiler experiment as unscored evidence.
+                # The project, tuned Gradle, both engines and clean control must still agree.
+                if name != "gradle-ic":
+                    raise ValueError(f"stability findings differ for {name}")
+                differences[case] = counts
+    return differences

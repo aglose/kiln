@@ -426,9 +426,17 @@ def label(case):
     return "compose-string" if case == "compose" else case
 
 
-def report(samples, app=None, stability=False):
+def report(samples, app=None, stability=False, ic_differences=()):
     tools = columns(samples)
-    if stability:
+    unverified = {case for differences in ic_differences for case in differences}
+    if unverified:
+        print("HomeSafe stability reports differed with Gradle common-source incremental compilation. "
+              "Affected edits retain their raw timings and have no score. Both engines matched default Gradle.\n")
+        for i, differences in enumerate(ic_differences, 1):
+            for case, counts in differences.items():
+                print(f"- Round {i}, {case}, differing module counts (default, gradle-ic) {counts}")
+        print()
+    elif stability:
         print("HomeSafe stability findings matched across all tools after each timed APK build and the final clean build of every round.\n")
     elif app == "homesafe":
         print("HomeSafe enables Compose stability analysis in Gradle only. Treat these timings as different workloads.\n")
@@ -440,7 +448,10 @@ def report(samples, app=None, stability=False):
         hits = sum(c <= g / 4 for c, g in zip(values["candidate"], values[fastest]))
         delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
         cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in tools)
-        print(f"| {label(case)} | {cells} | {fastest} | {mid[fastest] / 4:.3f} | {gap:+.3f} | {hits}/{len(samples)} | {delta:+.1f}% |")
+        if case in unverified:
+            print(f"| {label(case)} | {cells} | unverified | — | — | — | {delta:+.1f}% |")
+        else:
+            print(f"| {label(case)} | {cells} | {fastest} | {mid[fastest] / 4:.3f} | {gap:+.3f} | {hits}/{len(samples)} | {delta:+.1f}% |")
     print("\nAll pairs in execution order, seconds. Each cell gives wall time and sampled peak MiB.\n")
     print("| Round | Case | " + " | ".join(f"Run {n+1}" for n in range(len(tools))) + " |")
     print("|---|---|" + "---|" * len(tools))
@@ -477,6 +488,7 @@ def race():
             arms[name].warm()
     tools = columns([arms])
     samples = []
+    ic_differences = []
     reverse = os.getenv("REVERSE") == "true"
     final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
     for r in range(1, 6):
@@ -488,17 +500,18 @@ def race():
             if candidate.hashes[case] != digest:
                 raise ValueError("candidate differs from main at " + case)
         if stability:
-            local_stability.compare(arms, final)
+            ic_differences.append(local_stability.compare(arms, final))
         main.build("clean", r, clean=True, same=final)
         shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
         result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
                       main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
-                      tuning=trials, setting=arms["gradle"].setting, stability=stability, samples=samples)
+                      tuning=trials, setting=arms["gradle"].setting, stability=stability,
+                      gradle_ic_differences=ic_differences, samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         with redirect_stdout(summary):
-            report(samples, app, stability)
+            report(samples, app, stability, ic_differences)
 
 
 if __name__ == "__main__":
