@@ -33,7 +33,7 @@ jobs:
     strategy: { fail-fast: false, max-parallel: 1, matrix: { part: "${{ fromJSON(needs.capture.outputs.parts) }}" } }
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { persist-credentials: false, path: harness }
@@ -44,9 +44,9 @@ jobs:
       - run: python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0' 'cmdline-tools;24.0'
       - run: tar --zstd -xf recorded.tar.zst -C /home/runner && rm recorded.tar.zst
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: matrix.part == 'cross' || matrix.part == 'kotlin'
+        if: contains(fromJSON('["cross","kotlin","jit"]'), matrix.part)
         with: { repository: codeAbode87/HomeSafe, ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217, path: source, persist-credentials: false }
-      - if: matrix.part == 'cross' || matrix.part == 'kotlin'
+      - if: contains(fromJSON('["cross","kotlin","jit"]'), matrix.part)
         run: |
           mkdir -p "$RUNNER_TEMP/engine"
           cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml

@@ -269,6 +269,64 @@ def cross_cache(ours, theirs):
             timed(f"homesafe, JDK {v} with kotlinconf's cache", [home / "bin/java", *plain, f"-XX:AOTCache={WORK / v}.aot", "-cp", cp, "tandoor.Direct", file, "1"], m)
 
 
+def names_in(jar):
+    from zipfile import ZipFile
+    with ZipFile(jar) as z:
+        return {i.filename: i.file_size for i in z.infolist() if i.filename.endswith(".class") and not i.filename.startswith("META-INF/")}
+
+
+def program(m):
+    """Bytes of all class files that R8 gets as the program."""
+    total = 0
+    for k, v in m:
+        if k in ("app", "in", "lib"):
+            total += sum(f.stat().st_size for f in Path(v).rglob("*.class")) if Path(v).is_dir() else sum(names_in(v).values())
+    return total
+
+
+def between(ours, theirs, share):
+    """KotlinConf with a share of HomeSafe's other libraries, all of it kept, so that R8 gets work between that of the two apps."""
+    have, m = set(), list(ours)
+    for k, v in ours:
+        if k in ("app", "in", "lib"):
+            have |= {str(f.relative_to(v)) for f in Path(v).rglob("*.class")} if Path(v).is_dir() else set(names_in(v))
+    more = []
+    for k, v in theirs:
+        if k == "lib" and Path(v).is_file() and (found := names_in(v)) and not have & set(found):
+            more.append((sum(found.values()), v, found))
+            have |= set(found)
+    more.sort(key=lambda x: (-x[0], x[1]))
+    want, got, packages = share * sum(x[0] for x in more), 0, set()
+    for size, v, found in more:
+        if got + size <= want:
+            got += size
+            m.append(["lib", v])
+            packages |= {n.rsplit("/", 1)[0].replace("/", ".") for n in found if "/" in n}
+    return m + [["rule", "-ignorewarnings"], *(["rule", f"-keep,allowoptimization,allowobfuscation class {p}.* {{ *; }}"] for p in sorted(packages))]
+
+
+def jit():
+    """When R8 is better off without Java's thorough compiler, or with less of it. Always a new process, as in a build."""
+    capture_homesafe()
+    args, theirs = shrink(root=HS)
+    _, ours = shrink()
+    ours = with_tools(ours, theirs, {"d8"})
+    later = lambda n: [*args[:args.index("-cp")], f"-XX:Tier4InvocationThreshold={5000 * n}", f"-XX:Tier4MinInvocationThreshold={600 * n}", f"-XX:Tier4CompileThreshold={15000 * n}",
+                       f"-XX:Tier4BackEdgeThreshold={40000 * n}", *args[args.index("-cp"):]]
+    settings = {"today": args, "C1 only": [("-XX:TieredStopAtLevel=1" if "FreqInlineSize" in a else a) for a in args], "tier 4 x4": later(4), "tier 4 x16": later(16)}
+    apps = {"kotlinconf": ours, "kotlinconf and 25%": between(ours, theirs, 0.25), "kotlinconf and 60%": between(ours, theirs, 0.6), "homesafe": theirs}
+    for app, m in apps.items():
+        print("SIZE", app, program(m), "bytes of classes", flush=True)
+    for order in (list(settings), list(settings)[::-1]):
+        for app, m in apps.items():
+            FIRST.clear()
+            for name in order:
+                try:
+                    say(what="R8 jit", app=app, setting=name, rounds=worker(settings[name], [[m]]), outputs=outputs(m)[0], mb=round(program(m) / 1e6, 1))
+                except SystemExit as e:
+                    say(what="R8 jit", app=app, setting=name, text=str(e))
+
+
 def biggest(root, case):
     """The conversation with most requests is that of the compilers."""
     file = max((root / "recorded" / case).glob("*.requests"), key=lambda f: f.stat().st_size)

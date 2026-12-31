@@ -1,2 +1,2 @@
-parts=["cross","kotlin"]
+parts=["jit"]
 from=52926453258
