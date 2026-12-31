@@ -729,6 +729,16 @@ def begin(tool, pair, cache):
     (RACE / "begin.json").write_text(json.dumps([tool, pair, cache, time.time()]))
 
 
+def conversions():
+    return {p.name: p for p in (STORE / "dex").glob("*")}
+
+
+def key_inputs(app):
+    sdk = Path(os.environ["ANDROID_HOME"])
+    return {"lock": next(APP.glob("tandoor.lock")), "engine": Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor",
+            **{p.parent.name: p for p in (sdk / "platforms").glob("android-3[67]*/android.jar")}}
+
+
 def finish(tool, pair, cache):
     app, case, *_ = config()
     *same, start = json.loads((RACE / "begin.json").read_text())
@@ -748,10 +758,16 @@ def finish(tool, pair, cache):
         commit, digest = (HERE / "ci_actions.pin").read_text().strip().split(":")
         run(HERE, dict(os.environ), [sys.executable, HERE.parent / "install_prebuilt.py", commit, "--sha256", digest, "--to", RACE / "tool/tandoor"], "engine")
         mark("engine")
+    kept = conversions() if tool == "tandoor" else {}
     output, stats = build(tool, False)
     mark("build")
     total = time.time() - start
     stop_all()
+    if tool == "tandoor":
+        # Says whether the cache did what it is for: libraries that it brought and those converted all the same.
+        now = conversions()
+        stats["libraries"] = dict(restored=len(kept), new=len(now.keys() - kept.keys()))
+        print("Key inputs:", {n: sha256(f.read_bytes()).hexdigest()[:12] for n, f in key_inputs(app).items()}, sorted(kept)[:3], sorted(now.keys() - kept.keys())[:3])
     made = keep(tool, output)
     stats.update(seconds=round(total, 3), parts={k: round(v, 1) for k, v in marks})
     file = RACE / "rows.json"
@@ -784,6 +800,7 @@ def seed():
             if (STORE / folder).is_dir():
                 (kept / folder).mkdir(parents=True, exist_ok=True)
                 subprocess.run(["cp", "-Rn", STORE / folder / ".", kept / folder], check=True)
+        print("Key inputs:", {n: sha256(f.read_bytes()).hexdigest()[:12] for n, f in key_inputs(os.environ["APP"]).items()}, sorted(p.name for p in (kept / "dex").glob("*"))[:3])
         print("Left out:", *sorted(p.name for p in STORE.iterdir() if p.name not in LIBRARIES))
         wipe(RACE)
     RACE.mkdir()
