@@ -445,15 +445,25 @@ def race():
     assert app == "kotlinconf" and structural
     local_structure.CASES = local_structure.CASES[:6]
     arm = arms["main"]
+    # Same signing environment for every Tandoor command, including --once.
+    environment = arm.env.copy()
+    inspect_locations(arm, "initial")
     arm.warm()
+    inspect_locations(arm, "Tandoor")
     samples = {"main":arm.session(1,structural=True)}
+    inspect_locations(arm, "before-Gradle")
     gradle = arms["gradle-ic"]
+    assert all(arm.env.get(k) == gradle.env.get(k) for k in SIGN_ENV)
     try:
         gradle.build("prime",0,offline=False)
     finally:
         gradle.stop()
+    assert arm.env == environment
+    inspect_locations(arm, "after-Gradle")
     arm.build("clean", 1, clean=True, same=local_structure.CASES[-1])
     arm.build("repeat", 2, clean=True, same=local_structure.CASES[-1])
+    inspect_locations(arm, "final")
+    assert arm.env == environment
     assert arm.hashes["repeat"] == arm.hashes["clean"]
     Path("metrics.json").write_text(json.dumps(samples, indent=2))
     print("Signed differences",errors)
@@ -461,6 +471,29 @@ def race():
     assert signers["repeat"] == signers["clean"]
     assert signers["verify"][1] == signers["clean"][1]
     assert not errors or signers["verify"][0] != signers["clean"][0]
+
+
+SIGN_ENV = ("ANDROID_USER_HOME","ANDROID_PREFS_ROOT","ANDROID_SDK_HOME","TEST_TMPDIR","XDG_CONFIG_HOME","HOME")
+last_locations = {}
+def inspect_locations(arm, stage):
+    locations = {key:Path(arm.env[key])/("" if key=="ANDROID_USER_HOME" else ".android") for key in SIGN_ENV if arm.env.get(key)}
+    locations["HOME/.config"] = Path(arm.env["HOME"])/".config/.android"
+    states = {}
+    for key, directory in locations.items():
+        file = directory/"debug.keystore"
+        old = last_locations.get(key)
+        if file.is_file():
+            info = file.stat()
+            current = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            states[key] = "unchanged" if current == old else ("created" if old is None else "modified")
+            last_locations[key] = current
+        else:
+            states[key] = "absent"
+            last_locations.pop(key,None)
+        if key == "XDG_CONFIG_HOME":
+            states["XDG_AVD_files"] = any(p.is_file() for p in (directory/"avd").rglob("*"))
+            states["XDG_is_HOME_config"] = directory == locations["HOME/.config"]
+    print("Debug keystore locations",stage,states,flush=True)
 
 
 snapshots = {}
