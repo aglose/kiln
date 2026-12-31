@@ -10,6 +10,7 @@ mod compile;
 mod compose;
 mod compose_resources;
 mod databinding;
+mod early;
 mod device;
 mod instrument;
 mod edit;

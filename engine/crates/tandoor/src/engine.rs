@@ -110,6 +110,7 @@ pub struct VariantState {
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Tandoor that make what is in the store.
     maker: String, pub actions: crate::cache::Actions, compiler: Arc<Compiler>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
+    pub early: crate::early::Early,
     shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason.
@@ -166,7 +167,7 @@ impl Engine {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = settings::given_threads().unwrap_or_else(|| settings::Machine::here().threads());
         compiler.dirs.lock().unwrap().insert(dir.clone());
-        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, early: Default::default(), dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
@@ -399,9 +400,15 @@ impl Engine {
         Ok(w)
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
+        let a = self.call_quietly(m)?;
+        self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
+        Ok(a)
+    }
+    /// The answer keeps its warnings to itself.
+    pub fn call_quietly(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
-            Ok(a) => { self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone())); Ok(a) }
+            Ok(a) => Ok(a),
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
     }

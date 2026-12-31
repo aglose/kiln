@@ -747,7 +747,7 @@ impl Engine {
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
             0.5, 50, || self.manifest(app));
-        let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
+        let result = self.run_plan(&plan, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
         let moved = self.drop_moved();
         self.save()?;
         if !moved.is_empty() { return Err("sources changed during compilation. Run lint again".into()); }

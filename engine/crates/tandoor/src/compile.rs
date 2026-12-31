@@ -16,6 +16,11 @@ pub fn variant_of(p: &Project, of: &str, v: &Variant, m: &Module) -> Variant {
     Variant { name: joined(flavors.iter().chain([&build_type])), flavors, build_type }
 }
 
+/// What a compiler gets of the modules below: their classes, a jar with the declarations where a module has only accessors of
+/// Compose resources, or such a jar of every module that makes one.
+#[derive(Clone, Copy, PartialEq)]
+enum Seen { Classes, Declarations, Jars }
+
 impl Engine {
     pub fn variant(&self, m: &Module) -> Variant { variant_of(&self.p, &self.app, &self.v, m) }
     /// A list of `tandoor.lock` for a module.
@@ -167,10 +172,15 @@ impl Engine {
     /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
     /// Code generators and Android tools still have the original resolved graph.
     pub fn compiler_class_path(&self, m: &Module) -> Res<Path_> {
-        self.compile_path(m, false)
+        self.compile_path(m, Seen::Classes)
     }
 
-    fn compile_path(&self, m: &Module, abi: bool) -> Res<Path_> {
+    /// The same for Kotlin, which needs no more than the declarations of some modules.
+    pub fn kotlin_class_path(&self, m: &Module, plain: bool) -> Res<Path_> {
+        self.compile_path(m, if plain { Seen::Jars } else { Seen::Declarations })
+    }
+
+    fn compile_path(&self, m: &Module, abi: Seen) -> Res<Path_> {
         if !m.features.strict_deps { return self.path_with_abi(m, "compile", abi); }
         let key = crate::lock::key("strictCompile", &m.path, &self.variant(m).name);
         let strict = self.lock.lists.get(&key).ok_or_else(|| format!("tandoor.lock lacks [{key}]. Run `tandoor lock`"))?;
@@ -193,10 +203,10 @@ impl Engine {
 
     /// The class path of a module: libraries as jars, with the hash that stands for them, and class folders of other modules with their versions.
     pub fn class_path(&self, m: &Module, kind: &str) -> Res<Path_> {
-        self.path_with_abi(m, kind, false)
+        self.path_with_abi(m, kind, Seen::Classes)
     }
 
-    fn path_with_abi(&self, m: &Module, kind: &str, abi: bool) -> Res<Path_> {
+    fn path_with_abi(&self, m: &Module, kind: &str, abi: Seen) -> Res<Path_> {
         let mut c = Path_ { jars: vec![], libs: vec![], saw: vec![], key: String::new() }; let mut k = vec![];
         let own = |c: &mut Path_, m: &Module, parts: &[&str]| { for part in parts { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { let f = self.at(&m.path).join(part); c.jars.push(f); c.saw.push((id, v)); } } };
         if let Some(a) = &m.android { let sdk = self.sdk(a)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
@@ -212,7 +222,7 @@ impl Engine {
             k.push(n.clone());
             if n.starts_with(':') {
                 let dep = self.module(n)?;
-                if abi && self.ver(&format!("{n} abi.jar")).is_some() {
+                if (abi == Seen::Jars || abi == Seen::Declarations && self.sees_declarations(m, dep)) && self.ver(&format!("{n} abi.jar")).is_some() {
                     // Never consult a pending full class index, or last build's
                     // javac output during a mixed-to-Kotlin transition.
                     own(&mut c, dep, &["R.jar", "abi.jar"]);
@@ -622,7 +632,7 @@ impl Engine {
     }
 
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
-    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>) -> Res<(Msg, String)> {
+    pub fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
         if let Some(k) = &m.kotlin.kmp {
             let sets = self.sets(m);
@@ -709,7 +719,7 @@ impl Engine {
 
     pub fn has_kapt(&self, m: &Module) -> bool { !self.libs("kapt", m).is_empty() }
 
-    fn before_kapt(&self, m: &Module) -> (Vec<PathBuf>, std::ops::Range<usize>) {
+    pub fn before_kapt(&self, m: &Module) -> (Vec<PathBuf>, std::ops::Range<usize>) {
         let (mut src, common) = self.written_with_common(m);
         for dir in ["generated", "ksp"] {
             src.extend(list(&self.at(&m.path).join(dir), &|n| n.ends_with(".kt") || n.ends_with(".java")));
@@ -787,18 +797,23 @@ impl Engine {
     /// Both ends of an early edge must be ordinary Kotlin compilations. Decide
     /// once when wiring the plan, before any generated sources are written.
     pub fn plain_kotlin(&self, m: &Module) -> bool {
+        if m.features.compose.is_some() || m.features.compose_resources.is_some() || !self.simple_kotlin(m) { return false; }
+        let files = self.written(m);
+        !files.is_empty() && files.iter().all(|p| p.extension().is_some_and(|e| e == "kt"))
+    }
+    /// Nothing but Kotlin, and perhaps Compose, takes part in making the classes of this module.
+    pub fn simple_kotlin(&self, m: &Module) -> bool {
         let f = &m.features;
         if m.is_synthetic() || m.is_feature() || crate::instrument::target(m).is_some()
             || !matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary | ModuleKind::AndroidApplication)
             || !m.kotlin.arguments.is_empty() || !m.steps.is_empty()
             || self.has_ksp(m) || self.has_kapt(m) || self.has_apt(m)
-            || f.compose.is_some() || f.compose_resources.is_some() || f.metro.is_some() || f.hilt.is_some() || f.room.is_some()
+            || f.metro.is_some() || f.hilt.is_some() || f.room.is_some()
             || f.parcelize || f.kotlin_serialization || !f.compiler_plugins.is_empty()
             || f.view_binding.is_some() || self.data_binding(m).is_some() || f.aidl
             || f.protobuf.is_some() || f.sql_delight.is_some()
             || m.android.as_ref().is_some_and(|a| a.build_config.is_some()) { return false; }
-        let files = self.written(m);
-        !files.is_empty() && files.iter().all(|p| p.extension().is_some_and(|e| e == "kt"))
+        true
     }
 
     /// Full classes are indexed on the runtime branch of the plan. A failed or
@@ -886,11 +901,11 @@ impl Engine {
         let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin");
         let abi = at.join("abi.jar");
         let abi_id = format!("{} abi.jar", m.path);
-        if !emit && (abi.exists() || self.ver(&abi_id).is_some()) {
+        if !emit && (abi.exists() || self.ver(&abi_id).is_some()) && !self.declares(m) {
             remove(&abi)?;
             self.invalidate_output(&abi_id);
         }
-        let mut c = self.compile_path(m, plain)?;
+        let mut c = self.kotlin_class_path(m, plain)?;
         self.kapt_classes(m, &mut c);
         let (mut src, common) = self.before_kapt(m);
         for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
@@ -1198,7 +1213,7 @@ impl Engine {
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
-    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, String)> {
+    pub fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, String)> {
         // A third-party plugin may write and read what it likes, unless its declaration says where it writes.
         let mut custom = vec![];
         for p in active_plugins(m) {
@@ -1538,7 +1553,7 @@ fn files_in_the_options_of_plugins() {
     remove(&d).unwrap();
 }
 /// The Compose compiler also writes to the folder that such an option names.
-fn writes_reports(option: &str) -> bool { option.contains(":reportsDestination=") || option.contains(":metricsDestination=") }
+pub fn writes_reports(option: &str) -> bool { option.contains(":reportsDestination=") || option.contains(":metricsDestination=") }
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();

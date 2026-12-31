@@ -75,6 +75,7 @@ impl Builds {
         let mut dirs: BTreeMap<&Path, Directory> = BTreeMap::new();
         let mut owners = vec![];
         for (e, apks) in &self.jobs {
+            e.early.off.store(true, std::sync::atomic::Ordering::Relaxed);
             let dir = dirs.entry(&e.dir).or_default();
             for path in apks {
                 dir.append(&mut plan, e, path).map_err(|err| format!("{path}: {err}"))?;

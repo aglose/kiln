@@ -77,7 +77,14 @@ impl Engine {
             let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect();
             let mut full = vec![];
             for x in &uses {
-                wait.extend([n(x, "resources"), n(x, "kotlin")]);
+                wait.push(n(x, "resources"));
+                // The classes of these come later, or are there already.
+                if self.sees_declarations(m, self.module(x)?) {
+                    wait.push(n(x, "declarations"));
+                    full.extend([n(x, "kotlin"), n(x, "javac")]);
+                    continue;
+                }
+                wait.push(n(x, "kotlin"));
                 // Kotlin publishes the ABI before indexing full classes. Keep
                 // the full dependency barrier for javac, D8 and packaging.
                 if plain && producers.contains(x.as_str()) { full.push(n(x, "javac")); }
@@ -113,23 +120,33 @@ impl Engine {
                 if !crate::prefab::published(m).is_empty() { p.add(self, n(a, "prefab"), [n(a, "native")], 0.05, 20, move || self.prefab_package(m)); }
             }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
-            if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
+            if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().chain(&full).cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             if self.has_kapt(m) {
                 if self.data_binding(m).is_some() {
                     wait.extend(uses.iter().chain(&near).flat_map(|x| ["resources", "javac"].map(|k| n(x, k))));
                 }
                 let make = self.libs("kapt", m).iter().filter(|x| x.starts_with(':')).map(|x| n(x, "javac"));
-                p.add(self, n(a, "kapt"), wait.iter().cloned().chain(make), 1.0, 450, move || self.kapt(m));
+                p.add(self, n(a, "kapt"), wait.iter().chain(&full).cloned().chain(make), 1.0, 450, move || self.kapt(m));
                 wait.push(n(a, "kapt"));
             }
             if stays {
                 wait.extend(self.compiler_class_path(m)?.libs.iter().map(|j| snaps[j].clone()));
             }
+            let declares = self.declares(m);
+            if declares && self.early(m) {
+                p.add(self, n(a, "declarations"), wait.clone(), 1.0, 450, move || self.declare_early(m));
+            }
             p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || {
-                let r = self.kotlin(m, plain, emit);
+                let r = if declares { self.declared_kotlin(m) } else { self.kotlin(m, plain, emit) };
                 if r.is_err() { self.forget_lost(&n(a, "kotlin"), &self.at(a).join("kotlin"))?; }
                 r
             });
+            if declares {
+                // Without the step above the modules above wait for this one.
+                let name = if self.early(m) { "declarations check" } else { "declarations" };
+                let need = [n(a, "kotlin"), n(a, "declarations")];
+                p.add(self, n(a, name), need, 0.1, 100, move || self.declare(m));
+            }
             let mut javac_wait = vec![n(a, "generate"), n(a, "aidl"), n(a, "ksp"), n(a, "kotlin")];
             javac_wait.extend(full);
             if emit {
@@ -163,7 +180,7 @@ impl Engine {
         // No class file depends on native code or on assets, and the first may take minutes.
         let extra = |i: usize| p.steps[i].name.ends_with(" native") || p.steps[i].name.ends_with(" assets");
         let limits = Limits::new(self.threads, self.step_memory());
-        let r = sched::run(&p.steps, &limits, true, |i| if extra(i) { Ok(()) } else { (p.run[i])() });
+        let r = self.run_plan(&p, &limits, true, |i| if extra(i) { Ok(()) } else { (p.run[i])() });
         let moved = self.drop_moved();
         if !moved.is_empty() {
             self.notes.lock().unwrap().insert(format!("changed while the compilers were at work, so the result may be a mix; try again: {}", moved[..moved.len().min(5)].join(", ")));
@@ -207,7 +224,7 @@ impl Engine {
             p.add(self, n(a, kind), wait, 0.2, 50, move || self.pack_library(m));
         }
         let limits = Limits::new(self.threads, self.step_memory());
-        let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
+        let r = self.run_plan(&p, &limits, false, |i| (p.run[i])());
         let moved = self.drop_moved();
         if !moved.is_empty() {
             self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", ")));
@@ -304,7 +321,7 @@ impl Engine {
         let (p, _) = self.apk_plan(app, bundle)?;
         let app = self.module(app)?;
         self.plan_compiler(&p);
-        let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
+        let limits = Limits::new(self.threads, self.step_memory()); let r = self.run_plan(&p, &limits, false, |i| (p.run[i])());
         self.finish_compiler_plan(); // Also on failure or when shrink was restored.
         let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
