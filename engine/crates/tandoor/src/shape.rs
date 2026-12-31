@@ -70,7 +70,11 @@ fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
         if properties {
             // The soft keyword can name a parameter or a local. A
             // supertype delegate has none of these adjacent tokens.
-            if before.last() == Some(&"=") || matches!(tokens.get(i + 1), Some(&"=" | &":")) { continue; }
+            if before.last() == Some(&"=") || tokens.get(i + 1) == Some(&"=") { continue; }
+            // A callable reference (`by ::label`) also starts with a
+            // colon. Recognize only a simple parameter declaration.
+            if matches!(before.last(), Some(&"(" | &","))
+                && matches!(&tokens[i + 1..], [":", ty, ..] if identifier(ty)) { continue; }
             if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
             if matches!(before, [.., "val" | "var", name, ":", ty, "?"] | [.., "val" | "var", name, ":", ty]
                 if identifier(name) && identifier(ty)) { continue; }
@@ -508,6 +512,12 @@ mod tests {
         }
         for source in [
             "class Wrapper(x: Api): Api by x",
+            "class Wrapper : Function0<String> by ::label",
+            "class Wrapper : Function0<String> by /* note */ ::label",
+            "class Wrapper : Function0<String> by // newline\n ::label",
+            r#"val x = "outer ${"inner ${object: Api by api}"}""#,
+            r#"val x = """outer ${"inner ${object: Function0<String> by /* note */ ::label}"}""""#,
+            r#"val x = "outer ${run { class W: Api by a; W() }}""#,
             "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
             "import x.Api\nimport y.Api\nclass W(x: Api) : Api by x",
             "class W(x: Api) : Foo, Api by x",

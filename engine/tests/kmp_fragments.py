@@ -217,6 +217,14 @@ inline fun label(f: (String) -> String) = f("initial")
     banner.write_text(BANNER.replace("revision-000", "after-error"))
     compare("after error")
 
+    # A function reference starts with a colon but is a real supertype
+    # delegate. Prove the guard remains in force on an existing file set.
+    source("Wrapper", "class Wrapper : Function0<String> by /* delegate */ ::runLabel")
+    compare("callable delegate added", whole=True)
+    banner.write_text(BANNER.replace("Panel(item)", 'render(prefix.trim())\n    Panel(item)'))
+    step = compare("structural edit beside callable delegate", whole=True)
+    assert "full compilation for Kotlin Multiplatform" in step["why"], step
+
 
 if __name__ == "__main__":
     for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
