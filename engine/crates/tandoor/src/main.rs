@@ -30,6 +30,7 @@ mod lint_keep;
 mod licensee;
 mod moving;
 mod symbols;
+mod native;
 mod ndkbuild;
 mod package;
 mod paparazzi;
@@ -750,6 +751,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
         v["settings"] = e.settings().json();
+        if let Some(stats) = e.native_d8().stats() { v["nativeD8"] = stats; }
         if steps && r.is_ok() { v["libraryDexKeys"] = serde_json::json!(e.library_dex_keys()); }
         if let Some(path) = symbols { v["nativeSymbols"] = path.to_string_lossy().into_owned().into(); }
         if let Some(id) = launched { v["started"] = id.into(); }
