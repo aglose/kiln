@@ -1,0 +1,26 @@
+[
+ {
+  "app": "homesafe",
+  "case": "optimized",
+  "runner": 1,
+  "settings": "off,later"
+ },
+ {
+  "app": "kotlinconf",
+  "case": "optimized",
+  "runner": 1,
+  "settings": "off,later"
+ },
+ {
+  "app": "homesafe",
+  "case": "optimized",
+  "runner": 2,
+  "settings": "off,later"
+ },
+ {
+  "app": "kotlinconf",
+  "case": "optimized",
+  "runner": 2,
+  "settings": "off,later"
+ }
+]
