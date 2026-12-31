@@ -184,6 +184,11 @@ class Packages(unittest.TestCase):
         self.assertEqual(self.manager, [NDK])
         self.nothing()
 
+    def test_a_jdk_without_some_files_is_no_error(self):
+        (self.root / "lib").mkdir()
+        (self.root / "lib/modules").write_bytes(b"1")
+        sdk.warm(self.root)
+
     def test_the_known_license(self):
         self.assertEqual(sdk.accepted("a\n b  c\n\nd "), hashlib.sha1(b"a b c\n\nd").hexdigest())
 

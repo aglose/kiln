@@ -27,7 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from threading import Condition
+from threading import Condition, Thread
 import time
 from xml.etree import ElementTree
 import zlib
@@ -389,6 +389,14 @@ def begin(packages):
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
 
 
+def warm(java):
+    """Reads the parts of the JDK that every start of Java needs, so that the build finds them in memory. The disk of a new machine is slow."""
+    for name in ("lib/modules", "lib/server/libjvm.so", "lib/server/classes.jsa"):
+        with contextlib.suppress(OSError), open(Path(java) / name, "rb", buffering=0) as f:
+            while f.read(1 << 20):
+                pass
+
+
 def work(files):
     """That process. Compilers go before it, if there are any."""
     os.nice(10)
@@ -398,6 +406,8 @@ def work(files):
         fd = files.pop(path)
         os.write(fd, words.encode())
         os.close(fd)
+    if os.environ.get("JAVA_HOME"):
+        Thread(target=warm, args=[os.environ["JAVA_HOME"]], daemon=True).start()
     try:
         install([*files], ready=lambda path: say(path, "installed"))
     except BaseException as error:
