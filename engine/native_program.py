@@ -179,14 +179,16 @@ def check(project, program, args):
             # With a mark for each start, because Tandoor would hide a program that does not run.
             mark = Path(tmp) / "started"
             wrapped = script(Path(tmp) / f"program-{variant}", f'echo >> "{mark}"; "{Path(program).resolve()}" "$@"')
-            usual, made = (clean_build(project, p, Path(tmp) / f"{variant}-{n}", variant, args) for n, p in enumerate(("off", wrapped)))
+            found = []
+            for how in ("off", wrapped):
+                # In the same folder, because Kotlin's records name the sources that were generated there.
+                found.append(clean_build(project, how, Path(tmp) / "build", variant, args))
+                shutil.rmtree(Path(tmp) / "build")
             if not mark.is_file():
                 raise ValueError("the program was not used")
             mark.unlink()
-            compare(usual, made, variant)
-            print(f"{variant}: the same {len(made)} files")
-            for n in range(2):
-                shutil.rmtree(Path(tmp) / f"{variant}-{n}")
+            compare(*found, variant)
+            print(f"{variant}: the same {len(found[0])} files")
 
 
 def make(project, out, args):

@@ -61,15 +61,13 @@ jobs:
         run: |
           mkdir dist
           python3 -Bu engine/native_program.py make app dist/program :app:androidApp
-      - name: Compare a debug and a release build with those of the ordinary jar
-        run: python3 -Bu engine/native_program.py check app dist/program :app:androidApp
       - name: Pack
         id: pack
         run: |
           set -euo pipefail
           key=$(python3 -B engine/native_program.py key app)
+          mv dist/program program
           cd dist
-          rm program
           mv program.gz tandoor-native-linux-x64.gz
           cp "$GRAALVM_HOME/LICENSE.txt" LICENSE-GraalVM.txt
           sum=$(sha256sum tandoor-native-linux-x64.gz | cut -d' ' -f1)
@@ -77,6 +75,9 @@ jobs:
           printf '```\n%s\n```\n' "$(cat released.txt)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "native-${{ matrix.builder }}", path: dist/, if-no-files-found: error, retention-days: 7, compression-level: 0 }
+      # After the upload, so that whoever looks for a difference has the program. Nothing is published unless this passes.
+      - name: Compare a debug and a release build with those of the ordinary jar
+        run: python3 -Bu engine/native_program.py check app program :app:androidApp
 
   publish:
     name: Publish ${{ matrix.builder }}
