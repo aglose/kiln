@@ -35,6 +35,7 @@ def variant(**change):
 
 
 PLANS = {
+    "inline": {"today": TODAY, "JVM default": variant(inline=None), "hot 40": variant(inline=40), "hot 100": variant(inline=100)},
     "profile": {"today": TODAY, "profiled": variant(profile=True)},
     "at-once": {"today": TODAY, "one": variant(at_once=1, heap=2048), "two": variant(at_once=2, heap=3072), "four": variant(at_once=4, heap=5120)},
     "compiler": {"today": TODAY, "java's own thresholds": variant(options=PARALLEL), "C1 only": variant(options=[*PARALLEL, "-XX:TieredStopAtLevel=1"]),
@@ -136,6 +137,8 @@ def replay(root, home, jobs, setting, folder, log):
             subprocess.run([java.with_name("jar"), "cf", jar, "-C", folder / "classes", "."], check=True)
         main = ["-cp", f"{jar}{os.pathsep}{home / 'lib/lint-classpath.jar'}", "LintJobs"]
         options = [f"-XX:SharedArchiveFile={archive}"] if archive.exists() else [f"-XX:ArchiveClassesAtExit={archive}"]
+    if setting["at_once"] >= 3 and (limit := setting.get("inline", 70)) is not None:
+        options.append(f"-XX:FreqInlineSize={limit}")
     if setting.get("profile"):
         options += [f"-XX:StartFlightRecording=filename={folder / 'lint.jfr'},settings={HERE / 'lint_profile.jfc'},dumponexit=true", "-XX:FlightRecorderOptions=stackdepth=512",
                     f"-Xlog:exceptions=info:file={folder / 'thrown.log'}::filesize=0"]

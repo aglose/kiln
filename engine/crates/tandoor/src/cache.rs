@@ -983,7 +983,7 @@ fn read_seed_record(dir: &Path) -> Option<(crate::engine::Rec, String)> {
 
 // Include hidden files and empty directories. A best-effort listing could
 // silently publish a partial compiler cache on I/O errors.
-fn copy_seed(from: &Path, to: &Path, parts: &[&str], threads: usize) -> Res<String> {
+pub(crate) fn copy_seed(from: &Path, to: &Path, parts: &[&str], threads: usize) -> Res<String> {
     fn visit(src: &Path, dst: &Path, paths: &mut Vec<PathBuf>, rel: &Path) -> Res {
         let path = src.join(rel);
         let meta = fs::symlink_metadata(&path).map_err(err(&path))?;

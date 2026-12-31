@@ -151,6 +151,25 @@ Every line `uses: aglose/tandoor/actions/NAME@TANDOOR_COMMIT` below needs a full
       build-tools;36.0.0
 ```
 
+The packages of `sdk-packages` come while the engine is fetched and its attestation is checked. On Linux x64 [a script](sdk_packages.py) installs them instead of `sdkmanager`: it gets the parts of an archive over four connections, unpacks files as their bytes arrive, and puts the package in its place only after size and checksum of the whole archive are those of Google's list. Files, links and permissions are the same as from `sdkmanager`. What the script does not know, such as emulators or a license that nobody accepted on this machine, it leaves to `sdkmanager`. A package that the runner image already has costs 0.1 s. Run `setup-java` before this action: meanwhile the script also reads the JDK into memory, where the build then finds it.
+
+`ndk-later: true` does not wait for the NDK, usually the largest package. The build starts and waits for the NDK where it needs it: with C or C++ code at once, otherwise only to strip the libraries of an APK or bundle at the end. If the NDK does not come, the build fails. Set it only if nothing else in the job uses the NDK. With an engine that does not know this, the step waits as before.
+
+Most of the step's 3 to 5 s is waiting for the attestation. To use that time, give `step: start` first and `step: finish` right before the build, with what else the job has to fetch between them:
+
+```yaml
+- uses: actions/setup-java@v6
+  with: { distribution: temurin, java-version: 21 }
+- uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
+  with: { step: start, pin-file: tandoor.pin, sdk-packages: "platforms;android-36" }
+- uses: actions/cache/restore@v5     # and other steps that only fetch
+  with: { path: ~/.cache/tandoor, key: "..." }
+- uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
+  with: { step: finish }
+```
+
+`finish` fails if a check failed, and only then is the program on `PATH`. Run no code of the project between the two, and put `compiled-outputs` after `finish`, since it needs the program.
+
 One pin file for all workflows matters: outputs of another engine are never found. `source: true` compiles the commit if the pin has no SHA-256 or the machine is not Linux x64, and keeps the program in the cache. Use it to try a commit that is not published yet. Never set it in a release job. If a published binary fails its checks, the job stops, whatever `source` says.
 
 ### Compiled outputs
