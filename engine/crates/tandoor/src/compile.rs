@@ -1123,6 +1123,7 @@ impl Engine {
                 None
             }
             Some(o) if metro_edit.is_some()
+                && o.gives.len() == o.files.len() + 1
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
             Some(o) if metro => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
@@ -1242,6 +1243,7 @@ impl Engine {
             edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
         }
         let mut compile_tools = None;
+        let mut valid_ic = true;
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
@@ -1267,13 +1269,13 @@ impl Engine {
             // Diagnostics must not affect action, seed or exact undo keys.
             let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
             if trace { q = q.with("fanout", "true"); }
+            let reuse_contributions = metro_inputs.is_some() && self.p.kotlin_version == "2.4.21"
+                && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
                 self.forget(&step)?;
                 let version = if emit { &abi_id } else { &step };
-                let reuse_contributions = self.p.kotlin_version == "2.4.21"
-                    && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
                 self.metro_compile(&at, q, edit, &mut why, version, reuse_contributions).map(|(answer, checked)| {
                     snapshot = checked;
                     answer
@@ -1287,6 +1289,9 @@ impl Engine {
                 let report = crate::lookups::fanout(&a.msg, &r.files, &modified, extra, mode, &self.dir);
                 self.fanout.lock().unwrap().insert(step.clone(), report);
             }
+            // A failed diagnostic cache write must not invalidate a good build
+            // or leave stale warnings eligible for IC or exact undo.
+            if reuse_contributions { valid_ic = crate::metro::save_warnings(&at, &a); }
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();
@@ -1322,11 +1327,11 @@ impl Engine {
         remove(&busy)?;
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
-        if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
+        if let Some(key) = key.filter(|_| valid_ic && !restored && !cached && (!kmp || old.is_none())) {
             self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
         }
         // Action-cache hits do not carry the IC state for these classes.
-        if let Some(mut inputs) = metro_inputs.filter(|_| !cached) {
+        if let Some(mut inputs) = metro_inputs.filter(|_| valid_ic && !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { inputs.push(cache); r.gives = inputs; }
         }
         if let Some((sources, _)) = fixed {

@@ -14,7 +14,9 @@ final class Calls {
         op.getCompilerArguments().applyArgumentStrings(args);
         if (in.m.containsKey("ic")) {
             var ic = Path.of(in.one("ic")); var known = in.one("changes").equals("known");
-            var o = op.snapshotBasedIcConfigurationBuilder(ic, known ? new SourcesChanges.Known(in.files("modified"), in.files("removed")) : SourcesChanges.Unknown.INSTANCE, in.paths("snapshot"), ic.resolve("libs.bin"));
+            var modified = in.files("modified");
+            modified.addAll(in.files("alias-witness"));
+            var o = op.snapshotBasedIcConfigurationBuilder(ic, known ? new SourcesChanges.Known(modified, in.files("removed")) : SourcesChanges.Unknown.INSTANCE, in.paths("snapshot"), ic.resolve("libs.bin"));
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.ROOT_PROJECT_DIR, Path.of(in.one("root")));
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.MODULE_BUILD_DIR, Path.of(in.one("module-out")));
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.KEEP_IC_CACHES_IN_MEMORY, true);

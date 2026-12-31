@@ -122,12 +122,18 @@ pub fn fanout(
     out: &Path,
 ) -> serde_json::Value {
     let kotlin = |path: &&String| path.ends_with(".kt");
-    let requested: HashSet<_> = modified.iter().filter(kotlin).map(String::as_str).collect();
+    let mut requested: HashSet<_> = modified.iter().filter(kotlin).map(String::as_str).collect();
+    // An isolated alias sends an unchanged witness straight to the compiler.
+    // Count it once and only on the accepted incremental result.
+    let witness = mode == "incremental" && answer.get("alias-witness").is_some_and(|path| {
+        path.ends_with(".kt") && files.contains_key(path)
+            && answer.list("compiled").any(|f| f == path) && requested.insert(path)
+    });
     let mut report = serde_json::json!({
         "mode": mode,
         "sources": files.keys().filter(kotlin).count(),
         "requested": requested.len(),
-        "added": extra,
+        "added": extra + usize::from(witness),
     });
     if mode == "retry" { return report; }
     let rounds = answer.list("round-size").map(str::parse::<usize>).collect::<Result<Vec<_>, _>>();
@@ -177,6 +183,16 @@ mod tests {
         }));
         assert!(report(&answer, "retry").get("compiled").is_none());
         assert!(report(&Msg::default(), "incremental").get("compiled").is_none());
+        let with = answer.clone().with("alias-witness", "out/ksp/c.kt");
+        let accepted = report(&with, "incremental");
+        assert_eq!(accepted["requested"], 3);
+        assert_eq!(accepted["added"], 2);
+        assert_eq!(accepted["additional"], 0);
+        assert_eq!(report(&with, "retry"), report(&answer, "retry"));
+        for path in ["b.kt", "unknown.kt"] {
+            let uncounted = answer.clone().with("alias-witness", path);
+            assert_eq!(report(&uncounted, "incremental"), report(&answer, "incremental"));
+        }
         let invalid = answer.with("compiled", "/private/foreign.kt");
         assert!(report(&invalid, "incremental").get("compiled").is_none());
     }

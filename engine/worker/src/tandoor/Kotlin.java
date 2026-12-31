@@ -153,6 +153,10 @@ final class Kotlin {
         });
         if (fanout != null) fanout.save(out);
         if (names != null) {
+            // A later IC round may add callers beyond the requested roots.
+            // An isolated signature needs fresh lookup rows for all of them.
+            if (in.on("verify-readers") && !names.of.keySet().equals(new HashSet<>(out.all("compiled"))))
+                return;
             boolean merge = in.m.containsKey("ic") && in.one("changes").equals("known");
             if (names.save(Path.of(in.one("names")), merge, new HashSet<>(in.all("source"))))
                 out.put("metro-verified", "true");

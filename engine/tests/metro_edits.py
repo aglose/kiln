@@ -99,7 +99,7 @@ import dev.zacsweers.metro.Inject
 """)
 
 
-def build(root, label, *flags, check_restore=False):
+def build(root, label, *flags, check_restore=False, diagnostics=False):
     start = time.monotonic()
     proc = subprocess.run(["tandoor", "build", "--json", *flags], cwd=root,
                           stdout=subprocess.PIPE, text=True)
@@ -126,7 +126,10 @@ def build(root, label, *flags, check_restore=False):
             files.extend([out / "classes" / version["classes"], Path(version["snap"])])
     files.extend(out.glob("*/names"))
     files.append(Path(report["apk"]))
-    return elapsed, compiled, {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in files}
+    outputs = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in files}
+    if diagnostics:
+        outputs["warnings"] = sorted((w for w in report["warnings"] if w.get("file")), key=lambda w: w["file"])
+    return elapsed, compiled, outputs
 
 
 def run(root, args):
@@ -209,35 +212,97 @@ import dev.zacsweers.metro.*
 }}
 """)
     edit(root, graph, 0, 0, "Int", "Clock", 0)
-    write(src / "Reader.kt", "package demo.app\nfun read() = title()\n")
+    write(src / "Reader.kt", "package demo.app\nfun read(): String = title()\n")
+    write(src / "PlainWarn.kt", 'package demo.app\nfun warn() { println("plain".toString()) }\n')
     entry = src / "Entry0.kt"
     title = src / "Title.kt"
+    # A file with only shared plugin reads can witness their omission.
+    write(src / "Empty.kt", "")
+    write(src / "Divider.kt", "package demo.ui\nclass Divider(val label: String)\n")
+    adapter = src / "Adapter.kt"
+    def imported(alias):
+        suffix = f" as {alias}" if alias else ""
+        return f"""package demo.app
+import demo.ui.Divider{suffix}
+class Adapter {{
+    fun make(label: String): Any {{ return {alias or "Divider"}(label) }}
+}}
+"""
+    write(adapter, imported(""))
     original = entry.read_text()
-    build(root, "contributions")
+    warned = original.replace('println("entry")', 'println("entry".toString())')
+    write(entry, warned)
+    _, _, initial = build(root, "contributions", diagnostics=True)
+    assert any(w["file"].endswith("Entry0.kt") for w in initial["warnings"])
+    assert any(w["file"].endswith("PlainWarn.kt") for w in initial["warnings"])
+    plugin_dir = root / ".tandoor/debug/app/ic/caches-jvm/compilerPluginFiles"
+
+    def table():
+        return {p.name: hashlib.sha256(p.read_bytes()).digest() for p in plugin_dir.iterdir() if p.is_file()}
+
+    first_table = table()
+    assert "sources-referenced-by-plugins.tab" in first_table
     flags = ["--locked", "--offline"]
     expected = []
     for label, value, annotated in [
-        ("plain", 1, False), ("again", 2, False), ("annotated", 2, True),
+        ("plain", 1, False), ("undo", 0, False), ("redo", 1, False),
+        ("restart", 2, False), ("annotated", 2, True),
         ("post-annotation", 3, True), ("signature", 4, True), ("post-signature", 5, True),
+        ("annotated caller", 5, True), ("signature with annotated caller", 6, True),
+        ("remove contribution", 6, True), ("after removal", 7, True),
     ]:
-        arg = "arg: Int = 0" if value >= 4 else ""
+        arg = "arg: Long = 0" if value >= 6 else "arg: Int = 0" if value >= 4 else ""
         write(title, f'package demo.app\nfun title({arg}): String = "Welcome {value}"\n')
-        write(entry, original.replace("entry", "edited") if annotated else original)
-        _, _, outputs = build(root, label, *flags)
+        if label == "restart":
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)
+        text = warned.replace("entry", "edited") if annotated else warned
+        if "caller" in label:
+            text = text.replace('println("edited".toString())', 'println(title())')
+        if label in ("remove contribution", "after removal"):
+            text = original.replace("@ContributesIntoSet(AppScope::class) ", "")
+        write(entry, text)
+        _, _, outputs = build(root, label, *flags, diagnostics=True)
+        if label not in ("undo", "redo"):
+            expected.append((label, title.read_text(), text, adapter.read_text(), outputs))
+        if not annotated:
+            assert table() == first_table, label
+        if label == "remove contribution":
+            assert any(p.endswith("AppGraph$Impl.class") and outputs[p] != expected[-2][-1][p] for p in outputs)
+            continue
         steps = json.loads((root / ".tandoor/why.json").read_text())["modules"][":app"]
         step = next(s for s in steps if s["step"] == ":app kotlin")
+        if label in ("undo", "redo"):
+            assert step["why"] == "restored previous Kotlin outputs", step
+            assert outputs == (initial if label == "undo" else expected[0][-1]), label
+            continue
         fanout = step["fanout"]
+        if label == "signature with annotated caller":
+            assert fanout["mode"] == "retry", step
+            continue
         assert fanout["mode"] == "incremental", step
-        if label in ("annotated", "signature"):
+        if label in ("annotated", "annotated caller"):
             assert fanout["compiled"] >= 8, step
+        elif label == "signature":
+            assert "reused unchanged contributions" in step["why"], step
+            assert fanout["rounds"] == [2, 3] and fanout["compiled"] == 3, step
         else:
             assert fanout["rounds"] == [1] and fanout["compiled"] == 1, step
-        expected.append((label, title.read_text(), entry.read_text(), outputs))
-    for label, text, contribution, outputs in expected:
+    for label, alias in [("alias", "RowDivider"), ("rename alias", "LineDivider")]:
+        write(adapter, imported(alias))
+        _, _, outputs = build(root, label, *flags, diagnostics=True)
+        steps = json.loads((root / ".tandoor/why.json").read_text())["modules"][":app"]
+        step = next(s for s in steps if s["step"] == ":app kotlin")
+        assert step["fanout"]["mode"] == "incremental" and step["fanout"]["rounds"] == [2], step
+        assert "reused unchanged contributions" in step["why"], step
+        stats = step["fanout"]
+        assert (stats["requested"], stats["added"], stats["additional"]) == (2, 1, 0), step
+        expected.append((label, title.read_text(), entry.read_text(), adapter.read_text(), outputs))
+    for label, text, contribution, adapted, outputs in expected:
+        write(adapter, adapted)
         write(title, text)
         write(entry, contribution)
         shutil.rmtree(root / ".tandoor/debug")
-        _, _, clean = build(root, "clean " + label, *flags)
+        _, _, clean = build(root, "clean " + label, *flags, diagnostics=True)
         assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
 
 

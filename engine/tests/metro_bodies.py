@@ -214,6 +214,19 @@ class Child : Parent() {
             shutil.rmtree(out)
             assert outputs == build("clean " + label, text), label
 
+        # Explicit and star imports both probe the implicit receiver.
+        write(src / "Extensions.kt", "package demo.extra\nfun String.decorateText() = trim()\n")
+        extension = """package demo.app
+import demo.extra.decorateText
+""" + ui + """fun Header() { println("extension") }
+fun String.render() { run { decorateText() } }
+"""
+        build("extension baseline", extension)
+        wildcard = extension.replace("extra.decorateText", "extra.*")
+        outputs = build("extension wildcard", wildcard, reference)
+        shutil.rmtree(out)
+        assert outputs == build("clean extension wildcard", wildcard)
+
         # A change of star import can alter a public signature with no
         # textual change at the declaration. Reject the entire attempt.
         for package in ("one", "two"):

@@ -150,7 +150,18 @@ final class Names implements CompilerLookupTracker {
                 after = new HashSet<>(after);
                 after.add(change.pkg());
             }
-            if (!scopes.equals(after) || before.stream().anyMatch(Names::plugin)) return false;
+            if (before.stream().anyMatch(Names::plugin) || !scopes.containsAll(after)) return false;
+            if (!scopes.equals(after)) {
+                // Replacing an explicit extension import with its package's
+                // star keeps probes on implicit receivers. Require the same
+                // spelling and prior reads. Never authorize a receiver delta.
+                if (a < 0 || b >= 0 || !change.oldLocal().equals(to) || !from.endsWith("." + to)
+                        || !edit.oldStars.isEmpty() || !edit.newStars.equals(before)) return false;
+                for (String scope : scopes) if (!after.contains(scope)) {
+                    long probe = hash(scope, to);
+                    if (GRAPH.contains(probe) || Arrays.binarySearch(old, probe) < 0) return false;
+                }
+            }
             for (String scope : before) {
                 long source = hash(scope, from.substring(a + 1));
                 if (GRAPH.contains(source) || Arrays.binarySearch(old, source) < 0) return false;

@@ -172,6 +172,30 @@ public final class AndroidTest {
         check("remove both stars", drop.save(saved, true, sources));
         check("retire only wildcard probes", Arrays.equals(baseline, Files.readAllBytes(saved)));
 
+        // An implicit receiver lookup survives the change from an
+        // explicit extension import to a star. It must already be present.
+        var extension = new Names();
+        extension.recordLookup("Screen.kt", "one", null, "decorate");
+        extension.recordLookup("Screen.kt", "ui.Sheet", null, "decorate");
+        extension.recordLookup("Graph.kt", "demo", null, "graph");
+        extension.save(saved, false, sources);
+        byte[] explicit = Files.readAllBytes(saved);
+        for (String mode : List.of("new receiver", "missing receiver", "missing package", "missing import", "ok")) {
+            var ic = new Names(new Msg().put("verify-metro", "true").put("modified", "Screen.kt")
+                .put("rename-file", "Screen.kt").put("rename-package", "demo").put("rename-from", "*").put("rename-to", "*one")
+                .put("rename-file", "Screen.kt").put("rename-package", "demo").put("rename-from", "one.decorate").put("rename-to", "decorate"));
+            if (!mode.equals("missing receiver")) ic.recordLookup("Screen.kt", "ui.Sheet", null, "decorate");
+            if (!mode.equals("missing package")) ic.recordLookup("Screen.kt", "demo", null, "decorate");
+            if (!mode.equals("missing import")) ic.recordLookup("Screen.kt", "one", null, "decorate");
+            if (mode.equals("new receiver")) ic.recordLookup("Screen.kt", "ui.Other", null, "decorate");
+            check("extension star " + mode, ic.save(saved, true, sources) == mode.equals("ok"));
+            if (!mode.equals("ok")) check("failed star is atomic", Arrays.equals(explicit, Files.readAllBytes(saved)));
+        }
+        extension.recordLookup("Screen.kt", "demo", null, "decorate");
+        byte[] accepted = Files.readAllBytes(saved);
+        extension.save(saved, false, sources);
+        check("keep receiver and add package probe", Arrays.equals(accepted, Files.readAllBytes(saved)));
+
         // A partial compile can omit graph reads even in files it recompiles
         // unchanged. An edited second file cannot establish that omission.
         var files = Set.of("Screen.kt", "Other.kt", "Graph.kt");

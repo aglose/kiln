@@ -4,7 +4,7 @@ use crate::{
     engine::{Engine, Rec, Res, Ver},
     files::remove,
     shape,
-    worker::{Answer, Msg},
+    worker::{Answer, Msg, Note},
 };
 use std::{collections::{BTreeMap, HashSet}, fs, path::Path};
 
@@ -56,26 +56,141 @@ pub struct Edit {
 pub struct Outside {
     every: HashSet<u64>,
     pub witnesses: Vec<String>,
+    // Keep old rows for the ABI reader check on isolated local edits.
+    local: Option<crate::lookups::Rows>,
 }
 
-// Kotlin 2.4.21 unconditionally adds the previous plugin sources to *every*
-// round and deletes their generated outputs. For a single neutral edit to a
-// plain file, keep this table and the corresponding outputs together. The
-// caller has already verified the digest of the entire IC tree. Never parse
-// or rewrite individual entries in Kotlin's persistent maps.
-fn plain_body(request: &Msg, edit: &Edit) -> bool {
-    if edit.outside.is_some() || !edit.files.is_empty()
-        || request.get("libs-same") != Some("true") || request.get("removed").is_some()
+// This sidecar is covered by the IC tree digest and exact local history.
+// Portable actions never include IC. Each accepted compile replaces the
+// previous set, including when warnings were fixed or the trial retried.
+pub fn save_warnings(at: &Path, answer: &Answer) -> bool {
+    let notes: Vec<_> = answer.notes.iter().filter(|n| !n.error && n.text.starts_with("file://"))
+        .map(|n| &n.text).collect();
+    serde_json::to_vec(&notes).is_ok_and(|bytes| {
+        crate::files::put(&at.join("ic/metro-warnings.json"), &bytes).is_ok()
+    })
+}
+
+fn replay_warnings(request: &Msg, answer: &mut Answer, previous: Vec<String>) {
+    if previous.is_empty() { return; }
+    let Some(root) = request.get("root").map(Path::new) else { return };
+    let location = |text: &str| crate::Problem::of(root, text).file.map(|f| root.join(f));
+    let mut files: HashSet<_> = request.list("source").map(Path::new).collect();
+    for file in answer.msg.list("compiled") { files.remove(Path::new(file)); }
+    for path in answer.notes.iter().filter_map(|n| location(&n.text)) { files.remove(path.as_path()); }
+    for text in previous {
+        if location(&text).is_some_and(|file| files.contains(file.as_path())) {
+            answer.notes.push(Note { text, error: false });
+        }
+    }
+}
+
+// The fingerprint records qualified imports only for calls confined to a
+// body. A changed target or a wildcard can affect declarations elsewhere.
+fn same_target_alias(changes: &Changes) -> bool {
+    let Some((before, after)) = changes.first().filter(|_| changes.len() == 1) else { return false };
+    fn target(s: &str) -> &str { s.split_once(" as ").map_or(s, |(path, _)| path) }
+    before != after && target(before).contains('.') && target(before) == target(after)
+}
+
+// Kotlin 2.4.21 adds the previous plugin sources to every round and deletes
+// their outputs. After verifying the entire IC tree, keep the table and its
+// outputs together for one unannotated body. An alias also needs independent
+// evidence for omitted shared reads. Hand Kotlin one more unannotated source
+// without passing it off to Names as an actual edit.
+fn isolation<'a>(at: &Path, request: &'a Msg, edit: &Edit) -> Option<Vec<&'a str>> {
+    if let Some(outside) = &edit.outside {
+        return plain_local(request, outside).then(|| request.list("modified").collect());
+    }
+    if request.get("libs-same") != Some("true")
+        || request.get("removed").is_some() { return None; }
+    let mut modified = request.list("modified");
+    let file = modified.next()?;
+    if modified.next().is_some() || !file.ends_with(".kt") || fs::read(file).ok()?.contains(&b'@') { return None; }
+    if edit.files.is_empty() { return Some(vec![file]); }
+    let [(path, _, changes)] = edit.files.as_slice() else { return None; };
+    if file != path || !same_target_alias(changes) { return None; }
+    let rows = crate::lookups::raw_rows(&fs::read(at.join("names")).ok()?).ok()?;
+    let mut choices: Vec<_> = request.list("source").filter_map(|f| {
+        let row = rows.get(f)?.as_ref()?;
+        (f != file && f.ends_with(".kt") && !Path::new(f).starts_with(at) && !row.is_empty())
+            .then_some((row.len(), f))
+    }).collect();
+    choices.sort_unstable();
+    let (_, witness) = choices.into_iter().find(|&(_, f)| {
+        fs::read(f).is_ok_and(|s| !s.contains(&b'@'))
+    })?;
+    Some(vec![file, witness])
+}
+
+fn only_modified(expected: &[&str], answer: &Msg) -> bool {
+    answer.get("rounds") == Some("1") && answer.list("round-size").eq([expected.len().to_string()])
+        && answer.list("compiled").count() == expected.len()
+        && expected.iter().all(|f| answer.list("compiled").any(|s| s == *f))
+}
+
+// A graph may inherit a member without an ordinary call to it. Only try
+// isolation when the edited file contains just top-level ordinary functions.
+// The old and new frames were already checked equal in outside_metro.
+fn ordinary_functions(text: &str) -> bool {
+    if text.contains('@') { return false; }
+    let Some(header) = text.split_inclusive('\n').next() else { return false };
+    shape::frame(header).is_some_and(|empty| shape::frame(text).as_ref() == Some(&empty))
+}
+
+fn plain_local(request: &Msg, outside: &Outside) -> bool {
+    if outside.local.is_none() || request.get("libs-same") != Some("true")
+        || request.get("removed").is_some()
+        || request.list("modified").count() != outside.witnesses.len() + 1
     { return false; }
-    let mut files = request.list("modified");
-    let Some(file) = files.next() else { return false };
-    files.next().is_none() && file.ends_with(".kt")
-        && fs::read(file).is_ok_and(|s| !s.contains(&b'@'))
+    // Witnesses are unchanged plain Kotlin files by construction.
+    let mut edits = request.list("modified").filter(|p| !outside.witnesses.iter().any(|w| w == *p));
+    let Some(file) = edits.next() else { return false };
+    edits.next().is_none() && file.ends_with(".kt")
+        && fs::read_to_string(file).is_ok_and(|text| ordinary_functions(&text))
 }
 
-fn only_modified(request: &Msg, answer: &Msg) -> bool {
-    answer.get("rounds") == Some("1") && answer.list("round-size").eq(["1"])
-        && answer.list("compiled").eq(request.list("modified"))
+// plain_readers requires every affected source to have been compiled.
+// Replay prior warnings only for other, known sources. An unrecognized
+// warning location or one on a changed input forces a fresh compile.
+fn unaffected_warnings(request: &Msg, answer: &Msg, notes: &[String]) -> bool {
+    if notes.is_empty() { return true; }
+    let Some(root) = request.get("root").map(Path::new) else { return false };
+    let mut unaffected: HashSet<_> = request.list("source").map(Path::new).collect();
+    for p in answer.list("compiled") { unaffected.remove(Path::new(p)); }
+    notes.iter().all(|note| crate::Problem::of(root, note).file
+        .is_some_and(|p| unaffected.contains(root.join(p).as_path())))
+}
+
+// Every caller recompiled by Kotlin must itself be plain. The previous
+// plugin table cannot cover a newly emitted annotation or graph. Independently
+// check the old lookup rows so a caller skipped by IC cannot hide a change.
+fn plain_readers(request: &Msg, answer: &Msg, outside: &Outside, diff: &HashSet<u64>) -> bool {
+    let Some(rows) = &outside.local else { return false };
+    // The last round contains the earlier roots again. The worker sends
+    // one distinct path per file across all rounds.
+    let compiled: HashSet<&str> = answer.list("compiled").collect();
+    let counts: Option<Vec<usize>> = answer.list("round-size").map(|s| s.parse().ok()).collect();
+    let Some(counts) = counts else { return false };
+    if counts.is_empty() || answer.get("rounds").and_then(|s| s.parse().ok()) != Some(counts.len())
+        || counts[0] != request.list("modified").count()
+        || counts.iter().any(|&n| n == 0 || n > compiled.len())
+        || counts.last() != Some(&compiled.len())
+        || !request.list("modified").all(|f| compiled.contains(f)) { return false; }
+    if !compiled.iter().all(|&p| p.ends_with(".kt") && rows.contains_key(p)) { return false; }
+    for (path, row) in rows {
+        let Some(row) = row else { return false };
+        let affected = diff.iter().any(|h| row.binary_search_by_key(&(*h as i64), |x| *x as i64).is_ok());
+        if !compiled.contains(path.as_str()) {
+            if affected { return false; }
+            continue;
+        }
+        // A witness is already known to be unannotated and unchanged. If
+        // it also reads a changed name, check it like any other caller.
+        if !affected && outside.witnesses.contains(path) { continue; }
+        if !fs::read_to_string(path).is_ok_and(|text| ordinary_functions(&text)) { return false; }
+    }
+    true
 }
 
 /// Per source below `dir` its [`shape::frame`].
@@ -221,7 +336,9 @@ impl Engine {
         }).take(2).collect::<Vec<_>>();
         let witnesses = witnesses(&every, &plain(true), &plain(false));
         if witnesses.is_empty() { return Ok(None); }
-        Ok(Some(Edit { files: vec![], outside: Some(Outside { every, witnesses }) }))
+        let local = (changed.len() == 1 && old.saw == new.saw && old.compiled == new.compiled
+            && interfaces.is_empty()).then_some(rows);
+        Ok(Some(Edit { files: vec![], outside: Some(Outside { every, witnesses, local }) }))
     }
 
     /// The caller owns the busy marker. Nothing is indexed, cached or made
@@ -251,16 +368,23 @@ impl Engine {
         let worker = self.worker()?;
         let plugins = at.join("ic/caches-jvm/compilerPluginFiles");
         let saved = at.join("ic/previous-compilerPluginFiles");
-        let isolated = reuse_contributions
+        let previous = reuse_contributions.then(|| fs::read(at.join("ic/metro-warnings.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())).flatten();
+        let planned = (previous.is_some()
             && plugins.join("sources-referenced-by-plugins.tab").is_file()
-            && plain_body(&request, &edit)
-            && !saved.exists() && fs::rename(&plugins, &saved).is_ok();
-        if isolated {
-            // Require the compiler itself to confirm the one-file round,
-            // even when the user has not requested diagnostics.
-            if attempt.get("fanout").is_none() { attempt = attempt.with("fanout", "true"); }
-            check_abi = true;
+            && !saved.exists()).then(|| isolation(at, &request, &edit)).flatten()
+            .filter(|_| fs::rename(&plugins, &saved).is_ok());
+        let isolated = planned.is_some();
+        if isolated && edit.outside.is_some() { attempt = attempt.with("verify-readers", "true"); }
+        if let (None, Some([_, witness])) = (&edit.outside, planned.as_deref()) {
+            attempt = attempt.with("alias-witness", *witness);
         }
+        // Ordinary IC can also skip files that previously emitted warnings.
+        let carry = previous.as_ref().is_some_and(|notes| !notes.is_empty());
+        if (isolated || carry) && attempt.get("fanout").is_none() {
+            attempt = attempt.with("fanout", "true");
+        }
+        check_abi |= isolated;
         let result = worker.call(attempt);
         drop(worker);
         // Kotlin may itself fall back to rebuilding and clear the entire IC
@@ -269,7 +393,9 @@ impl Engine {
         let restored = !isolated || (remove(&plugins).is_ok() && fs::rename(&saved, &plugins).is_ok());
         let verified = result.ok().filter(|a| {
             restored && !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
-                && (!isolated || only_modified(&request, &a.msg))
+                && (!carry || a.msg.get("compiled").is_some() && request.list("modified")
+                    .all(|p| a.msg.list("compiled").any(|f| f == p)))
+                && (edit.outside.is_some() || planned.as_deref().is_none_or(|files| only_modified(files, &a.msg)))
         });
         if let (Some(answer), Some(outside)) = (&verified, &edit.outside) {
             // Whatever changed in the module's own declarations must be out of Metro's sight as well.
@@ -278,13 +404,18 @@ impl Engine {
                 let snap = self.snapshot(&at.join("kotlin"), &tools)?;
                 let one = |snap: &str| [(version.to_string(), Ver { snap: snap.into(), ..Default::default() })];
                 let diff = self.changed_names(&one(&old.snap), &one(&snap), &tools)?;
-                if diff.get().unwrap().as_ref().map_err(String::clone)?.is_disjoint(&outside.every) {
-                    self.publish_warnings(answer);
+                let diff = diff.get().unwrap().as_ref().map_err(String::clone)?;
+                if diff.is_disjoint(&outside.every) && (!isolated || plain_readers(&request, &answer.msg, outside, diff)
+                    && previous.as_ref().is_some_and(|notes| unaffected_warnings(&request, &answer.msg, notes))) {
+                    let mut answer = verified.unwrap();
+                    if let Some(notes) = previous { replay_warnings(&request, &mut answer, notes); }
+                    self.publish_warnings(&answer);
                     why.push_str(", incremental Kotlin for an edit outside Metro");
-                    return Ok((verified.unwrap(), Some(snap)));
+                    if isolated { why.push_str(", reused unchanged contributions"); }
+                    return Ok((answer, Some(snap)));
                 }
             }
-        } else if let Some(answer) = verified {
+        } else if let Some(mut answer) = verified {
             // Imports and isolated edits must preserve the ABI. Reuse this
             // snapshot when indexing the result so it is taken just once.
             let checked = if check_abi {
@@ -300,9 +431,16 @@ impl Engine {
                 None
             };
             if !check_abi || checked.is_some() {
+                if let Some(notes) = previous { replay_warnings(&request, &mut answer, notes); }
                 // Publish diagnostics only once the entire batch is accepted.
                 self.publish_warnings(&answer);
-                why.push_str(if isolated {
+                // Record the extra compiler root only after both proofs passed.
+                if let Some([_, witness]) = planned.as_deref() {
+                    answer.msg = answer.msg.with("alias-witness", *witness);
+                }
+                why.push_str(if isolated && !edit.files.is_empty() {
+                    ", incremental Kotlin for Metro reference change, reused unchanged contributions"
+                } else if isolated {
                     ", incremental Kotlin for Metro body edit, reused unchanged contributions"
                 } else if edit.files.is_empty() {
                     ", incremental Kotlin for Metro body edit"
@@ -334,8 +472,23 @@ mod tests {
     use crate::engine::Ver;
 
     #[test]
+    fn only_replay_warnings_for_unchanged_inputs_without_fresh_diagnostics() {
+        let request = Msg::default().with("root", "/src").with("modified", "/src/Body.kt")
+            .all("source", ["/src/Body.kt", "/src/Entry.kt", "/src/Other.kt"]);
+        let mut answer = Answer { msg: Msg::default().with("compiled", "/src/Body.kt"), notes: vec![
+            Note { text: "file:///src/Other.kt:1:3 fresh".into(), error: false },
+        ] };
+        replay_warnings(&request, &mut answer, [
+            "file:///src/Body.kt:1:1 fixed", "file:///src/Entry.kt:1:3 unchanged",
+            "file:///src/Other.kt:1:3 stale", "file:///src/Missing.kt:1:1 missing", "global",
+        ].map(String::from).into());
+        assert_eq!(answer.notes.len(), 2);
+        assert_eq!(answer.notes[1].text, "file:///src/Entry.kt:1:3 unchanged");
+    }
+
+    #[test]
     fn isolated_body_requires_one_matching_file_in_one_confirmed_round() {
-        let request = Msg::default().with("modified", "Body.kt");
+        let request = ["Body.kt"];
         let round = Msg::default().with("rounds", "1").with("round-size", "1");
         assert!(!only_modified(&request, &Msg::default()));
         assert!(!only_modified(&request, &round));
@@ -344,6 +497,77 @@ mod tests {
         assert!(only_modified(&request, &ok));
         assert!(!only_modified(&request, &ok.clone().with("compiled", "Other.kt")));
         assert!(!only_modified(&request, &ok.with("round-size", "1")));
+    }
+
+    #[test]
+    fn isolated_alias_requires_one_stable_target_and_the_exact_witness() {
+        let alias = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert!(same_target_alias(&Changes::from([alias("a.Item", "a.Item as X")])));
+        assert!(same_target_alias(&Changes::from([alias("a.Item as X", "a.Item as Y")])));
+        assert!(!same_target_alias(&Changes::from([alias("a.Item", "b.Item as X")])));
+        assert!(!same_target_alias(&Changes::from([alias("*a", "*b")])));
+        assert!(!same_target_alias(&Changes::from([
+            alias("a.Item", "a.Item as X"), alias("read", "load"),
+        ])));
+        let expected = ["Body.kt", "Witness.kt"];
+        let round = Msg::default().with("rounds", "1").with("round-size", "2")
+            .with("compiled", "Witness.kt");
+        assert!(!only_modified(&expected, &round));
+        assert!(!only_modified(&expected, &round.clone().with("compiled", "Other.kt")));
+        assert!(only_modified(&expected, &round.with("compiled", "Body.kt")));
+    }
+
+    #[test]
+    fn isolated_signature_replays_only_unaffected_source_warnings() {
+        let request = Msg::default().with("root", "/src")
+            .with("source", "/src/Entry.kt").with("source", "/src/Title.kt")
+            .with("source", "/src/Reader.kt").with("modified", "/src/Title.kt");
+        let answer = Msg::default().with("compiled", "/src/Title.kt").with("compiled", "/src/Reader.kt");
+        let can_replay = |file| unaffected_warnings(&request, &answer, &[format!("file:///src/{file}.kt:1:2 warning")]);
+        assert!(can_replay("Entry"));
+        assert!(!can_replay("Title"));
+        assert!(!can_replay("Reader"));
+        assert!(!can_replay("Unknown"));
+        assert!(!unaffected_warnings(&request, &answer, &["no location".into()]));
+    }
+
+    #[test]
+    fn isolated_signatures_exclude_members_and_annotated_functions() {
+        assert!(ordinary_functions("package demo\nprivate fun part(): String = \"ok\"\npublic fun message(i: Int = 0): String = part()\n"));
+        assert!(!ordinary_functions("package demo\ninterface Provides { fun message(): String = \"ok\" }"));
+        assert!(!ordinary_functions("package demo\n@Provides fun message(): String = \"ok\""));
+        assert!(!ordinary_functions("package demo; interface Parent { fun read() = title() }\n"));
+    }
+
+    #[test]
+    fn isolated_signature_needs_all_readers_and_complete_rounds() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        fs::create_dir(&dir).unwrap();
+        let file = |name| dir.join(name).to_str().unwrap().to_owned();
+        let title = file("Title.kt");
+        let reader = file("Reader.kt");
+        fs::write(&title, "package demo\nfun title(x: Int = 0): String = \"hi\"").unwrap();
+        fs::write(&reader, "package demo\nfun read(): String = title()").unwrap();
+        let outside = Outside {
+            every: HashSet::from([1]),
+            witnesses: vec![file("Blank.kt")],
+            local: Some(BTreeMap::from([
+                (title.clone(), Some(vec![1])),
+                (file("Blank.kt"), Some(vec![1])),
+                (reader.clone(), Some(vec![u64::MAX, 1])),
+            ])),
+        };
+        let request = Msg::default().with("modified", &title).with("modified", file("Blank.kt"));
+        let answer = Msg::default().with("round-size", "2").with("compiled", title).with("compiled", file("Blank.kt"));
+        let check = |a| plain_readers(&request, &a, &outside, &HashSet::from([u64::MAX]));
+        assert!(!check(answer.clone().with("rounds", "1")));
+        let two = answer.with("rounds", "2").with("compiled", &reader);
+        assert!(!check(two.clone()));
+        let complete = two.with("round-size", "3");
+        assert!(check(complete.clone()));
+        fs::write(&reader, "package demo\ninterface Parent { fun read() = title() }").unwrap();
+        assert!(!check(complete));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

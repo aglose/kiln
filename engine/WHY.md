@@ -47,7 +47,12 @@ A Kotlin compiler invocation can attach a `fanout` object. `sources` counts the 
 
 Restores have no compiler measurement. A retry is flagged and omits the actual file counts because its discarded trial may already have done work. Missing, ambiguous or unsupported compiler reports leave counts absent. Never interpret missing data as zero. The engine does not record the compiler's raw debug log or absolute source paths in this object.
 
-With Kotlin 2.4.21 and Metro 1.6.0, `reused unchanged contributions` means a body edit compiled a single unannotated source. Kotlin normally includes sources referenced by compiler plugins in every round. For this trial Tandoor keeps the previous plugin file table aside with its outputs intact, then restores the table. It requires an intact incremental cache, unchanged dependencies and references, the expected one-file round, verified lookups and an unchanged Kotlin ABI. Tandoor checks the round even when diagnostics are off. A failed check discards the trial and triggers a full compile. Annotated files, changed names, signatures and edits requiring extra delegation sources retain the ordinary compiler path.
+With Kotlin 2.4.21 and Metro 1.6.0, `reused unchanged contributions` means Tandoor kept the previous Metro outputs while Kotlin compiled a smaller set of files. Kotlin normally adds sources referenced by plugins to every round. For this trial Tandoor sets the plugin file table aside and restores it after compilation. It requires an intact incremental cache, unchanged dependencies and verified lookups. It checks the actual rounds even when diagnostics are off.
+
+- A body edit with unchanged references must compile just the edited, unannotated file. A same-target import alias used only in direct calls adds one unchanged file as independent evidence for omitted plugin reads. Both cases require a single round and an unchanged Kotlin ABI.
+- An edit to ordinary top-level functions can change their signatures. Kotlin may add callers in later rounds. Every previously recorded reader of a changed name must be compiled, and every compiled file must have a fresh lookup row. Affected callers must also contain only ordinary top-level functions. A change visible to Metro, an annotated caller or an incomplete check discards the trial and triggers a full compile.
+
+Tandoor keeps source warnings in the checked local incremental cache. It replays them only for current sources skipped by the compiler that have no fresh diagnostic. A full compile replaces the saved warnings. Edits requiring additional delegated interfaces keep Kotlin's ordinary plugin processing.
 
 ## Verify a build against a clean build
 
