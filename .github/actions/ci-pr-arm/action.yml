@@ -1,26 +1,29 @@
 name: One pull request job
 description: Only for bench/ci-pr
 inputs:
-  tool: { description: gradle or tandoor, required: true }
+  tool: { description: 'gradle, old or new', required: true }
   pair: { description: number, required: true }
 runs:
   using: composite
   steps:
     - shell: bash
-      env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}" }
-      run: python3 -Bu harness/engine/tests/ci_setup_race.py pr-begin "$TOOL" "$PAIR"
+      env: { TOOL: "${{ inputs.tool }}", ARM: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}" }
+      run: python3 -Bu harness/engine/tests/ci_setup_race.py pr-begin "$([ "$TOOL" = gradle ] && echo gradle || echo tandoor)" "$PAIR"
     - if: inputs.tool == 'gradle'
       uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       with: { cache-read-only: true, add-job-summary: never }
-    - if: inputs.tool == 'tandoor'
+    - if: inputs.tool != 'gradle'
       uses: ./harness/actions/engine
       with: { step: start, pin-file: harness/engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
-    - if: inputs.tool == 'tandoor'
+    - if: inputs.tool != 'gradle'
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-      with: { path: "/home/runner/race/store", key: "ci-pr-${{ env.APP }}-${{ github.run_id }}", fail-on-cache-miss: true }
-    - if: inputs.tool == 'tandoor'
+      with: { path: "/home/runner/seed-store/${{ inputs.tool }}", key: "ci-pr-${{ env.APP }}-${{ inputs.tool }}-${{ github.run_id }}", fail-on-cache-miss: true }
+    - if: inputs.tool != 'gradle'
+      shell: bash
+      run: rm -rf /home/runner/race/store && mv "/home/runner/seed-store/${{ inputs.tool }}" /home/runner/race/store
+    - if: inputs.tool != 'gradle'
       uses: ./harness/actions/engine
       with: { step: finish, ndk-later: true }
     - shell: bash
-      env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", GH_TOKEN: "${{ github.token }}" }
-      run: python3 -Bu harness/engine/tests/ci_setup_race.py pr-finish "$TOOL" "$PAIR"
+      env: { TOOL: "${{ inputs.tool }}", ARM: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", GH_TOKEN: "${{ github.token }}" }
+      run: python3 -Bu harness/engine/tests/ci_setup_race.py pr-finish "$([ "$TOOL" = gradle ] && echo gradle || echo tandoor)" "$PAIR"

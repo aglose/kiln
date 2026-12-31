@@ -61,6 +61,7 @@ def pr_settings():
     command, environment = race.command, race.environment
     def with_cache(tool, offline, *a, **k):
         case = race.config()[1]
+        if tool == "tandoor": k["engine"] = {"old": "tandoor", "new": "new"}[os.environ["ARM"]]
         got = command(tool, offline or tool == "tandoor" and case == "lint" and not SEEDING, *a, **k)
         return ["--build-cache" if c == "--no-build-cache" else c for c in got]
     late = os.environ.get("TANDOOR_SDK_ARRIVING")
@@ -84,26 +85,26 @@ def pr_seed():
     for case in os.environ["CASES"].split(","):
         os.environ["CASE"] = case
         race.prepare()
-        for tool in race.TOOLS:
+        for arm in ("gradle", "old", "new"):
+            os.environ["ARM"] = arm
+            tool = "gradle" if arm == "gradle" else "tandoor"
             for again in ([False, True] if tool == "tandoor" and case == "lint" else [False]):
                 # Lint keeps results only offline, and then its downloads have to be here.
                 SEEDING = not again
                 race.fresh(tool)
                 t = time.monotonic()
                 race.build(tool, False)
-                print("Seeded", tool, case, round(time.monotonic() - t), "s", flush=True)
+                print("Seeded", arm, case, round(time.monotonic() - t), "s", flush=True)
                 race.stop_all()
-        for folder in SAVED:
-            for file in (race.STORE / folder).rglob("*"):
-                to = kept / file.relative_to(race.STORE)
-                if file.is_file() and not to.exists():
-                    to.parent.mkdir(parents=True, exist_ok=True)
-                    file.rename(to)
+            for folder in SAVED if tool == "tandoor" else ():
+                for file in (race.STORE / folder).rglob("*"):
+                    to = kept / arm / file.relative_to(race.STORE)
+                    if file.is_file() and not to.exists():
+                        to.parent.mkdir(parents=True, exist_ok=True)
+                        file.rename(to)
         race.wipe(race.RACE)
-    race.RACE.mkdir()
-    kept.rename(race.STORE)
-    for folder in (*(race.STORE / n for n in SAVED), *sorted((race.gradle_home() / "caches").iterdir())):
-        print(folder.name, sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()) // 2**20, "MiB", flush=True)
+    for folder in (*(kept / a / n for a in ("old", "new") for n in SAVED), *sorted((race.gradle_home() / "caches").iterdir())):
+        print(folder, sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()) // 2**20, "MiB", flush=True)
 
 def pr_begin(tool, pair):
     begin(tool, pair, "usual") if tool == "tandoor" else race.begin(tool, pair, "usual")
@@ -139,27 +140,32 @@ def pr_finish(tool, pair):
         stats["slow"] = slow
         print(*slow, sep="\n", flush=True)
     made = race.keep(tool, output)
-    stats.update(setup={"gradle": "old", "tandoor": "new"}[tool], pair=int(pair), cache="pull request", seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, **made)
+    stats.update(setup=os.environ["ARM"], pair=int(pair), cache="pull request", seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, **made)
     file = Path("metrics.json")
     rows = json.loads(file.read_text()) if file.exists() else dict(app=app, case=case + ", " + os.environ["CHANGE"], runner=os.environ["RUNNER_INDEX"], cpu=race.cpu_model(), samples=[], differences=[])
     rows["samples"].append(stats)
     print({k: v for k, v in stats.items() if k != "slow"}, flush=True)
     file.write_text(json.dumps(rows))
-    if len(rows["samples"]) % 2 == 0:
+    mine = [r["result"] for r in rows["samples"] if r["setup"] != "gradle"]
+    rows["same"] = len(set(mine)) <= 1
+    print("Old and new alike:", rows["same"], flush=True)
+    if len(rows["samples"]) % 3 == 0:
         rows["differences"] += race.check(race.environment("tandoor"))
         print("Differences", rows["differences"])
         file.write_text(json.dumps(rows))
 
 def report(folder):
-    print("|App|Case|Runner|Cache|Pair|Before s|After s|Change|Before|After|MiB|CPU s|\n|---|---|---|---|---|---:|---:|---:|---|---|---|---|")
+    print("|App|Case|Runner|Pair|Gradle s|Old s|New s|Old to new|Gradle to new|Gradle|Old|New|MiB|CPU s|Alike|Differences|\n|---|---|---|---|---:|---:|---:|---:|---:|---|---|---|---|---|---|---:|")
     for m in sorted((json.loads(p.read_text()) for p in Path(folder).rglob("metrics.json")), key=lambda m: (m["app"], m["case"], m["runner"])):
         found = {}
-        for r in m["samples"]: found.setdefault((r["cache"], r["pair"]), {})[r["setup"]] = r
-        for (cache, pair), p in sorted(found.items()):
-            if len(p) < 2: continue
-            a, b = p["old"], p["new"]
+        for r in m["samples"]: found.setdefault(r["pair"], {})[r["setup"]] = r
+        for pair, p in sorted(found.items()):
+            if len(p) < 3: continue
+            g, a, b = (p[k] for k in ("gradle", "old", "new"))
             text = lambda r: ", ".join(f"{k} {v}" for k, v in r["parts"].items())
-            print(f"|{m['app']}|{m['case']}|{m['runner']} {m['cpu']}|{cache}|{pair}|{a['seconds']:.1f}|{b['seconds']:.1f}|{100 * (b['seconds'] / a['seconds'] - 1):+.1f}%|{text(a)}|{text(b)}|{a['used_mib']} / {b['used_mib']}|{a['cpu_seconds']} / {b['cpu_seconds']}|")
+            change = lambda x, y: f"{100 * (y['seconds'] / x['seconds'] - 1):+.1f}%"
+            print(f"|{m['app']}|{m['case']}|{m['runner']} {m['cpu']}|{pair}|{g['seconds']:.1f}|{a['seconds']:.1f}|{b['seconds']:.1f}|{change(a, b)}|{change(g, b)}|{text(g)}|{text(a)}|{text(b)}|"
+                  + " / ".join(str(r["used_mib"]) for r in (g, a, b)) + "|" + " / ".join(str(r["cpu_seconds"]) for r in (g, a, b)) + f"|{m.get('same')}|{len(m['differences'])}|")
 
 if __name__ == "__main__":
     try:
