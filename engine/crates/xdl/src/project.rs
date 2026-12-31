@@ -724,6 +724,7 @@ pub struct Features {
     pub metro: Option<Metro>,
     pub compiler_plugins: Vec<CompilerPlugin>,
     pub strict_deps: bool,
+    pub ksp_declaration_providers: std::collections::BTreeSet<String>,
     pub native_code: Option<NativeCode>,
     /// Native code may use the C and C++ libraries in AARs.
     pub prefab: bool,
@@ -3290,6 +3291,7 @@ impl<'e, 'a> Build<'e, 'a> {
             prefab: on("prefab").is_some(),
             compiler_plugins: self.compiler_plugins(See(rec)),
             strict_deps: self.flag(See(rec), "strictDeps"),
+            ksp_declaration_providers: self.texts(See(rec), "kspDeclarationProviders").into_iter().collect(),
             metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
             sql_delight: on("sqlDelight").map(|x| {
                 let database = self.text(x, "database").unwrap_or_default();

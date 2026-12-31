@@ -21,11 +21,80 @@ python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profil
 
 Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run. The harness clones the pinned checkout into a temporary folder and uses the [same strict migration](tests/duckduckgo_build.py) as the debug comparison. It replaces the imperative config patch task in that copy, disables the proprietary font and refuses any blocking import gap. The first build needs network access. Remove the temporary checkout and caches in `$work` once you have saved the report.
 
+## Profile local and downstream KSP work
+
+Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module or any downstream module runs or restores KSP for a body edit or the single alias edit. Wildcards and the combined case can still require KSP. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
+
+## Profile Metro edits and undo
+
+Use the same setup and append `--metro` to the profiler command for a longer warm sequence. Use the same profiler revision with both release binaries. This mode includes a second edit to the same app method, a redundant `toString()` call in `AutoCompleteScorer`, an alias for `HorizontalDivider` and a wildcard import in DuckChat's `PastedTextSheet`. It also applies the edits together, using the first version of the app method. Every edit must compile its target. Import-only edits can produce identical bytecode.
+
+The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
+
+### Downstream KSP after a DuckChat edit
+
+The `PdfPageContextResolver` edit changed one string in one class. Kotlin's member snapshot stayed identical. The class index changed because it includes string references. The module also contained 1,422 local or anonymous classes without an exported shape. Rejecting all of those rows prevented reuse even though every one stayed identical. The dependency check now requires exact equality for those rows and compares the exported declarations for the rest.
+
+A focused replay verified that neither the edit nor its undo scheduled app KSP. The signed APK, generated files, schemas and normalized lookup rows matched `6b3cd42` at each step. DuckChat still needs the whole Kotlin compilation for generated delegation on the forward edit.
+
+### Earlier local KSP measurements
+
+One paired run compared `438a8a0` on main with `6b3cd42` on the PR. The same strict DuckDuckGo import, signing identity, JDK 21, three threads, 6 GiB heap and disabled action cache were used for both release binaries. Each used a fresh output directory, an initial build and a no-op before the timed edits. The table gives wall seconds and counts KSP steps on the edit, including restorations.
+
+| Edit | Main | PR | Undo on main | Undo on PR | KSP steps on main | KSP steps on PR |
+|---|---:|---:|---:|---:|---:|---:|
+| App body | 29.19 | 16.72 | 14.47 | 3.89 | 1 | 0 |
+| Second app body | 28.29 | 12.75 | 24.06 | 7.88 | 1 | 0 |
+| DuckChat | 19.02 | 22.99 | 18.35 | 12.20 | 2 | 1 |
+| Common utilities | 12.87 | 1.41 | 11.05 | 1.49 | 60 | 0 |
+| App warning | 39.05 | 41.07 | 31.75 | 35.93 | 1 | 0 |
+| App alias | 11.51 | 16.43 | 8.01 | 1.56 | 1 | 1 |
+| DuckChat wildcard | 9.82 | 12.55 | 9.42 | 11.26 | 1 | 1 |
+| Combined | 64.68 | 61.26 | 100.06 | 82.59 | 60 | 2 |
+
+The seven individual edits took 149.74 s on main and 123.92 s on the PR, saving 25.82 s (17.2%). Undo took 117.11 s and 74.20 s, saving 42.91 s (36.6%). Together they saved 68.74 s (25.8%). Including the final combined edit and undo, the 16 warm builds took 431.59 s on main and 341.96 s on the PR, saving 89.63 s (20.8%). KSP steps fell from 254 to 10.
+
+The five body edits ran 65 KSP steps on main and one on the PR. All five skipped KSP in the edited module. DuckChat still triggered downstream KSP in the app and a full Kotlin compilation in DuckChat for generated delegation. DuckChat, the warning and both import edits took longer on the PR in this sample. The shared Mac was under heavier load during the PR run. Initial builds took 168.85 s and 376.84 s and performed different amounts of shared snapshot and dex work, so these savings apply only to the warm sequence.
+
+Across all 18 builds the signed APK and 1,529 generated files and schemas matched the corresponding main outputs. Both no-ops ran zero steps. Every undo reproduced the initial signed APK.
+
+### Initial Metro measurements
+
+One paired run compared `514e75d` with the initial verified Metro implementation on the pinned checkout. Both release binaries used the same strict import, signing identity, three threads, 6 GiB heap and disabled action cache on a shared 24 GiB Mac. Each had a dedicated server and fresh outputs. The numbers below are warm CLI wall times in seconds. Other jobs ran on the host. Treat these as a trace of the compiler decisions. Repeat on an idle machine for a speed estimate.
+
+| Edit | Main | Branch | Undo on main | Undo on branch |
+|---|---:|---:|---:|---:|
+| App body | 34.28 | 16.54 | 17.39 | 4.17 |
+| Second app body | 17.70 | 16.72 | 13.04 | 3.68 |
+| DuckChat | 17.17 | 13.05 | 16.86 | 9.03 |
+| Common utilities | 12.44 | 9.45 | 12.89 | 1.24 |
+| App warning | 45.57 | 54.66 | 32.08 | 51.57 |
+| App alias | 12.86 | 35.53 | 8.44 | 0.97 |
+| DuckChat wildcard | 10.65 | 8.35 | 13.22 | 7.31 |
+
+The seven edits totaled 150.67 s on main and 154.31 s on the branch. Their undos totaled 113.92 s and 77.98 s. Initial builds took 206.09 s and 295.80 s with different shared-store work. Both unchanged builds ran zero steps. All edited and restored APKs matched across binaries.
+
+The combined edit is separate from those totals. It reused work from earlier edits. It took 94.50 s on main and 40.76 s on the branch, which restored 58 KSP outputs. The combined signed APK matched an independent offline clean build byte for byte. A separate check of the saved lookup records found identical hashes in all 1,776 source rows across the three edited modules after normalizing output paths.
+
+### Follow-up on Metro retries and KSP invalidation
+
+A focused run compared the earlier PR build (`8e160a6`) and the updated release binary on the same strict `playDebug` import. Each run used a fresh output directory and one warm server with three threads, a 6 GiB heap and the action cache disabled. After the initial build and a no-op, the harness applied the profiler's common-utils, alias and warning edits in that order, undoing each before the next. The numbers are wall seconds from one run per version on a shared Mac. Host load varied.
+
+| Edit | Earlier PR | Updated | What changed |
+|---|---:|---:|---|
+| Common utilities | 15.06 | 1.91 | KSP ran in the edited module only, down from 60 modules. |
+| App alias | 43.16 | 12.77 | Kotlin verified the import and local receiver probes without a full retry. |
+| App warning | 63.78 | 26.34 | Kotlin kept the unrelated `Uri.toString` read and emitted the warning once without a full retry. |
+
+These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. This earlier run used four pinned processor sets.
+
+The profiler summary now counts KSP steps across modules, including restorations, and full retries after Metro lookup checks. DuckChat still recompiles the whole module when Kotlin could change the method order of generated delegates.
+
 ## What the numbers mean
 
 - **Initial** uses fresh project outputs. **Unchanged** must run zero steps and return the identical signed APK. Both use the same dedicated Tandoor server as the edits.
 - **Edit** changes one explicitly typed function body in `DividerAdapter`, `PdfPageContextResolver` or `ActivePlugin`. Its module must recompile and the APK must change. **Undo** restores the original bytes and must reproduce the initial APK before another file changes.
-- **Clean** repeats each edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
+- **Clean** repeats each default edit or the combined Metro edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
 - **seconds** measures the CLI call, excluding import, server startup and APK hashing. **peak_rss_kib** samples the Tandoor server and its descendants, including the compiler JVM, via `ps` every 250 ms. Sampling can miss short spikes and shared pages can be counted more than once. This is process memory, not live Java heap usage.
 - **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Tandoor. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. The `delegation_fallback` field marks full compilation for generated delegates. The app edit fails if its three external delegates force that fallback. Kotlin timings include other compiler work alongside Metro. Parallel step durations can overlap.
 
