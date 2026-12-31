@@ -11,7 +11,7 @@ pub struct Limits { pub at_once: usize, pub memory: u32, /// How many steps that
 impl Limits {
     /// Two threads on one core get little more done than one, and each takes almost twice as long. With more steps at a
     /// time than cores, the steps aside leave a core to the others, and start only if no other step could.
-    pub fn new(at_once: usize, memory: u32) -> Limits { Limits { at_once, memory, beside: aside(at_once) } }
+    pub fn new(at_once: usize, memory: u32) -> Limits { Limits { at_once: if cores().is_some_and(|c| c < at_once) { at_once - 1 } else { at_once }, memory, beside: aside(at_once) } }
 }
 /// How many of `at_once` threads steps aside may take from the others on this machine.
 pub fn aside(at_once: usize) -> usize { beside(at_once, cores()) }
