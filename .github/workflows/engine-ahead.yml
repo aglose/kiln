@@ -1,6 +1,6 @@
 name: Ahead of time
 on:
-  push: { branches: [bench/ahead-of-time] }
+  push: { branches: [bench/ahead-of-time], paths: [engine/tests/ahead/plan] }
 permissions: { contents: read, actions: read }
 jobs:
   capture:

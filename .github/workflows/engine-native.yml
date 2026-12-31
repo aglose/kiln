@@ -2,6 +2,7 @@
 #   gh workflow run engine-native.yml --ref main -f builders='["9.3.3"]' -f publish=true
 name: D8 and R8 as a program
 on:
+  push: { branches: [bench/ahead-of-time], paths: [engine/tests/ahead/make] }
   pull_request:
     paths: [.github/workflows/engine-native.yml, engine/native_program.py, engine/worker/native/tandoor/**]
   workflow_dispatch:
@@ -19,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 2
-      matrix: { builder: "${{ fromJSON(inputs.builders || '[\"9.3.3\"]') }}" }
+      matrix: { builder: "${{ fromJSON(inputs.builders || '[\"9.3.3\",\"9.6.0-alpha08\"]') }}" }
     # The oldest runner image, because a program needs at least the C library that it was linked with.
     runs-on: ubuntu-22.04
     timeout-minutes: 90
