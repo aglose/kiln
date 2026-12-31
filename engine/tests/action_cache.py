@@ -269,6 +269,15 @@ def check_callers(work, base, source):
     ui = "ui/src/main/kotlin/Ui.kt"
     write(source, core, (source / core).read_text() + "const val VALUE = 11\n")
     write(source, ui, (source / ui).read_text().replace("R.string.title", "R.string.title + sample.core.VALUE"))
+    # Kotlin can report nothing for this source. The caller still needs the
+    # exact lookup rows of Ui.kt, especially for the constant and inline edits.
+    write(source, "ui/src/main/kotlin/Labels.kt", """package sample.ui
+object Labels {
+    // A literal-only file next to a file that reads :core.
+    const val FIRST = "a"
+    const val SECOND = "b"
+}
+""")
     m.build(source)
     above = {":ui kotlin", ":app kotlin"}
     edits = {
