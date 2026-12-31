@@ -55,6 +55,8 @@ class LocalRace(unittest.TestCase):
                      "--offline", ":app:assemblePlayDebug"):
             self.assertIn(flag, args)
         self.assertNotIn("--once", command(p, "main", "project", False, True))
+        self.assertIn("-Pkotlin.jvm.enableIncrementalCompilationOfCommonSources=true",
+                      command(PROJECTS["kotlinconf"], "gradle", "6g", False, True, common_ic=True))
         for tool in TOOLS:
             self.assertIn("localrace.MessageTest", command(p, tool, "project", True, True))
 

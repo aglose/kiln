@@ -37,12 +37,13 @@ def order(index, runner):
     return TOOLS[::1 if (index + runner) % 2 == 0 else -1]
 
 
-def command(p, tool, setting, test, offline):
+def command(p, tool, setting, test, offline, *, common_ic=False):
     if tool == "gradle":
         target = [p.test_module + ":" + p.test_task, "--tests", "localrace.MessageTest"] if test else [
             p.module + ":assemble" + p.variant[0].upper() + p.variant[1:]]
         return ["./gradlew", "--daemon", "--parallel", "--configuration-cache", "--build-cache", "--no-scan",
                 "--console=plain", f"--max-workers={2 if SMALL else 4}", "-Pkotlin.incremental=true", "-Dpts.enabled=false",
+                *(["-Pkotlin.jvm.enableIncrementalCompilationOfCommonSources=true"] if common_ic else []),
                 *SETTINGS[setting], *(["--offline"] if offline else []), *target]
     target = ["test", p.test_module, "--only", "localrace.MessageTest"] if test else ["build", p.module]
     return ["tandoor", *target, "--variant", p.variant, "--locked", "--json", *(["--offline"] if offline else [])]
@@ -177,7 +178,8 @@ class Arm:
     def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None):
         test = case == "test"
         p = self.project
-        args = command(p, self.tool, self.setting, test, offline)
+        common_ic = hasattr(self.edits, "structure") and self.edits.app in ("kotlinconf", "homesafe")
+        args = command(p, self.tool, self.setting, test, offline, common_ic=common_ic)
         env = self.env
         if clean:
             args.append("--once")

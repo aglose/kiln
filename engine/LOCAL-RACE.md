@@ -95,7 +95,10 @@ statements or declarations.
 Run the structural suite separately to keep each job within the hosted
 runner time limit. It uses the same Gradle tuning, restart, warm-up and
 unchanged checks. Leave `app_only` off. It measures fourteen cumulative
-edits per round.
+edits per round. For KotlinConf and HomeSafe it also turns on Kotlin
+2.5's [incremental compilation of common JVM sources](https://zacsweers.github.io/metro/1.6.1/performance/#kotlin-multiplatform)
+in Gradle, including during tuning. The original literal suite retains
+the projects' defaults for this option so existing runs can be repeated.
 
 * In each of the app, middle and low modules, add a local variable and
   a statement that changes the result of a private function. Separately,
