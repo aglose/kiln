@@ -34,17 +34,20 @@ if r.returncode:
         if line.startswith(("RuntimeError: debug outputs or warnings differ", "RuntimeError: native D8 did not", "RuntimeError: locked debug build failed")):
             print(line)
     raise race.Failed("D8 build or validation failed")
-print("Build, train and check", round(time.monotonic() - start, 2))
+setup = round(time.monotonic() - start, 2)
+print("Build, train and check", setup)
 pin = native.sha256(program / "manifest.json")
 rows = []
 first = None
+reports = None
+stability = None
 race.fresh("gradle")
 race.forget_derived()
 race.run(race.APP, race.environment("gradle"), race.command("gradle", False), "gradle downloads")
 race.stop_all()
 for i in range(3):
     order = ("gradle", "baseline", "tandoor")
-    for which in order[::-1 if (i + (app == "homesafe")) % 2 else 1]:
+    for which in order[::-1 if (i + int(os.environ["RUNNER_INDEX"])) % 2 else 1]:
         if which == "gradle":
             race.fresh("gradle")
             race.forget_derived()
@@ -52,9 +55,13 @@ for i in range(3):
             out, metrics = race.measured(race.APP, race.environment("gradle"), race.command("gradle", True), "gradle")
             race.stop_all()
             race.keep("gradle", out)
-            row = dict(round=i+1, engine=which, **metrics)
+            current = race.stability_reports("gradle")
+            if stability is None:
+                stability = current
+            row = dict(round=i+1, engine=which, reports=len(current), analyzer=current == stability, **metrics)
             print(json.dumps(row))
             rows.append(row)
+            Path("numbers.json").write_text(json.dumps(rows))
             continue
         race.fresh("tandoor")
         race.forget_derived()
@@ -67,6 +74,15 @@ for i in range(3):
         data = json.loads(result)
         if which == "tandoor":
             native.used(data.get("nativeD8", {}))
+        race.keep("tandoor", result)
+        findings = race.stability_reports("tandoor")
+        if stability is None:
+            stability = findings
+        raw = {p.relative_to(race.RACE): native.sha256(p) for p in (race.RACE / "stability").rglob("*") if p.is_file()}
+        if reports is None:
+            reports = raw
+        if len(raw) < len(findings) or not findings:
+            raise race.Failed("missing reports")
         files = native.outputs(race.APP / ".tandoor", race.STORE)
         # Store paths include the worker's source digest, which differs from main.
         # Compare their full multiset of names relative to the key, plus file digests.
@@ -80,18 +96,10 @@ for i in range(3):
         current = (made, data["warnings"])
         if first is None:
             first = current
-        row = dict(round=i + 1, engine=which, files=len(files), native=data.get("nativeD8"),
+        row = dict(round=i + 1, engine=which, training=setup, analyzer=findings == stability,
+                   reports=len(findings), raw_reports=len(raw), exact_reports=raw == reports, files=len(files), native=data.get("nativeD8"),
                    same=current == first, warnings=data["warnings"] == first[1], **metrics)
         if current != first:
-            if app == "kotlinconf" and not row["warnings"]:
-                for left, right in zip(first[1], data["warnings"]):
-                    if left != right:
-                        for key in left:
-                            if left[key] != right[key]:
-                                a, b = str(left[key]), str(right[key])
-                                at = next((i for i, (x, y) in enumerate(zip(a,b)) if x != y), min(len(a),len(b)))
-                                print("Public warning difference", key, a[max(0,at-50):at+100], b[max(0,at-50):at+100])
-                        break
             delta = (made - first[0]) + (first[0] - made)
             suffixes = [Path(p).suffix for (p, _) in delta]
             row["diff"] = {s:suffixes.count(s) for s in [".dex", ".apk", ".jar", ".class", ".txt", ".json"]}
@@ -99,5 +107,8 @@ for i in range(3):
         print(json.dumps(row))
         rows.append(row)
         Path("numbers.json").write_text(json.dumps(rows))
-if not all(r["same"] for r in rows if r["engine"] != "gradle"):
-    raise race.Failed("clean outputs differ")
+    differences = race.check(race.environment("tandoor"))
+    if differences:
+        raise race.Failed("Gradle comparison differs")
+if len(rows) != 9 or not all(r["analyzer"] and r.get("same", True) and r.get("exact_reports", True) for r in rows):
+    raise race.Failed("clean outputs or stability reports differ")
