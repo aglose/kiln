@@ -940,6 +940,7 @@ impl Engine {
         }
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; remove(&at.join(plugin_folder("kotlin")))?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
+        let common_tests = m.tests.is_some() && m.kotlin.kmp.is_some() && common == (0..src.len());
         let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common)?;
         let key = hash([compiler, c.key.clone(), emit.to_string()]);
         let folders = at.join(plugin_folder("kotlin"));
@@ -1025,9 +1026,17 @@ impl Engine {
             && m.features.compiler_plugins.is_empty() && m.kotlin.arguments.is_empty()
             && !self.kotlin_preload(m, "kotlin").is_empty();
         let can_seed = self.cache_enabled() && !metro && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
+        // Host tests with only common Kotlin sources always compile whole.
+        // The KMP check below discards their previous graph on every edit.
+        // Keep seeds, partial compiles and other toolchains on the old path.
+        let whole_test = common_tests && !source_ic && !can_seed && !reports && !metro
+            && self.p.kotlin_version == "2.5.0" && !self.kotlin_preload(m, "kotlin").is_empty()
+            && m.steps.is_empty() && m.sources.is_empty() && !m.features.parcelize
+            && !self.has_ksp(m) && !self.has_kapt(m) && !self.has_apt(m)
+            && src.iter().all(|f| f.extension().is_some_and(|e| e == "kt"));
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
-            (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
+            !whole_test && (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
         } else {
             true
         };
