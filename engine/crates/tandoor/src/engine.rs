@@ -440,7 +440,8 @@ impl Engine {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         if !stays {
             if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
-                self.publish_warnings(&a);
+                // A warning always forced a JVM retry. Only clean answers reach here.
+                debug_assert!(a.notes.is_empty());
                 return Ok(a);
             }
         }
