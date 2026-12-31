@@ -60,7 +60,6 @@ public final class Worker {
     }
 
     public static void main(String[] a) throws Exception {
-        var real = System.out; System.setOut(System.err);   // whatever a compiler prints must not mix with the answers
         System.setProperty("kotlin.environment.keepalive", "true"); System.setProperty("java.awt.headless", "true");
         // Each one names its class only when it runs: a project without KSP has no KSP to load.
         Map<String, Step> steps = Map.ofEntries(Map.entry("kapt", Kotlin::kapt), Map.entry("kotlin", (i, o, l) -> Kotlin.compile(i, o, l)), Map.entry("snapshot", (i, o, l) -> Kotlin.snapshot(i, o, l)), Map.entry("changes", (i, o, l) -> Names.changes(i, o, l)), Map.entry("ksp", (i, o, l) -> ((Step) Class.forName("tandoor.Ksp").getDeclaredConstructor().newInstance()).run(i, o, l)), Map.entry("javac", (i, o, l) -> Javac.run(i, o, l)), Map.entry("ping", (i, o, l) -> { }),
@@ -68,6 +67,11 @@ public final class Worker {
             Map.entry("compose-mapping", Tools.step("tandoor.ComposeMapping", "tool")),
             Map.entry("transform", (i, o, l) -> Transform.run(i, o, l)), Map.entry("dex", (i, o, l) -> Dex.run(i, o, l)), Map.entry("dex-merge", Tools.step("tandoor.D8Tool$Merge", "d8")), Map.entry("global-synthetics", Tools.step("tandoor.D8Tool$Globals", "d8")), Map.entry("l8", Tools.step("tandoor.D8Tool$L8", "d8")), Map.entry("hilt-aggregate", Tools.step("tandoor.Hilt", "tool")), Map.entry("shrink", (i, o, l) -> Shrink.run(i, o, l)), Map.entry("l8-classes", Tools.step("tandoor.R8Tool$Whole", "d8")), Map.entry("l8-shrink", Tools.step("tandoor.R8Tool$Desugared", "d8")), Map.entry("profile", Tools.step("tandoor.Profile", "tool")), Map.entry("manifest", Tools.step("tandoor.Manifest", "tool")),
             Map.entry("binding-layouts", Tools.step("tandoor.DataBinding$Layouts", "tool")), Map.entry("binding-classes", Tools.step("tandoor.DataBinding$Classes", "tool")));
+        serve(steps);
+    }
+    /** Answers requests until the input ends. */
+    static void serve(Map<String, Step> steps) throws IOException {
+        var real = System.out; System.setOut(System.err);   // whatever a compiler prints must not mix with the answers
         var pool = Executors.newCachedThreadPool(r -> { var t = new Thread(null, r, "step", 64L << 20); t.setDaemon(true); return t; });
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8), 1 << 16);
         for (Msg q; (q = read(in)) != null; ) {
