@@ -35,6 +35,7 @@ def variant(**change):
 
 
 PLANS = {
+    "inline": {"today": TODAY, **{f"hot {size}": variant(extra=[*SWEEP, f"-XX:FreqInlineSize={size}"]) for size in (100, 40, 70)}},
     "profile": {"today": TODAY, "profiled": variant(profile=True)},
     "at-once": {"today": TODAY, "one": variant(at_once=1, heap=2048), "two": variant(at_once=2, heap=3072), "four": variant(at_once=4, heap=5120)},
     "compiler": {"today": TODAY, "java's own thresholds": variant(options=PARALLEL), "C1 only": variant(options=[*PARALLEL, "-XX:TieredStopAtLevel=1"]),
@@ -154,7 +155,7 @@ def replay(root, home, jobs, setting, folder, log):
     seconds = monotonic() - start
     p.stdin.close()
     if p.returncode:
-        sys.exit(f"lint ended with {p.returncode}: {log.read_text(errors='replace')[-1500:]}")
+        sys.exit(f"lint ended with {p.returncode}")
     text = log.read_text(errors="replace")
     ran = [(int(a), int(b), Path(j).parts[-3]) for a, b, j in re.findall(r"^JOB (\d+) (\d+) (.*)$", text, re.M)]
     began = int(re.search(r"^MAIN (\d+)$", text, re.M)[1])
@@ -210,17 +211,6 @@ def main():
             assert report.get("ok") is True, "lint failed"
             return report
         lint()
-        shutil.rmtree(root / ".tandoor")
-        busy = Busy()
-        busy.start()
-        start = time()
-        lint("--offline")
-        end = time()
-        busy.done.set()
-        launched = next(iter(root.glob(".tandoor/*/LintJobs.java"))).stat().st_mtime
-        print(f"clean run: {end - start:.1f} s, {launched - start:.1f} s before lint's process,",
-              f"with {busy.between(start, launched)} and then {busy.between(launched, end)} processors at work", flush=True)
-        print("busy, every 10 s:", [busy.between(start + a, start + a + 10) for a in range(0, int(end - start), 10)])
         jobs = sorted(root.glob(".tandoor/*/*/lint/arguments"), key=size, reverse=True)
         print(len(jobs), "reports")
         expected = reports(jobs)
@@ -252,13 +242,7 @@ def main():
                     now = reports(jobs)
                     kinds = Counter(("missing " if k not in now else "") + Path(k).name for k, v in expected.items() if now.get(k) != v)
                     print("DIFFERENT", dict(kinds), flush=True)
-                    broken = Counter(m[:400] for f in root.glob(".tandoor/*/*/lint/results.xml") for m in re.findall(r'id="LintError".*?message="(.*?)"', f.read_text(), re.S))
-                    # What lint says beside its findings: neither paths nor anything that looks like a source.
-                    talk = Counter(re.sub(r"\S*/\S*", "PATH", line)[:200] for j in jobs
-                                   for line in unified_diff(said[j], j.with_suffix(".text").read_text(errors="replace").splitlines(), lineterm="", n=0)
-                                   if not re.search(r"[{}();=<>]|^(---|\+\+\+|@@)", line))
-                    print("SAID", talk.most_common(12), flush=True)
-                    print("BROKEN", broken.most_common(4), flush=True)
+                    sys.exit("different reports")
                 if settings[name].get("profile"):
                     subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/java", "-Xmx3g", HERE / "LintProfile.java", temp / "lint.jfr"], check=True)
                     thrown = Counter()
