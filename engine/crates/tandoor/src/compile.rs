@@ -1251,10 +1251,12 @@ impl Engine {
                 // A local app edit may be followed by a plugin-free test.
                 // Use the same verified compiler parent for both, keeping
                 // Metro's bundled dependencies in the operation's child.
-                KotlinPlan::Default if stays && metro_ic && self.v.build_type == "debug"
+                // A fresh build can compile many Metro modules. Keep that
+                // loader policy until the app has its own incremental state.
+                KotlinPlan::Default if stays && metro_ic && has_ic && m.path == self.app
+                    && self.v.build_type == "debug" && self.debuggable(m)
                     && self.p.kotlin_version == "2.4.21"
-                    && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0")
-                    && self.p.module(&self.app).is_some_and(|app| self.debuggable(app)) =>
+                    && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0") =>
                         separate_plugins(&mut q),
                 KotlinPlan::Long if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
                     && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
