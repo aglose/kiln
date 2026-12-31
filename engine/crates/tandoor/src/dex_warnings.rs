@@ -23,12 +23,58 @@ fn class(line: &str) -> Option<&str> {
     path.ends_with(".class").then_some(path)
 }
 
+const BATCH: usize = 4;
+
+// Match ClassFiles.isClass, including the exclusions for module descriptors
+// and multi-release jars. Deleted entries do not count as program inputs.
+fn program_class(n: &str) -> bool {
+    n.ends_with(".class")
+        && !n.ends_with("module-info.class")
+        && !n
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("META-INF/"))
+}
+
+fn batch(r: &crate::engine::Rec) -> impl Iterator<Item = &String> {
+    r.files.keys().filter(|n| program_class(n)).take(BATCH)
+}
+
+pub fn complete_batch<'a>(r: &'a crate::engine::Rec, changed: &mut BTreeSet<&'a String>) {
+    let mut live = changed
+        .iter()
+        .filter(|n| program_class(n) && r.files.contains_key(**n))
+        .take(BATCH)
+        .count();
+    for name in batch(r) {
+        if live == BATCH {
+            break;
+        }
+        if changed.insert(name) {
+            live += 1;
+        }
+    }
+}
+
 impl Metadata {
     // D8 identifies the class in a rewrite failure, but the version
     // explanation belongs to the invocation. With two distinct versions
     // we cannot know which hint to drop when a class disappears.
     pub fn unambiguous(&self) -> bool {
         self.hints.iter().filter(|h| h.starts_with("D8 ")).count() <= 1
+    }
+
+    // In D8 9.3.16 and 9.3.28 the Kotlin metadata rewriter uses a
+    // worker pool for four or more program classes. Below four it runs
+    // inline, producing different diagnostic stacks. A module crossing
+    // this threshold needs all its diagnostics regenerated.
+    pub fn can_update(&self, old: &crate::engine::Rec, new: &crate::engine::Rec) -> bool {
+        self.unambiguous()
+            && self
+                .hints
+                .iter()
+                .any(|h| h.starts_with("D8 9.3.16 ") || h.starts_with("D8 9.3.28 "))
+            && batch(old).count() == BATCH
+            && batch(new).count() == BATCH
     }
 
     pub fn is_empty(&self) -> bool {
@@ -95,6 +141,43 @@ impl Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threshold_requires_four_live_program_classes_on_both_sides() {
+        let at = Path::new("/app");
+        let a = format!("/app/kotlin:demo/A.class{REWRITE}demo.A':\ntrace");
+        let v = "D8 9.3.16 supports Kotlin metadata through 2.4.0 but found 2.5.0.";
+        let meta = Metadata::collect(at, [a.as_str(), v].into_iter()).unwrap();
+        let mut small = crate::engine::Rec::default();
+        for name in [
+            "A.class",
+            "B.class",
+            "C.class",
+            "module-info.class",
+            "META-INF/versions/9/D.class",
+        ] {
+            small.files.insert(name.into(), String::new());
+        }
+        let mut large = small.clone();
+        large.files.insert("D.class".into(), String::new());
+        assert!(!meta.can_update(&small, &large));
+        assert!(!meta.can_update(&large, &small));
+        assert!(meta.can_update(&large, &large));
+        let other_pinned = v.replace("9.3.16", "9.3.28");
+        let pinned = Metadata::collect(at, [a.as_str(), &other_pinned].into_iter()).unwrap();
+        assert!(pinned.can_update(&large, &large));
+        let deleted = "gone.class".to_string();
+        let mut changed = BTreeSet::from([
+            &deleted,
+            large.files.get_key_value("module-info.class").unwrap().0,
+        ]);
+        complete_batch(&large, &mut changed);
+        assert_eq!(changed.len(), 6);
+        assert!(batch(&large).all(|n| changed.contains(n)));
+        let unknown = v.replace("9.3.16", "9.7.0");
+        let other = Metadata::collect(at, [a.as_str(), &unknown].into_iter()).unwrap();
+        assert!(!other.can_update(&large, &large));
+    }
 
     #[test]
     fn two_versions_require_a_full_dex_even_when_one_class_is_kept() {
