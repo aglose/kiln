@@ -106,6 +106,9 @@ def build(root, label, *flags, check_restore=False):
     steps = {s["step"]: s["seconds"] for s in report["steps"]}
     compiled = {k.split()[0]: t for k, t in steps.items() if k.endswith(" kotlin")}
     restored = any(s["why"] == "restored previous Kotlin outputs" for s in report["steps"])
+    if check_restore and label in ("app body", "warmup"):
+        assert any(s["step"] == ":app kotlin" and "incremental Kotlin for Metro body edit" in s["why"]
+                   for s in report["steps"]), report["steps"]
     if check_restore:
         assert restored == (label in ("app undo", "app redo")), (label, steps)
     detail = " ".join(f"{k} {t:.3f}" for k, t in compiled.items())
@@ -116,6 +119,7 @@ def build(root, label, *flags, check_restore=False):
     for name, version in versions.items():
         if name.endswith(" kotlin"):
             files.extend([out / "classes" / version["classes"], Path(version["snap"])])
+    files.extend(out.glob("*/names"))
     files.append(Path(report["apk"]))
     return elapsed, compiled, {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in files}
 

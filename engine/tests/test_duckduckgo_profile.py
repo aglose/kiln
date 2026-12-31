@@ -28,11 +28,38 @@ class Profile(unittest.TestCase):
         rows = "  3  2 20\n  1 0 500\n  2 1 80\n  4 1 600\n  5 3 70\n"
         self.assertEqual(profile.tree_rss(2, rows), 170)
 
+    def test_ksp_check_rejects_local_and_downstream_steps(self):
+        imports = dict(label="edit wildcard", compilers={":duckchat-impl ksp": {}})
+        for case in [*profile.EDITS, "app again", "warning", "alias"]:
+            module = case if case in profile.EDITS else "app"
+            row = dict(label=f"edit {case}", compilers={f":{module} kotlin": {}})
+            profile.check_ksp_reuse([imports, row])
+            row["compilers"][f":{module} ksp"] = {"restored": True}
+            with self.assertRaisesRegex(AssertionError, f":{module} ksp"):
+                profile.check_ksp_reuse([row])
+        downstream = dict(label="edit duckchat-impl", compilers={":app ksp": {}})
+        with self.assertRaisesRegex(AssertionError, ":app ksp"):
+            profile.check_ksp_reuse([downstream])
+        downstream["label"] = "edit common-utils"
+        with self.assertRaisesRegex(AssertionError, ":app ksp"):
+            profile.check_ksp_reuse([downstream])
+        with self.assertRaisesRegex(AssertionError, "needs at least one"):
+            profile.check_ksp_reuse([imports])
+
     def test_reports_restores_separately_from_skipped_steps(self):
         output = io.StringIO()
         profile.summary([dict(label="undo app", seconds=2, peak_rss_kib=2048, ran=3,
                               compilers={":app kotlin": dict(restored=True, seconds=0.15)})], output)
-        self.assertIn("| undo app | 2.000 | 2.0 | 3 | 0.150 restored | skipped |", output.getvalue())
+        self.assertIn("| undo app | 2.000 | 2.0 | 3 | 0.150 restored | skipped | 0 | 0 |", output.getvalue())
+
+    def test_reports_ksp_steps_and_metro_retries_across_modules(self):
+        output = io.StringIO()
+        profile.summary([dict(label="edit", seconds=2, peak_rss_kib=2048, ran=4, compilers={
+            ":lib ksp": {}, ":other ksp": {"restored": True},
+            ":lib kotlin": {"why": "changed: File.kt, full compilation after Metro lookup check"},
+            ":other kotlin": {"why": "full compilation for generated Kotlin delegation"},
+        })], output)
+        self.assertIn("| skipped | skipped | 2 | 1 |", output.getvalue())
 
     def test_refuses_ambiguous_edits_and_restores_failed_edits(self):
         source = self.files["app"]
@@ -112,6 +139,42 @@ class Profile(unittest.TestCase):
 
     def test_edits_are_isolated_and_clean_builds_get_fresh_output_trees(self):
         self.simulate()
+
+    def test_metro_undo_and_combined_clean_reference(self):
+        for _, edits in profile.EXTRA.values():
+            for path, before, _ in edits:
+                file = self.root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                if not file.exists() or before not in file.read_text():
+                    with file.open("a") as out:
+                        out.write(before + "\n")
+        original = {p: p.read_bytes() for p in self.root.rglob("*.kt")}
+        outputs = []
+
+        @contextmanager
+        def server(root, out):
+            outputs.append(out)
+            yield out
+
+        def measure(root, session, label, **kwargs):
+            state = [p.read_bytes() for p in original]
+            if label.startswith("undo "):
+                self.assertEqual(state, list(original.values()))
+            if label in ("edit combined", "clean combined"):
+                for key in ["warning", "alias", "wildcard"]:
+                    for path, _, after in profile.EXTRA[key][1]:
+                        self.assertIn(after, (root / path).read_text())
+            if label in ("edit alias", "edit wildcard"):
+                state = list(original.values())  # imports need not change bytecode
+            return dict(label=label, sha256=state, ran=int(label != "unchanged"), _steps=[],
+                        compilers={f":{m} kotlin": {} for m in self.files})
+
+        with patch.object(profile, "server", server), patch.object(profile, "measure", measure):
+            samples = profile.profile(self.root, list(self.files), metro=True)
+        self.assertEqual(len(set(outputs)), 2)
+        self.assertEqual(len(samples), 3 + 2 * len(profile.METRO_EDITS))
+        self.assertEqual(samples[-1]["label"], "clean combined")
+        self.assertEqual(original, {p: p.read_bytes() for p in original})
 
     def test_rejects_unnecessary_app_fallback(self):
         with self.assertRaisesRegex(AssertionError, "external delegates"):
