@@ -435,6 +435,28 @@ After each pair the driver compares APK identities, decoded manifests, resources
 
 This measures the signed APK job on a provisioned runner with warm local caches. Checkout over the network, provisioning, one-time migration, cache seeding, cross-tool comparisons, independent rebuilds, test suites and artifact upload are outside the timed interval. The workflow publishes only JSON reports.
 
+### Compare DuckDuckGo clean builds and fresh CI jobs
+
+The same workflow can isolate the signed `playDebug` build. Start with the downloads-only comparison.
+
+```sh
+gh workflow run engine-ci-apps.yml --ref BRANCH -f clean_duckduckgo=true
+```
+
+The runner primes the downloads, times Gradle with tiered compilation and with C1, then uses the quicker setting in two alternating pairs. Both tools start each measurement with fresh project and compiler state. The engine is built from the selected branch. The `ddg-clean` artifact records the winning Gradle setting in `ddg-clean.json` under `chosen`.
+
+Pass that value as `SETTING` (`tiered` or `C1`) for the online comparison.
+
+```sh
+gh workflow run engine-ci-apps.yml --ref BRANCH -f fresh_duckduckgo=SETTING -f restore_duckduckgo=true
+```
+
+The online pairs deploy the [pinned release](tests/duckduckgo_fresh.py) on every Tandoor turn. The main clock includes SDK setup, installation and verification of that release, downloads and building. It excludes the shared checkout, JDK, one-time migration and post-build checks. The report also gives build time alone and elapsed time through verification and staging.
+
+The first two pairs use empty homes. The second pair supplies dependency archives for the next two pairs unless you omit `restore_duckduckgo`. The restored turns include transfer time from Actions cache. Gradle keeps its wrapper, downloaded modules and selected derived files. Tandoor keeps downloaded and processed libraries including external DEX. Neither tool restores project outputs. The workflow removes its two temporary archives after the job.
+
+Read `ddg-fresh.json` and `ddg-restored.json` separately. Each Tandoor APK and its diagnostic messages must match an independent offline build. A resource difference between tools also disqualifies the timing from the 75% target. Two pairs on one host are a screen. Repeat on independent runners before drawing conclusions.
+
 ### Build and test DuckDuckGo
 
 The [DuckDuckGo builds](../.github/workflows/engine-duckduckgo.yml) workflow runs every night that `main` changed, weekly with an extra clean rebuild, and on pull requests that change the check itself. To check another engine change before merging, run `gh workflow run engine-duckduckgo.yml --ref BRANCH`. It builds two disposable clones of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.

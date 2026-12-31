@@ -128,7 +128,8 @@ class FreshComparison(unittest.TestCase):
                     apk = project / "app.apk"
                     (store / "dex/key").mkdir(parents=True)
                     steps = [dict(step=name, start=0, seconds=1, why="first time") for name in ("lib dex", ":app apk")]
-                    stdout = json.dumps(dict(ok=True, signed=True, apk=apk.name, steps=steps, libraryDexKeys=["key"],
+                    warnings = [] if offline and problem == "warning" else [{"message": str(store / "files/key/lib.jar")}]
+                    stdout = json.dumps(dict(ok=True, signed=True, apk=apk.name, steps=steps, warnings=warnings, libraryDexKeys=["key"],
                                              settings=dict(heap="6g", threads=4)))
                     elapsed = 20
                     if problem == "lock":
@@ -148,7 +149,7 @@ class FreshComparison(unittest.TestCase):
                     (race.cold, "build", build), (race.time, "monotonic", lambda: now),
                     (race.ddg, "checkout", lambda *_: None), (race, "keystore", lambda *_: None),
                     (race.ci, "prepare", lambda *_: root / "migrated"), (race.ddg, "verify_apk", lambda *_: None),
-                    (race.ci, "verify", lambda *_: "same"), (race.ci, "compare", lambda *_: {}),
+                    (race.ci, "verify", lambda *_: "same"), (race.ci, "compare", lambda *_: {"differences": []}),
                     (race, "settle", lambda: None), (race.subprocess, "run", lambda *a, **k: None)]:
                 stack.enter_context(patch.object(obj, name, replacement))
             stack.enter_context(patch("builtins.print"))
@@ -156,7 +157,10 @@ class FreshComparison(unittest.TestCase):
                 race.benchmark(root, root, report, "C1", "fixture")
             finally:
                 result = json.loads(report.read_text())
-                if problem:
+                if problem == "warning":
+                    self.assertEqual(len(result["diagnostic_mismatches"]), 2)
+                    self.assertFalse(result["build"]["target_met"])
+                elif problem:
                     self.assertNotIn("seconds", result)
             self.assertEqual(sequence, ["gradle", "tandoor", "replay", "tandoor", "gradle"])
             self.assertEqual(len(result["comparisons"]), 2)
@@ -168,6 +172,10 @@ class FreshComparison(unittest.TestCase):
 
     def test_all_provisioning_is_timed(self):
         self.exercise()
+
+    def test_offline_replay_must_match_diagnostics(self):
+        with self.assertRaisesRegex(ValueError, "Diagnostics differ"):
+            self.exercise("warning")
 
     def test_mismatch_or_mutated_lock_prevents_result(self):
         for problem in ("replay", "later", "lock"):

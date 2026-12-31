@@ -6,6 +6,10 @@ on:
         description: Run only the cold DuckDuckGo comparison (downloads present, no project outputs)
         type: boolean
         default: false
+      restore_duckduckgo:
+        description: Follow fresh network pairs with restored dependency pairs
+        type: boolean
+        default: false
       fresh_duckduckgo:
         description: Run only fresh network pairs with the Gradle setting selected by the cold run
         type: choice
@@ -13,14 +17,14 @@ on:
         default: disabled
 permissions: { contents: read }
 concurrency:
-  group: ci-apps-${{ github.ref }}-${{ inputs.clean_duckduckgo }}-${{ inputs.fresh_duckduckgo }}
+  group: ci-apps-${{ github.ref }}-${{ inputs.clean_duckduckgo }}-${{ inputs.fresh_duckduckgo }}-${{ inputs.restore_duckduckgo }}
   cancel-in-progress: true
 jobs:
   clean-duckduckgo:
-    if: inputs.clean_duckduckgo || inputs.fresh_duckduckgo != 'disabled'
+    if: inputs.restore_duckduckgo || inputs.clean_duckduckgo || inputs.fresh_duckduckgo != 'disabled'
     name: DuckDuckGo playDebug pairs (${{ inputs.fresh_duckduckgo == 'disabled' && 'downloads present' || 'fresh network' }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 350
     env:
       DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
       GRADLE_OPTS: -Dorg.gradle.workers.max=4
@@ -38,6 +42,10 @@ jobs:
         with: { distribution: temurin, java-version: '21.0.13+2' }
       - name: Check the driver and provision the runner
         run: |
+          if [[ "${{ inputs.restore_duckduckgo }}" == true && "${{ inputs.fresh_duckduckgo }}" == disabled ]]; then
+            echo 'Select a Gradle setting for the fresh DuckDuckGo comparison'
+            exit 1
+          fi
           python3 -B -m unittest discover -s engine/tests -p 'test_duckduckgo_*.py'
           echo "GRADLE_USER_HOME=$RUNNER_TEMP/ddg-gradle" >> "$GITHUB_ENV"
           echo "TANDOOR_STORE=$RUNNER_TEMP/ddg-store" >> "$GITHUB_ENV"
@@ -71,7 +79,39 @@ jobs:
         env:
           FRESH_DUCKDUCKGO: ${{ inputs.fresh_duckduckgo }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -Bu engine/tests/duckduckgo_fresh.py
+        run: |
+          if [[ "${{ inputs.restore_duckduckgo }}" == true ]]; then
+            python3 -Bu engine/tests/duckduckgo_restore.py network
+          else
+            python3 -Bu engine/tests/duckduckgo_fresh.py
+          fi
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: inputs.restore_duckduckgo
+        with:
+          key: ddg-race-${{ github.run_id }}-${{ github.run_attempt }}-gradle
+          path: ${{ runner.temp }}/ddg-race/cache/gradle
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: inputs.restore_duckduckgo
+        with:
+          key: ddg-race-${{ github.run_id }}-${{ github.run_attempt }}-tandoor
+          path: ${{ runner.temp }}/ddg-race/cache/tandoor
+      - if: inputs.restore_duckduckgo
+        run: python3 -Bu engine/tests/duckduckgo_restore.py clear
+      - uses: ./.github/actions/ddg-restored-build
+        if: inputs.restore_duckduckgo
+        with: { tool: gradle, pair: 1 }
+      - uses: ./.github/actions/ddg-restored-build
+        if: inputs.restore_duckduckgo
+        with: { tool: tandoor, pair: 1 }
+      - uses: ./.github/actions/ddg-restored-build
+        if: inputs.restore_duckduckgo
+        with: { tool: tandoor, pair: 2 }
+      - uses: ./.github/actions/ddg-restored-build
+        if: inputs.restore_duckduckgo
+        with: { tool: gradle, pair: 2 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && inputs.restore_duckduckgo }}
+        with: { name: ddg-restored, path: ddg-restored.json, if-no-files-found: error, retention-days: 30 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
@@ -79,8 +119,26 @@ jobs:
           path: ${{ inputs.fresh_duckduckgo == 'disabled' && 'ddg-clean.json' || 'ddg-fresh.json' }}
           retention-days: 30
 
+  clear-ddg-caches:
+    needs: clean-duckduckgo
+    if: always() && inputs.restore_duckduckgo && inputs.fresh_duckduckgo != 'disabled'
+    runs-on: ubuntu-24.04
+    permissions: { contents: read, actions: write }
+    steps:
+      - name: Remove only the dependency archives from this attempt
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          for tool in gradle tandoor; do
+            key="ddg-race-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$tool"
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key="$key" -f ref="$GITHUB_REF" |
+              jq -r --arg key "$key" --arg ref "$GITHUB_REF" '.actions_caches[] | select(.key == $key and .ref == $ref) | .id' |
+              while read -r id; do
+                gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+              done
+          done
+
   compare:
-    if: ${{ !inputs.clean_duckduckgo && inputs.fresh_duckduckgo == 'disabled' }}
+    if: ${{ !inputs.restore_duckduckgo && !inputs.clean_duckduckgo && inputs.fresh_duckduckgo == 'disabled' }}
     name: Paired signed APK jobs for ${{ matrix.app }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150

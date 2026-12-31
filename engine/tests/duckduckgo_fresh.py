@@ -64,11 +64,12 @@ def install_engine(binary, env, token):
         raise ValueError("Wrong engine after installation")
 
 
-def environment(state):
+def environment(state, *, create=True):
     # No inherited caches, alternate output roots, setup credentials or Java options.
     home = state / "home"
-    state.mkdir()
-    home.mkdir()
+    if create:
+        state.mkdir()
+        home.mkdir()
     java = os.environ["JAVA_HOME"]
     return dict(HOME=str(home), ANDROID_USER_HOME=str(home / ".android"),
                 JAVA_HOME=java, JAVA_TOOL_OPTIONS=f"-Duser.home={home}",
@@ -110,19 +111,46 @@ def settle():
         time.sleep(0.25)
 
 
-def sample(root, template, tool, pair, setting, baseline, token):
+def inventory(tool, state, *, after=False):
+    from clean_race import LIBRARIES, from_libraries
+    gradle, store = state / "gradle", state / "store"
+    if tool == "tandoor":
+        if gradle.exists() or not store.is_dir() or (not after and any(p.name not in LIBRARIES for p in store.iterdir())):
+            raise ValueError("Unexpected Tandoor cache inputs")
+    elif store.exists() or (not after and any((gradle / "caches").glob("build-cache-*"))):
+        raise ValueError("Unexpected Gradle cache inputs")
+    kept = from_libraries(tool, gradle, store)
+    if not all(kept.values()):
+        raise ValueError("Missing dependency cache")
+    return kept
+
+
+def begin(root, template, tool, baseline):
     state, project = root / tool, root / "checkout"
     env = environment(state)
-    binary = state / "bin/tandoor"
-    args = cold.command(tool, setting, offline=False)
-    if tool == "tandoor":
-        args[0] = str(binary)
     shutil.copytree(template, project, symlinks=True)
     settle()
     reset_sdk(Path(env["ANDROID_HOME"]), baseline)
     subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
-    print("Fresh network", pair, args, flush=True)
-    start = time.monotonic()
+    return time.monotonic()
+
+
+def sample(root, template, tool, pair, setting, baseline, token, *, restore_start=None):
+    state, project = root / tool, root / "checkout"
+    binary = state / "bin/tandoor"
+    args = cold.command(tool, setting, offline=False)
+    if tool == "tandoor":
+        args[0] = str(binary)
+    cached = restore_start is not None
+    print("Fresh job", "dependencies" if cached else "no cache", pair, args, flush=True)
+    start = restore_start if cached else begin(root, template, tool, baseline)
+    env = environment(state, create=False)
+    if cached:
+        if any((state / name).exists() for name in ("gradle", "store")):
+            raise ValueError("Unexpected dependency state before restore")
+        (root / "cache" / tool).rename(state / ("gradle" if tool == "gradle" else "store"))
+        kept = inventory(tool, state)
+    restored = time.monotonic() if cached else start
     key = Path(env["ANDROID_USER_HOME"]) / "debug.keystore"
     key.parent.mkdir()
     shutil.copyfile(root / "debug.keystore", key)
@@ -131,19 +159,25 @@ def sample(root, template, tool, pair, setting, baseline, token):
     if tool == "tandoor":
         install_engine(binary, env, token)
     installed = time.monotonic() if tool == "tandoor" else ready
-    if any((state / name).exists() for name in ("gradle", "store")):
+    if not cached and any((state / name).exists() for name in ("gradle", "store")):
         raise ValueError("Dependency state exists before build")
     stdout, stats = cold.build(project, env, args)
     built = time.monotonic()
-    apk, details = cold.output(project, tool, stdout, state / "store")
+    apk, details = cold.output(project, tool, stdout, state / "store",
+                               restored_dex=kept.get("dex") if cached else None)
     identity = ci.verify(apk, cold.APP, "")
     staged = root / (tool + ".apk")
     shutil.copyfile(apk, staged)
     digest = ci.sha(staged)
     end = time.monotonic()
     row = dict(phase="measure", tool=tool, pair=pair, command=args, identity=identity, sha256=digest,
-               seconds=built-start, sdk=ready-start, engine=installed-ready, verify_stage=end-built,
+               seconds=built-start, restore=restored-start, sdk=ready-restored, engine=installed-ready, verify_stage=end-built,
                staged_seconds=end-start, downloads=downloads(tool, state), **stats, **details)
+    if cached:
+        now = inventory(tool, state, after=True)
+        row["cached"] = {k: dict(restored=len(v), new=len(now[k] - v)) for k, v in kept.items()}
+        if tool == "tandoor" and now != kept:
+            raise ValueError("Tandoor dependency cache was incomplete")
     print(json.dumps({k: v for k, v in row.items() if k != "steps"}), flush=True)
     ddg.verify_apk(staged, {})
     if tool == "tandoor" and ci.sha(project / "tandoor.lock") != ci.sha(template / "tandoor.lock"):
@@ -162,7 +196,7 @@ def replay(root, template, env):
     return cold.sample(root, template, "tandoor", "reference", 0, None, env)
 
 
-def pairs(root, templates, result, baseline, token):
+def pairs(root, templates, result, baseline, token, seed=None):
     runs = result["runs"]
     reference = None
     for pair, order in enumerate(cold.PAIRS, 1):
@@ -176,15 +210,16 @@ def pairs(root, templates, result, baseline, token):
                     clean = result["reference"] = replay(root, templates[tool], env)
                     reference = fingerprint(clean, staged)
                 require_same_apk(reference, actual)
+            if seed and pair == len(cold.PAIRS):
+                seed(root, tool)
             shutil.rmtree(root / tool)
         if runs[-1]["identity"] != runs[-2]["identity"]:
             raise ValueError("APK identities differ")
         result["comparisons"].append(ci.compare("duckduckgo", root / "gradle.apk", root / "tandoor.apk"))
-    for key in ("seconds", "build", "staged_seconds"):
-        result[key] = ci.summarize([dict(r, seconds=r[key]) for r in runs])
+    cold.summarize(result, result["reference"], ("seconds", "build", "staged_seconds"))
 
 
-def benchmark(root, source, report, setting, token):
+def benchmark(root, source, report, setting, token, seed=None):
     if setting not in cold.SETTINGS:
         raise ValueError("Select the winning Gradle settings from the cold run")
     sdk = Path(os.environ["ANDROID_HOME"])
@@ -209,7 +244,7 @@ def benchmark(root, source, report, setting, token):
             os.environ["PATH"] = path
         result["lock_sha256"] = ci.sha(migrated / "tandoor.lock")
         result["preparation_seconds"] = time.monotonic() - start
-        pairs(root, {"gradle": original, "tandoor": migrated}, result, baseline, token)
+        pairs(root, {"gradle": original, "tandoor": migrated}, result, baseline, token, seed)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             print("### DuckDuckGo playDebug · two fresh CI pairs · no caches\n", file=summary)
             print(f"Gradle {setting}, Tandoor {ENGINE[:9]}. Common checkout, JDK and one-time migration excluded.\n", file=summary)

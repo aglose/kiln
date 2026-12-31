@@ -52,7 +52,15 @@ class CleanComparison(unittest.TestCase):
             def output():
                 return race.output(root, "tandoor", json.dumps(report), root)
 
-            self.assertEqual(output()[1]["external_dex"], 1)
+            with self.assertRaisesRegex(ValueError, "diagnostics"):
+                output()
+            report["warnings"] = [{"message": "x"}, {"message": "y"}]
+            result = output()[1]
+            self.assertEqual(result["external_dex"], 1)
+            report["warnings"].reverse()
+            self.assertEqual(output()[1]["warning_digest"], result["warning_digest"])
+            report["warnings"][0]["message"] = "x"
+            self.assertNotEqual(output()[1]["warning_digest"], result["warning_digest"])
             steps[0]["why"] = "restored from the action cache"
             with self.assertRaisesRegex(ValueError, "cold"):
                 output()
@@ -73,13 +81,13 @@ class CleanComparison(unittest.TestCase):
                 calls.append((phase, pair, tool, setting))
                 elapsed = {"tiered": 500, "C1": 400, None: 100}[setting] if phase != "prime" else 2000
                 return dict(tool=tool, phase=phase, pair=pair, build=elapsed, seconds=elapsed+5,
-                            steps=[], sha256="same", identity="app")
+                            steps=[], sha256="same", identity="app", warning_digest="same", warning_count=1)
 
             with patch.dict(os.environ, TANDOOR_STORE=str(downloads["tandoor"]), JAVA_HOME="jdk",
                             GRADLE_USER_HOME=str(downloads["gradle"]), GITHUB_SHA="sha",
                             GITHUB_STEP_SUMMARY=str(root / "summary")), patch.object(race.ddg, "checkout"), \
                     patch.object(race.ci, "prepare", return_value=root), patch.object(race.shutil, "which", return_value=__file__), \
-                    patch.object(race.ddg, "verify_apk"), patch.object(race.ci, "compare", return_value={}) as compare, \
+                    patch.object(race.ddg, "verify_apk"), patch.object(race.ci, "compare", return_value={"differences": []}) as compare, \
                     patch.object(race, "sample", side_effect=sample), patch.object(race, "apk_layout"), \
                     patch.object(race, "require_same_apk") as parity, patch("builtins.print"):
                 race.benchmark(root, root, report)

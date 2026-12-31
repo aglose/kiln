@@ -1,6 +1,7 @@
 """Two cold playDebug pairs on one provisioned GitHub runner. Only downloads survive."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -81,7 +82,7 @@ def build(project, env, args):
     return stdout, dict(build=elapsed, cpu_seconds=busy, peak_rss_kib=peak.result())
 
 
-def output(project, tool, stdout, store):
+def output(project, tool, stdout, store, *, restored_dex=None):
     if tool == "gradle":
         if " FROM-CACHE" in stdout or "Configuration cache entry reused" in stdout or "Reusing configuration cache" in stdout:
             raise ValueError("Gradle reused compiled outputs or configuration")
@@ -98,9 +99,19 @@ def output(project, tool, stdout, store):
             "restored" in s["why"] or "from local seed" in s["why"] for s in steps):
         raise ValueError("Expected a cold assembly")
     keys = set(data["libraryDexKeys"])
-    if not keys or keys != ddg.dex_keys(store) or len(keys) != ddg.conversions(data):
-        raise ValueError("Expected all external DEX conversions from scratch")
-    return apk, dict(external_dex=len(keys), settings=data["settings"],
+    if not keys or keys != ddg.dex_keys(store):
+        raise ValueError("Inconsistent external DEX keys")
+    if restored_dex is None:
+        if len(keys) != ddg.conversions(data):
+            raise ValueError("Expected all external DEX conversions from scratch")
+    elif keys != restored_dex or ddg.conversions(data):
+        raise ValueError("Expected all external DEX conversions from the dependency cache")
+    if not isinstance(data.get("warnings"), list):
+        raise ValueError("Expected the complete compiler diagnostics")
+    warnings = sorted(json.dumps(w, sort_keys=True).replace(str(project), "<project>").replace(str(store), "<store>")
+                      for w in data["warnings"])
+    return apk, dict(external_dex=len(keys), settings=data["settings"], warning_count=len(warnings),
+                     warning_digest=hashlib.sha256(json.dumps(warnings).encode()).hexdigest(),
                      steps=[[s["step"], s["start"], s["seconds"]] for s in steps])
 
 
@@ -129,6 +140,26 @@ def sample(root, template, tool, phase, pair, setting, env):
         raise ValueError("Build changed the lock")
     shutil.rmtree(project)
     return row
+
+
+def summarize(result, reference, fields):
+    # Preserve raw timing evidence, even when it cannot establish a win.
+    rows = result["runs"]
+    diagnostics = [f"pair {r['pair']} had {r['warning_count']} warnings, clean had {reference['warning_count']}"
+                   for r in rows if r["tool"] == "tandoor" and r["phase"] == "measure"
+                   and r["warning_digest"] != reference["warning_digest"]]
+    differences = sorted({d for c in result["comparisons"] for d in c["differences"]})
+    result.update(diagnostic_mismatches=diagnostics, differences=differences,
+                  verified=not diagnostics and not differences)
+    for field in fields:
+        stats = ci.summarize([dict(r, seconds=r[field]) for r in rows])
+        stats["target_met"] &= result["verified"]
+        result[field] = stats
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+        for reason in differences + diagnostics:
+            print(f"\n**Unverified comparison** — {reason}", file=out)
+    if diagnostics:
+        raise ValueError("Diagnostics differ from clean build: " + ", ".join(diagnostics))
 
 
 def benchmark(root, source, report):
@@ -178,9 +209,7 @@ def benchmark(root, source, report):
             for tool in order:
                 run(tool, "measure", pair, chosen if tool == "gradle" else None)
             check()
-        for key in ("build", "seconds"):
-            result[key] = ci.summarize([dict(r, seconds=r[key]) for r in rows])
-            print(key, result[key], flush=True)
+        summarize(result, next(r for r in rows if r["tool"] == "tandoor"), ("build", "seconds"))
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             print("### DuckDuckGo playDebug · downloads only · two alternating pairs\n", file=summary)
             for key, label in [("build", "Build"), ("seconds", "Checkout through verified, staged APK")]:
