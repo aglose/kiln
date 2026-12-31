@@ -1,0 +1,68 @@
+name: Cold Kotlin, paired against main and Gradle
+on:
+  push: { branches: [bench/cold-kotlin-triplets] }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: main, ref: 99a8cecfee66b0662d836ea53b824e2107065cd9 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: candidate, ref: af723ab7485166fc6689c35db36eab47f4b6d566 }
+      - run: |
+          mkdir binaries
+          for name in main candidate; do
+            cargo build --release --locked -p tandoor --manifest-path "$name/engine/Cargo.toml"
+            cp "$name/engine/target/release/tandoor" "binaries/$name"
+          done
+          mv binaries/candidate binaries/tandoor
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: engine, path: binaries, if-no-files-found: error, retention-days: 7 }
+  compare:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - { app: homesafe, case: debug, runner: 0 }
+          - { app: homesafe, case: stability, runner: 0 }
+          - { app: kotlinconf, case: debug, runner: 0 }
+          - { app: homesafe, case: debug, runner: 1 }
+          - { app: homesafe, case: stability, runner: 1 }
+          - { app: kotlinconf, case: debug, runner: 1 }
+          - { app: guards, case: plugins, runner: 0 }
+    name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      APP: ${{ matrix.app }}
+      CASE: ${{ matrix.case }}
+      RUNNER_INDEX: ${{ matrix.runner }}
+      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: matrix.app != 'guards'
+        with:
+          repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
+          ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: engine, path: "${{ runner.temp }}/engine" }
+      - run: |
+          chmod +x "$RUNNER_TEMP"/engine/*
+          lscpu | grep 'Model name'
+      - if: matrix.app == 'guards'
+        run: python3 -Bu harness/engine/tests/cold_kotlin_guard.py
+      - if: matrix.app != 'guards'
+        run: python3 -Bu harness/engine/tests/cold_kotlin.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: { name: "pairs-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.runner }}", path: pairs.json, retention-days: 30 }
