@@ -95,7 +95,7 @@ The `nativeD8` field reports completed requests, warning retries and whether
 the native worker failed. D8 can include runtime-specific details when it
 warns about Kotlin metadata. A request that warns is discarded and repeated
 on the JVM so both its warnings and files come from the same invocation. There is no field if the build never tried the program. A changed
-D8 or worker class path, worker source or recipe needs a new program and pin.
+D8 class path, worker source or recipe needs a new program and pin.
 The 6 GiB JVM runs alongside a D8 heap of at most 3 GiB. Smaller settings,
 custom Java options, unsupported machines, a missing pin or a failed check
 leave the work to Java. Strict metadata checks stop a program on a missing
