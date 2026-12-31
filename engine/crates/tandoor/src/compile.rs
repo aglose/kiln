@@ -1018,15 +1018,6 @@ impl Engine {
         } else {
             true
         };
-        let trial = m.tests.is_some() && self.dir.join("profile-no-ic").exists();
-        if trial {
-            let flags = [m.kotlin.kmp.is_some(), self.p.kotlin_version == "2.5.0", !self.kotlin_preload(m, "kotlin").is_empty(), !metro, !reports,
-                !self.has_ksp(m), !self.has_kapt(m), !self.has_apt(m), m.steps.is_empty(), m.sources.is_empty(),
-                m.features.compose.is_some(), m.features.kotlin_serialization, m.features.parcelize, src.iter().all(|f| f.extension().is_some_and(|e|e=="kt")),
-                src.iter().all(|f| f.starts_with(self.p.root.join(&m.dir).join("src/commonTest/kotlin"))), q.list("arg").any(|s| s.starts_with("-Xfriend-paths="))];
-            fs::write(self.dir.join("profile-flags"),format!("{flags:?}")).unwrap();
-        }
-        let incremental = incremental && !trial;
         let fill_snapshots = |r: &mut Rec| -> Res {
             if !incremental || !r.compiled.is_empty() { return Ok(()); }
             let mut project = BTreeMap::new();

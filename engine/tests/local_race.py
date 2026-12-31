@@ -176,14 +176,14 @@ class Arm:
         if self.tool != "gradle":
             self.socket = None
 
-    def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None):
+    def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None, clean_dir=None):
         test = case == "test"
         p = self.project
         args = command(p, self.tool, self.setting, test, offline, common_ic=self.common_ic)
         env = self.env
         if clean:
             args.append("--once")
-            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision}"))
+            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(clean_dir or self.temp / f"clean-{revision}"))
         print(self.tool, revision, case, flush=True)
         stdout, row = run(self.root, env, args)
         if self.tool == "gradle":
@@ -207,13 +207,13 @@ class Arm:
                     raise ValueError("lost Tandoor server")
                 self.socket = identity
             data = json.loads(stdout)
+            self.warnings = data["warnings"]
             if not data["ok"] or (self.root / "tandoor.lock").read_bytes() != self.lock:
                 raise ValueError("unsuccessful build or lock changed")
             if test:
                 if (data["passed"], data["failed"], data["skipped"]) != (1, 0, 0):
                     raise ValueError("wrong test result")
                 check_test(self.root / data["modules"][0]["xml"], revision)
-                self.warnings = data["warnings"]
             else:
                 apk = (self.root / data["apk"]).resolve(strict=True)
                 if not data["signed"] or not apk.is_relative_to(Path(env["TANDOOR_OUT"])):

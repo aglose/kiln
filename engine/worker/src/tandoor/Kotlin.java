@@ -90,23 +90,8 @@ final class Kotlin {
         }
     }
     /** With `ic`, compiles only what the changed files and changed classes of the libraries reach. `changes` is `known` (then `modified` and `removed` are complete) or `unknown` (then everything is compiled). */
-    static final Set<KotlinToolchains> METRO = ConcurrentHashMap.newKeySet();
-    static final Set<KotlinToolchains> COMPILED = ConcurrentHashMap.newKeySet();
-    static final Set<KotlinToolchains> USED_IC = ConcurrentHashMap.newKeySet();
     static void compile(Msg in, Msg out, Log log) throws Exception {
-        long start = System.nanoTime();
-        var bean = java.lang.management.ManagementFactory.getClassLoadingMXBean();
-        long count = bean.getTotalLoadedClassCount();
-        var exact = new ArrayList<>(in.all("compiler")); for (var p : in.all("plugin")) if (!exact.contains(p)) exact.add(p);
-        boolean loaded = CHAINS.containsKey(exact);
-
         var kt = chain(in); var dest = Path.of(in.one("out")); Files.createDirectories(dest);
-        boolean compiled = !COMPILED.add(kt);
-        boolean ic = in.m.containsKey("ic"), icWarm = USED_IC.contains(kt);
-        if (ic) USED_IC.add(kt);
-        if (in.all("plugin-option").stream().anyMatch(v -> v.contains("dev.zacsweers.metro")) ||
-                in.all("plugin").stream().anyMatch(v -> Path.of(v).getFileName().toString().contains("metro"))) METRO.add(kt);
-        long chained = System.nanoTime();
         var args = new ArrayList<String>(in.all("arg"));
         // K2 reports expect/actual classes as beta unless explicitly enabled.
         if (args.contains("-Xmulti-platform") && !args.contains("-Xexpect-actual-classes"))
@@ -118,31 +103,14 @@ final class Kotlin {
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
         var names = in.m.containsKey("names") ? new Names(in) : null;
         var op = Calls.compile(kt, in, dest, args, names);
-        long prepared = System.nanoTime();
-        long[] phase = new long[2];
         execute(kt, in, session -> {
-            phase[0] = System.nanoTime();
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
-            phase[1] = System.nanoTime();
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
-        long finished = System.nanoTime();
-        int touched = names == null ? 0 : names.of.size();
         if (names != null) {
             boolean merge = in.m.containsKey("ic") && in.one("changes").equals("known");
             if (names.save(Path.of(in.one("names")), merge, new HashSet<>(in.all("source"))))
                 out.put("metro-verified", "true");
-        }
-        if (in.opt("module-out", "").endsWith("@test")) {
-            boolean priorMetro = CHAINS.entrySet().stream().anyMatch(e -> METRO.contains(e.getValue()) && COMPILED.contains(e.getValue())
-                    && e.getKey().size() > exact.size() && e.getKey().subList(0, exact.size()).equals(exact));
-            boolean otherCompiler = CHAINS.entrySet().stream().anyMatch(e -> e.getValue() != kt && !METRO.contains(e.getValue()) && COMPILED.contains(e.getValue()));
-            var data = String.join(" ", ""+priorMetro, ""+otherCompiler, ""+loaded, ""+compiled, ""+icWarm, ""+ic, in.one("changes"), in.one("libs-same"),
-                ""+in.all("source").size(), ""+in.all("modified").size(), ""+touched, ""+in.all("snapshot").size(),
-                ""+in.all("plugin").size(), ""+args.contains("-Xmulti-platform"), ""+(bean.getTotalLoadedClassCount()-count),
-                ""+(chained-start)/1000000, ""+(prepared-chained)/1000000, ""+(phase[0]-prepared)/1000000,
-                ""+(phase[1]-phase[0])/1000000, ""+(finished-phase[1])/1000000, ""+(System.nanoTime()-finished)/1000000);
-            Files.writeString(Path.of(in.one("module-out"), "profile.txt"), data);
         }
     }
     // Reuse the compiler's loaded metadata parser and shaded ASM. The worker
