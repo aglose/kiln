@@ -391,8 +391,12 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if shrink { self.finish_compiler_plan(); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
+        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(flag) = worker_jit(stays, shrink, self.shared_kotlin()) {
             o.push(flag.into());
+        }
+        if shrink && !stays && delay_r8_c2(settings::Machine::here(), self.threads, self.step_memory()) {
+            o.extend(R8_THRESHOLDS.map(String::from));
         }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
@@ -709,6 +713,33 @@ fn worker_jit(stays: bool, shrink: bool, long: bool) -> Option<&'static str> {
     if stays { return None; }
     if shrink { return Some("-XX:FreqInlineSize=100"); }
     Some(if long { "-XX:FreqInlineSize=40" } else { "-XX:TieredStopAtLevel=1" })
+}
+
+// A one-shot R8 JVM exits before much of C2's work pays off. Raise only
+// HotSpot's tier 4 thresholds to 16 times their JDK 21 defaults.
+const R8_THRESHOLDS: [&str; 4] = [
+    "-XX:Tier4InvocationThreshold=80000",
+    "-XX:Tier4MinInvocationThreshold=9600",
+    "-XX:Tier4CompileThreshold=240000",
+    "-XX:Tier4BackEdgeThreshold=640000",
+];
+
+fn delay_r8_c2(machine: settings::Machine, threads: usize, step_memory: u32) -> bool {
+    // Check the container as well as the configured budget: explicit
+    // thread and heap overrides cannot make a small runner larger.
+    !machine.shared && machine.cpus >= 4 && machine.memory >= 15 * 1024 && threads >= 4 && step_memory >= 5200
+}
+
+#[test]
+fn r8_thresholds_require_both_machine_and_build_capacity() {
+    let runner = settings::Machine { cpus: 4, memory: 15 * 1024, free: None, shared: false };
+    let budget = step_memory("6g", "");
+    assert!(delay_r8_c2(runner, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { cpus: 2, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { memory: 8192, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { shared: true, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(runner, 2, budget));
+    assert!(!delay_r8_c2(runner, 4, step_memory("6g", "-Xmx3g")));
 }
 
 #[test]
