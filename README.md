@@ -1,156 +1,162 @@
-# Tandoor
+# ![Tandoor](docs/assets/tandoor.svg)
 
-Less waiting for Gradle on CI, without changing your build.
+<p align="center">
+  <a href="#quickstart"><strong>Quickstart</strong></a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#migration">Migration</a> ·
+  <a href="#for-agents">For agents</a> ·
+  <a href="engine/CI.md">CI</a> ·
+  <a href="engine/DESIGN.md">Architecture</a> ·
+  <a href="LICENSE">Apache 2.0</a>
+</p>
 
-A new CI machine spends 17 to 58 seconds only setting Gradle up before it does any work on the Android apps tested here. Tandoor does that once on the main branch, carries the result to the other machines, and, where you allow it, skips the tasks a pull request cannot affect. When nothing is affected, Gradle then does not start. The work itself is still done by your own Gradle, plugins and tasks.
+**Tandoor builds Kotlin libraries and Android apps without starting Gradle.** A Rust engine tracks what changed, keeps compilers warm and explains each rebuild. Describe a module in `tandoor.xdl`, lock its dependencies and build a JAR, AAR, APK or app bundle.
 
-## Upgrading from Kiln
+Import a [Gradle variant](#from-gradle) or a [Bazel or Buck2 target](#from-bazel-or-buck2) and compare the builds side by side. You can also [speed up Gradle CI without migrating](#keep-gradle).
 
-Update Git remotes and GitHub Actions references to `aglose/tandoor`. Existing release
-tags still contain their original commands. Use a revision that includes the rename
-for `tandoor` and `tandoorw`. The old Gradle launcher names still forward to them.
-Replace `KILN_` settings with `TANDOOR_`. The new names take precedence.
+## Benchmarks
 
-For native projects, stop the old server and start from a clean Git checkout. Run
-`python3 /path/to/tandoor/scripts/migrate-kiln.py` at the project root to preview
-tracked project file renames, then repeat with `--apply`. Review and stage the
-renames before using `--reverse --apply` to undo them. Update script paths,
-ignored files and explicit references separately. Keep the old cache for rollback.
-Expect a cold first build in the new namespace. Run a locked build before switching CI.
+**Tandoor rebuilt the KotlinConf `:core` JVM library in 406 ms after an edit.** That was the lowest median among Tandoor, Bazel, Buck2 and Gradle. All four produced identical bytes for each of the 78 class files after every build.
 
-## Try it on your project
+![Median milliseconds for edit, unchanged build and undo. Tandoor 406, 10, 379. Bazel 537, 83, 481. Buck2 638, 126, 543. Gradle 777, 601, 743.](docs/assets/jvm.svg)
 
-You need Python 3.9 or later (3.11 to understand version catalogues), git, and a project on Gradle 8.6 or later. Your project is only read: measuring happens on a copy. The build runs as it does on your machine; set `CI=1` yourself to measure its CI settings, but then it may also fill a shared cache or publish scans, as CI does.
+Eight warm rounds on one Apple M4 Pro with Kotlin 2.5.0 and JBR 21. Lower is faster. Bazel and Buck2 used custom persistent workers and pre-resolved dependencies. Gradle used the original multiplatform project with configuration caching. Edit ranges overlap.
+
+[Reproduce the comparison](engine/KOTLINCONF.md#jvm-library-comparison-across-four-build-systems) · [View all 96 samples](engine/benchmarks/kotlinconf/jvm-fourway.json)
+
+<details>
+<summary>Versions, medians and edit ranges in milliseconds</summary>
+
+| Tool | Edit | Edit range | Unchanged | Undo |
+|:--|--:|--:|--:|--:|
+| **Tandoor** | **406** | 366–796 | **10** | **379** |
+| Bazel 9.4.0 | 537 | 446–667 | 83 | 481 |
+| Buck2 2026-12-25 | 638 | 519–734 | 126 | 543 |
+| Gradle 9.9.1 | 777 | 692–910 | 601 | 743 |
+
+Measured on December 26, 2026. The raw reports use Tandoor’s former name, `kiln`. The harness checks class names and bytes. Archive metadata, cold starts and Android packaging are outside this benchmark.
+
+</details>
+
+**What changes for a full Android app?** In [four warm rounds building the KotlinConf debug APK](engine/KOTLINCONF.md#compare-the-application-with-gradle), Tandoor finished a shared asset edit in **151 ms** versus Gradle’s **836 ms**. Gradle won the shared Kotlin edit, **2,691 ms** versus **3,626 ms**. Tandoor recompiled the whole shared module. In a large app, DuckDuckGo, [edits are not faster than with Gradle yet](engine/GAPS.md). Measure the edits your team makes most.
+
+## Quickstart
+
+Build the [two-module Compose sample](engine/example) and run its tests. Use macOS or Linux with Rust and Cargo, JDK 17+ (`JAVA_HOME`), Android SDK platform 36 and Build Tools 36.0.0 (`ANDROID_HOME`). The first build downloads dependencies.
 
 ```sh
-git clone https://github.com/aglose/tandoor
-tandoor/tandoor doctor -p ~/work/my-app                                # what is in the way; takes a second, starts no Gradle
-tandoor/tandoor spike  -p ~/work/my-app -- :app:assembleDebug          # setup time with and without Tandoor, on a copy
-tandoor/tandoor spike  -p ~/work/my-app --real -- testDebugUnitTest    # the same with real work; as long as several full runs
+git clone https://github.com/aglose/tandoor.git
+cd tandoor
+cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+export TD="$PWD/engine/target/release/tandoor"
+
+cd engine/example
+"$TD" build :app --locked
+"$TD" why :app --json
+"$TD" test :greeting --locked
 ```
 
-The results folder has a `REPORT.md` for you and a `share.json` with numbers only.
+Expect a signed debug APK at `.tandoor/debug/app/app-debug.apk` and two passing tests. Edit [`Greeting.kt`](engine/example/greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt), repeat the build and ask [`why`](engine/WHY.md) again to see what ran.
 
-With an AI agent, open this repository next to yours and say: *"Follow the tandoor-spike recipe on ~/work/my-app."* The recipes are in [AGENTS.md](AGENTS.md).
+> **Two executables share a name.** `"$TD"` above is the standalone engine. The repository’s `./tandoor` and `./tandoorw` are Python tools for existing Gradle builds. Keep the absolute engine path when switching projects.
 
-## Without Gradle
+<details>
+<summary>See the complete build file for the greeting library</summary>
 
-[`engine/`](engine/DESIGN.md) is a build system of its own, written in Rust, with short build files that people and agents can read. It builds Android apps with no Gradle at all, in less than half the memory and, in the two smaller apps tried, at least twice as fast after almost every edit. In a large app, DuckDuckGo, edits are not faster than with Gradle yet; [what is missing](engine/GAPS.md) says why and what else is not there. `tandoor import` moves a project over and checks every class path against Gradle's. `tandoor run` installs and launches an APK through adb. `tandoor test` runs JUnit 4 and JUnit Platform suites, including Robolectric and screenshot tests. Release builds go through R8 and come out as an APK or as an app bundle for Google Play. `tandoor lint` runs Android SDK lint. `tandoor device-test` builds an instrumentation APK and runs it on a connected Android device. To try it, follow the [tandoor-import recipe](.claude/skills/tandoor-import/SKILL.md). See [engine downloads](engine/BINARIES.md) and [the engine CI guide](engine/CI.md) for automation. The rest of this page is about the helper that makes Gradle itself faster.
+The [project file](engine/example/tandoor.xdl) sets the SDK and Java defaults. The [library](engine/example/greeting/tandoor.xdl) declares its namespace and a test dependency from the [version catalog](engine/example/gradle/libs.versions.toml).
 
-## Use it in CI
+```text
+androidLibrary {
+  namespace "tandoor.example.greeting"
 
-```yaml
-- uses: aglose/tandoor@v0.1.0                  # right after the checkout: it fetches while the next steps run
-  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
-- uses: gradle/actions/setup-gradle@v6
-  with: { cache-cleanup: never }
-- run: tandoorw testDebugUnitTest --continue   # was ./gradlew
+  testDependencies {
+    unit { implementation [:libs.junit] }
+  }
+}
 ```
 
-`tandoorw` takes the place of `./gradlew`: same arguments, same result, every task runs. If anything is wrong with Tandoor, it runs plain Gradle. The main branch must run the same command, or [`tandoor prepare`](.claude/skills/tandoor-tools/SKILL.md) it. Skipping is a separate step you turn on per job; the [CI recipe](.claude/skills/tandoor-ci/SKILL.md) goes through it, also for CI systems other than GitHub.
+</details>
 
-### Faster still: a warm Gradle
+## Migration
 
-With `warm: true` the main branch also starts a Gradle, lets it set the job up 16 times so that Java has compiled what it needs, and saves the running process. Other machines bring that process back instead of starting Gradle. Everything else stays the same: Gradle checks the saved setup, and runs the tasks.
+| Starting point | Why choose Tandoor | When to keep your current build |
+|:--|:--|:--|
+| [Gradle](#from-gradle) | Import the resolved model, compare classpaths and build without Gradle. Or reuse configuration across CI runners. | Android Studio needs Gradle for full editor support, or a plugin performs work the importer cannot reproduce. |
+| [Bazel](docs/migration.md#from-bazel) | Import the configured Kotlin or Java library and its local dependencies into a locked project. | The target depends on custom Starlark actions or remote execution. |
+| [Buck2](docs/migration.md#from-buck2) | Turn a configured target into XDL and inspect the source mapping and rebuild decisions as JSON. | Your build relies on custom rules, transitions or a distributed execution service. |
 
-```yaml
-- uses: aglose/tandoor@v0.1.0
-  with: { job: unit-tests, warm: true, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
-- uses: actions/setup-java@v5
-  with: { distribution: zulu, java-version: 21, java-package: jdk+crac }   # a JDK that can save a running process
+### From Gradle
+
+Use the engine from the quickstart in a **trusted, disposable checkout** of a working Android project with Kotlin 2.3+. Change `:app` and `debug` to match your project. Import executes the project’s Gradle scripts and writes `tandoor.xdl` files and `tandoor.lock` alongside them.
+
+```sh
+./gradlew :app:assembleDebug :app:testDebugUnitTest &&
+  "$TD" import --variant debug &&
+  "$TD" build :app --variant debug --locked &&
+  "$TD" test :app --variant debug --locked --again
 ```
 
-The machines may have different processors, as GitHub's do: the saved process only uses what every x86-64 server with AVX2 has. Elsewhere, set `TANDOOR_WARM=true`. It needs Linux, Gradle 8.14 or later, `zstd` and `openssl`. It costs the main branch 20 to 100 seconds each time the setup changes, and 50 to 190 MB of cache per job. If the process does not fit (another Gradle version, JDK, `PATH`, Java options or language) or does not come back, Gradle starts the normal way. While the main branch warms up, no task runs, and no other Gradle command may work in that checkout. A build that does something whenever it ends, such as sending a build scan or a message, would do it 16 times more: Tandoor then saves no warm Gradle, unless the command has `--no-scan` or you set `TANDOOR_WARM_REPEAT=true`. The file holds **the whole environment of the run that saved it**, so the rule under [Safety](#safety) matters even more; Tandoor encrypts and signs it with the same key.
+Stop on import differences. Even when classpaths match, DEX layout and generated classes can differ. Compare APK contents, test names and outcomes before switching a job. Keep Gradle for anything you haven’t verified.
 
-## With greenlight, axiom and apksim
+[Import guide](.claude/skills/tandoor-import/SKILL.md) · [Android-only migration](engine/DESIGN.md#android-only-gradle-comparison) · [Known gaps](engine/GAPS.md)
 
-They work unchanged. In their jobs Tandoor only carries the setup over and skips nothing.
+### From Bazel or Buck2
 
-| | What to change |
-|---|---|
-| [greenlight](https://github.com/aglose/greenlight) | nothing for `greenlight check`; `tandoorw` for the lint hand-off |
-| [axiom](https://github.com/aglose/axiom), mode `pr` | `gradle-command: tandoorw`, and one `tandoor prepare` line on the main branch |
-| [apksim](https://github.com/aglose/apksim) | `tandoorw` for the command that builds the APKs |
+Use the [quickstart](#quickstart) engine in a trusted workspace. Pick one supported target and run the matching command at the Bazel workspace root or Buck2 cell root.
 
-Details and traps, such as passwords that only the main branch has: [tandoor-tools](.claude/skills/tandoor-tools/SKILL.md).
+```sh
+# Bazel
+"$TD" import --bazel //greeting:greeting --output ../greeting-tandoor
 
-## Measured
-
-Only getting Gradle ready (`--dry-run`), with today's Gradle and with Tandoor:
-
-| Project and command | Gradle | Tandoor | Tandoor, nothing affected |
-|---|---|---|---|
-| DuckDuckGo `:app:assemblePlayDebug` | 57.9 s | 10.4 s | 0.4 s |
-| Element X `:app:assembleFdroidDebug` | 38.1 s | 11.2 s | 0.8 s |
-| Thunderbird `:app-thunderbird:assembleFossDebug` | 36.7 s | 10.5 s | 0.7 s |
-| A Kotlin Multiplatform app, Gradle 9.9, isolated projects, `testAndroidHostTest` | 17.0 s | 6.1 s | 0.2 s |
-
-The whole command, with a filled build cache (the second of two runs each): Element X 68.8 s and 38.8 s, Thunderbird 52.0 s and 31.4 s. So the gain is the setup, and the work takes as long as before.
-
-One 4-core Linux machine, simulating a new CI machine: clean checkout, no running Gradle, downloads in place. Middle of three runs. Fetching the saved setup (5 to 48 MB before compression) is not included.
-
-With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (average of two runs, including decrypting and unpacking, but not fetching):
-
-| Project and job | Gradle | Tandoor | Tandoor, warm | To fetch |
-|---|---|---|---|---|
-| DuckDuckGo, unit tests | 109.9 s | 15.1 s | 4.0 s | 102 MB |
-| DuckDuckGo, lint | 128.7 s | 17.8 s | 6.2 s | 179 MB |
-| DuckDuckGo, Android tests | 75.9 s | 10.7 s | 2.2 s | 83 MB |
-| The Kotlin Multiplatform app, five CI jobs | 19.6 to 21.7 s | 7.8 to 8.9 s | 1.1 to 1.6 s | about 53 MB |
-
-On GitHub's own machines, DuckDuckGo's unit tests, from an empty machine to the first task, with installing Java. Six machines, each did all four ways in different orders; averages:
-
-| | Tandoor's steps | Install Java | Restore Gradle's downloads (1 GB) | Set up | Together |
-|---|---|---|---|---|---|
-| Gradle, with setup-gradle | | 0.2 s | 11.3 s | 72.5 s | 84.1 s |
-| Tandoor with a warm Gradle, actions/cache | 0.5 s | 7.1 s | 12.6 s | 3.0 s | 23.2 s |
-| The same with [`aglose/tandoor/restore`](.claude/skills/tandoor-ci/SKILL.md) | 0.5 s | 7.2 s | 5.7 s | 3.1 s | 16.4 s |
-| The same, restored in the background | 1.6 s | 10.3 s | 0.1 s | 3.0 s | 14.9 s |
-
-A warm Gradle needs a JDK that GitHub's machines do not have, so it is downloaded; the usual one is already there. In the background, the two downloads slow each other down. The machines differ (71 to 94 s for Gradle, 12.5 to 16.2 s for the last way). In an earlier measurement the restore was no faster on one machine out of six.
-
-A full Android build of that app without a build cache took 280 and 282 s with Gradle, and 276 and 258 s with a warm Gradle, with the same 24,750 files as a result: where the work takes minutes, the setup hardly matters.
-
-Tandoor does **not** make these faster: changes to build files (Gradle has to set up again), compiling, and running the tests that are needed.
-
-## Commands
-
-| | |
-|---|---|
-| `tandoor doctor` | lists what slows setup down or blocks Tandoor |
-| `tandoor spike -- TASKS` | measures it on a copy |
-| `tandoorw ARGS` | in place of `./gradlew ARGS`: reuse the setup, run everything |
-| `tandoor run --save -- TASKS` | on the main branch: run, and save the setup |
-| `tandoor prepare -- TASKS` | save the setup of a command only pull requests run, without doing its work |
-| `tandoor run --base origin/main -- TASKS` | on a pull request: reuse the setup, skip what is not affected |
-| `tandoor run --base origin/main --shadow -- TASKS` | run everything and report what skipping would have hidden |
-| `tandoor affected --base origin/main -- TASKS` | is this job affected at all? Answers in milliseconds |
-| `tandoor replay -- TASKS` | what Tandoor would have done for past changes |
-| `tandoor deps`, `deps users X`, `deps why A B`, `deps unused` | dependency questions from a snapshot |
-| `tandoor try PROJECT TASK` | an experiment for the edit loop: a build that stays open ([details](hold/README.md)) |
-
-`tandoor.json` in the project's root is optional. Every list also works per job:
-
-```json
-{ "ignore": ["pull.log"], "jobs": { "lint": { "keep": ["lintDebug"], "everything": ["config/greenlight/*"], "hide-env": ["GITHUB_*"] } } }
+# Buck2
+"$TD" import --buck2 //greeting:greeting --output ../greeting-tandoor
 ```
 
-`ignore`: files no build reads. `everything`: files that make every task run. `always`: modules that always count as changed. `keep`: tasks that are never skipped. `hide-env`: variables the build does not get.
+Replace `--output ../greeting-tandoor` with `--dry-run --json` to preview the conversion. Both paths run the original tool’s configured query. A full import copies selected sources, writes XDL and locks dependencies in a **new directory**. Build the copy from the original workspace with `(cd ../greeting-tandoor && "$TD" build :greeting --locked)`.
 
-## How it stays right
+Start with a Kotlin or Java library. Simple Android targets need `--compile-sdk`. Add host tests explicitly with `--test-target`. Maven libraries, Java levels and annotation processors convert on their own. Custom rules and generated code can block conversion. Compare the outputs before switching CI.
 
-- Gradle itself decides whether a saved setup still fits. If not, it sets up again, and Tandoor chooses from the new task graph before any task starts.
-- What runs: every task of a changed module, everything that waits for those, and everything they need. A changed version in a catalogue counts for the modules that name that library.
-- A file Tandoor cannot place, a changed Gradle plugin, build logic, a missing or damaged graph, an unknown base commit: everything runs.
-- Root-project tasks and Konsist tests look at all modules without telling Gradle, so they run on every change.
-- Tested with `tests/run.py`: after each of 18 kinds of edit, Tandoor runs its selection, and then a full Gradle build must find nothing left to do. All checks pass on Gradle 8.6, 8.7, 8.14.3, 9.0.0, 9.3.1, 9.7.0 and 9.9.4.
+**Tried on real code.** Copybara’s 113 Bazel modules import in one command, and 1,322 of their 1,330 class files match the original’s code, constants and signatures. The other 8 differ in redundant bridge methods, metadata or how a lambda is created. Across five public repositories, 147 of 252 sampled libraries convert. [See what works and what does not](docs/migration.md#tested-on-real-repositories).
 
-Known limits are in [GAPS.md](GAPS.md). Please read them before planning around this.
+[Bazel guide](docs/migration.md#from-bazel) · [Buck2 guide](docs/migration.md#from-buck2) · [Supported inputs](docs/migration.md#supported-inputs) · [Verification](docs/migration.md#verify-the-port)
 
-## Safety
+### Keep Gradle
 
-The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `tandoor doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Tandoor refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. With `warm`, everything in the environment of the saving run and in its `~/.gradle/gradle.properties` is in the file as well, whether or not the build reads it. After a secret was in there by mistake: replace the secret, and delete the caches. Tandoor sends nothing anywhere.
+Use the companion when a fresh CI runner spends much of its time configuring Gradle. On DuckDuckGo, [setup for `:app:assemblePlayDebug`](docs/gradle.md#measured) fell from **57.9 s to 10.4 s** in a dry run excluding cache transfer. Gradle still runs the tasks. Skipping unaffected work is opt-in.
 
-## Licence
+From the Tandoor repository root, use Python 3.9+ (3.11+ for version catalogs), Git and a project on Gradle 8.6+.
 
-[Apache 2.0](LICENSE)
+```sh
+./tandoor doctor -p ../my-app
+```
+
+If `doctor` reports `STOP`, resolve the blocker first. Otherwise, measure one command on a temporary copy.
+
+```sh
+./tandoor spike -p ../my-app -- :app:assembleDebug
+```
+
+`spike` runs Gradle and writes `REPORT.md` and `share.json`. Add `--real` before `--` to time the full command.
+
+[CI setup](docs/gradle.md#use-it-in-ci) · [Cache safety](docs/gradle.md#safety) · [Commands](docs/gradle.md#commands) · [Upgrade from Kiln](docs/gradle.md#upgrading-from-kiln)
+
+## For agents
+
+Give your agent [AGENTS.md](AGENTS.md), the [verification checklist](docs/migration.md#verify-the-port) and this prompt.
+
+> Evaluate Tandoor for this repository. Identify the build tool and choose one representative target and its tests. Work in a disposable copy. Follow the matching Tandoor guide. Keep existing CI intact and stop on unsupported work. Report exact commands, artifact and test differences, warm median timings for the same edit, and what remains unverified.
+
+| Engine command | What to inspect |
+|:--|:--|
+| `"$TD" show :app --json` | Effective module settings and their origins |
+| `"$TD" build :app --locked --json` | Artifact paths, executed steps and timing |
+| `"$TD" why :app --json` | Last successful build’s decisions and reasons |
+| `"$TD" test :app --locked --again --json` | Fresh test results, failures and JUnit XML paths |
+
+Check the engine’s exit code before using artifacts. For a project imported from Gradle, set `TANDOOR_STRICT_IMPORT=1` in CI to reject stale imports, accepted gaps and variant mismatches. It does not check copies from Bazel or Buck2. For those, repeat the [comparison](docs/migration.md#verify-the-port).
+
+For a read-only Gradle assessment, run `./tandoor doctor -p ../my-app --json`. Inspect `ci_commands` and `findings`. A finding with `"level": "stop"` blocks the trial even when the command exits successfully.
+
+---
+
+[Engine binaries](engine/BINARIES.md) · [Kotlin Multiplatform](engine/KMP.md) · [Build cache](engine/CACHE.md) · [Gradle companion guide](docs/gradle.md) · [Gradle companion rollback](.claude/skills/tandoor-rollback/SKILL.md)

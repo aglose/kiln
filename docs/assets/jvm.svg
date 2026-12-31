@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="272" viewBox="0 0 960 272" role="img" aria-labelledby="title description">
+  <title id="title">KotlinConf core JVM library, warm median wall time in milliseconds</title>
+  <desc id="description">Edit, unchanged and undo in milliseconds. Tandoor 406, 10, 379. Bazel 537, 83, 481. Buck2 638, 126, 543. Gradle 777, 601, 743. Lower is faster.</desc>
+  <defs>
+    <linearGradient id="heat"><stop stop-color="#ff5437"/><stop offset="1" stop-color="#ffbc66"/></linearGradient>
+  </defs>
+  <rect width="960" height="272" rx="18" fill="#14131d"/>
+  <g font-family="Helvetica, Arial, sans-serif" font-size="21" fill="#c1bbc9">
+    <text x="30" y="42">Tool</text>
+    <text x="184" y="42">Kotlin edit (ms)</text>
+    <text x="760" y="42" text-anchor="end">Unchanged</text>
+    <text x="924" y="42" text-anchor="end">Undo</text>
+    <path d="M30 61H930 M184 74V246 M284 74V246 M384 74V246 M484 74V116 M484 161V246 M584 74V246" stroke="#383443"/>
+    <g fill="#aca7be">
+      <!-- One pixel per two milliseconds. -->
+      <rect x="184" y="82" width="203" height="16" rx="3" fill="url(#heat)"/>
+      <rect x="184" y="129" width="268.5" height="16" rx="3"/>
+      <rect x="184" y="176" width="319" height="16" rx="3"/>
+      <rect x="184" y="223" width="388.5" height="16" rx="3"/>
+    </g>
+    <g font-size="25" fill="#fff6ef">
+      <text x="30" y="99" fill="#ffb36e" font-weight="bold">Tandoor</text>
+      <text x="30" y="146">Bazel</text>
+      <text x="30" y="193">Buck2</text>
+      <text x="30" y="240">Gradle</text>
+      <g font-family="Menlo, Consolas, monospace" font-size="24">
+        <g fill="#ffb36e" font-weight="bold">
+          <text x="402" y="98">406</text><text x="760" y="98" text-anchor="end">10</text><text x="924" y="98" text-anchor="end">379</text>
+        </g>
+        <text x="467.5" y="145">537</text><text x="760" y="145" text-anchor="end">83</text><text x="924" y="145" text-anchor="end">481</text>
+        <text x="518" y="192">638</text><text x="760" y="192" text-anchor="end">126</text><text x="924" y="192" text-anchor="end">543</text>
+        <text x="587.5" y="239">777</text><text x="760" y="239" text-anchor="end">601</text><text x="924" y="239" text-anchor="end">743</text>
+      </g>
+    </g>
+  </g>
+</svg>

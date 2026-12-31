@@ -158,3 +158,7 @@ if __name__ == "__main__":
                 check(root, name, args.benchmark, args.common_only)
             finally:
                 subprocess.run([TANDOOR, "stop"], cwd=root)
+    if not (args.target or args.benchmark or args.common_only):
+        # The default platform suite covers both kinds of action restore.
+        import sys
+        subprocess.run([sys.executable, "-u", str(Path(__file__).with_name("kmp_restore.py"))], check=True)
