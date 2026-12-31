@@ -1,7 +1,0 @@
-androidLibrary {
-  namespace "tandoor.example.greeting"
-
-  testDependencies {
-    unit { implementation [:libs.junit] }
-  }
-}
