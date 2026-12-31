@@ -78,14 +78,14 @@ class LocalRace(unittest.TestCase):
         check_marker(apk, "local_app_3_body", r"classes\d*\.dex")
         with self.assertRaises(ValueError):
             check_marker(apk, "local_app_4_body", r"classes\d*\.dex")
-        xml = self.folder / "test.xml"
+        xml = self.folder / "TEST-localrace.MessageTest.xml"
         write(xml, '<testsuite><testcase classname="localrace.MessageTest" name="revision1"/></testsuite>')
-        check_test(xml, 1)
+        check_test(xml.parent, 1)
         with self.assertRaises(ValueError):
-            check_test(xml, 2)
+            check_test(xml.parent, 2)
         write(xml, '<testsuite><testcase classname="localrace.MessageTest" name="revision1"><skipped/></testcase></testsuite>')
-        with self.assertRaises(ValueError):
-            check_test(xml, 1)
+        with self.assertRaises(AssertionError):
+            check_test(xml.parent, 1)
 
     def test_keeps_only_fixed_step_labels_and_times(self):
         self.assertEqual(profile([{"step": ":private kotlin", "seconds": 3, "why": "private"},

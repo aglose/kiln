@@ -13,10 +13,10 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
-from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from duckduckgo_profile import prepare, sha256
+from duckduckgo_build import passed, prepare
+from duckduckgo_profile import sha256
 from kotlinconf_migrate import migrate
 from local_edits import CASES, Edits, PROJECTS
 
@@ -76,12 +76,11 @@ def run(root, env, args):
     return proc.stdout, dict(seconds=round(seconds, 4), **memory.result())
 
 
-def check_test(xml, revision):
-    tests = list(ElementTree.parse(xml).iter("testcase"))
-    if len(tests) != 1 or tests[0].get("classname") != "localrace.MessageTest" or tests[0].get("name") != f"revision{revision}":
+def check_test(directory, revision):
+    # Both sides report a directory. Inspect all of its suites so a second
+    # test class or a skipped test cannot quietly enter a sample.
+    if passed(directory) != [("localrace.MessageTest", f"revision{revision}")]:
         raise ValueError("wrong test selection or stale result")
-    if any(tests[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
-        raise ValueError("test did not pass")
 
 
 def check_marker(apk, marker, entry):
@@ -148,14 +147,14 @@ class Arm:
         print(self.tool, revision, case, flush=True)
         stdout, row = run(self.root, env, args)
         if self.tool == "gradle":
-            if offline and revision and case != "prime" and b"Reusing configuration cache" not in stdout:
+            if offline and revision and case != "prime" and not any(
+                    msg in stdout for msg in (b"Reusing configuration cache", b"Configuration cache entry reused")):
                 raise ValueError("Gradle configuration was not reused")
             if revision and case not in ("prime", "restart") and b"Starting a Gradle Daemon" in stdout:
                 raise ValueError("lost Gradle daemon")
             if test:
                 folder = self.root / p.test_dir / "build/test-results" / p.test_task
-                xml, = folder.glob("TEST-*.xml")
-                check_test(xml, revision)
+                check_test(folder, revision)
             else:
                 folder = self.root / p.app / "build/outputs/apk"
                 apk, = folder.rglob("*.apk")
