@@ -50,6 +50,8 @@ keys. A cache hit restores the snapshot under its content hash in the new
 workspace, so a library can avoid starting the JVM entirely. If the snapshot
 is absent, Tandoor asks Kotlin to compute it from the restored classes.
 
+A module that sees a changed module has another key, even if it uses nothing of what changed. For this case each Kotlin result also leaves a `latest` entry, whose key has everything but the snapshots of the other modules, and each of those snapshots an entry of its own. If the exact key is not there, Tandoor takes the latest result, lets Kotlin compare the snapshots it was made with and those of now, and restores it only if the compile never looked up a name that changed. A build in a folder with earlier outputs skips a compile by the same rule. So a pull request that adds a private function to a module at the bottom compiles that module and restores those above it. A changed inline function, constant, supertype, Compose stability or Metro binding counts as a changed name. Modules with a third-party compiler plugin, and compiles for which Kotlin did not report its lookups, need the exact key. Neither entry is a result: if one is missing or damaged, the compiler runs.
+
 `tandoor build --steps` shows `restored from the action cache` for a restored step, and `restored verified generator outputs` for a declared generator. Restored Kotlin classes come without the compiler's own incremental state, so the first edit in such a module compiles the whole module.
 
 ### Lint

@@ -1050,7 +1050,7 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
+        let (action, latest, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, None, String::new()) };
         let seed_key = (can_seed && incremental && action.is_some()).then(|| {
             hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });
@@ -1065,6 +1065,10 @@ impl Engine {
             .chain((!self.plugin_folders(m, &folders).is_empty()).then_some(plugin_folder("kotlin"))).collect();
         if old.is_none() && reports { remove(&at.join("compose"))?; }
         let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &kept)? } else { None };
+        if let (None, Some(latest)) = (&hit, &latest) {
+            let same = self.latest(&step, latest, &r.saw, || self.kotlin_tools());
+            hit = self.recall(&step, same.as_ref(), &at, &kept)?;
+        }
         // A result names no folder that stayed empty.
         if hit.is_some() {
             let own = self.plugin_folders(m, &folders);
@@ -1190,6 +1194,7 @@ impl Engine {
             let named: Vec<PathBuf> = active_plugins(m).flat_map(|p| &p.options).flat_map(|o| named_files(o).0).collect();
             self.keep(&step, Some(action), &at, &kept, version.as_ref(),
                 src.iter().chain(&c.jars).chain(&named).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
+            if let Some(latest) = &latest { self.keep_latest(&step, latest, action, &r.saw); }
         }
         if old.is_none() && !restored && !cached && !seeded && incremental && at.join("ic").is_dir() {
             if let Some(sk) = &seed_key {
@@ -1208,24 +1213,25 @@ impl Engine {
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
-    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, String)> {
+    /// Then the same without what the other modules look like, and last only the compiler and its options.
+    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, Option<crate::cache::Action>, String)> {
         // A third-party plugin may write and read what it likes, unless its declaration says where it writes.
         let mut custom = vec![];
         for p in active_plugins(m) {
-            if p.outputs.is_none() { return Ok((None, String::new())); }
+            if p.outputs.is_none() { return Ok((None, None, String::new())); }
             custom.push(p.id.clone());
             custom.push(match &p.dep { Some(d) => self.tool_sum(&crate::lock::compiler_plugin(d)), None => self.lock.list(&crate::lock::local_plugin(m, &p.id)).concat() });
             for option in &p.options {
                 let (files, all) = named_files(option);
-                if !all { return Ok((None, String::new())); }
+                if !all { return Ok((None, None, String::new())); }
                 for f in files { custom.push(self.content(&f)?); }
             }
             custom.push(String::new());
         }
-        if !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
+        if !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, None, String::new())); }
         let mut stability = vec![];
         for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
-        let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, String::new())) };
+        let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, None, String::new())) };
         k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
         // The place of a plugin says nothing, and the checksums above stand for its content.
         k.add("plugins", q.list("plugin").map(|p| p.rsplit('/').next().unwrap()));
@@ -1234,11 +1240,14 @@ impl Engine {
         // Its result has the jar for the modules above, too, so that a restore needs no JVM to make it.
         if emit { k.add("abi", [self.tool_sum("worker")]); }
         for part in ["arg", "plugin-option"] {
-            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok((None, String::new())) };
+            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok((None, None, String::new())) };
             k.add(part, l);
         }
         let config = k.clone().done().key;
-        Ok((self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()), config))
+        // A third-party plugin may look at more of the other modules than the names that Kotlin records.
+        let latest = if r.saw.is_empty() || active_plugins(m).next().is_some() { None }
+            else { self.sources_and_libraries(k.clone().of_kind("latest"), c, src, r, |_| String::new()) };
+        Ok((self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()), latest, config))
     }
     fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
         let mut k = self.jvm_action("javac")?;

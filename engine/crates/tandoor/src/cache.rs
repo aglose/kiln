@@ -7,9 +7,10 @@
 //!
 //! See `engine/CACHE.md`.
 use crate::{
-    engine::{Engine, Res},
+    engine::{Engine, Res, Ver},
     files::{self, err, remove, unique},
     server::Out,
+    worker::Msg,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,6 +68,12 @@ impl Key {
         for v in &values {
             self.text(v.as_ref());
         }
+    }
+    /// The same collection for an entry of another kind.
+    pub fn of_kind(mut self, kind: &'static str) -> Key {
+        self.kind = kind;
+        self.add("kind", [kind]);
+        self
     }
     pub fn done(self) -> Action {
         Action { kind: self.kind, key: format!("{:x}", self.hash.finalize()) }
@@ -600,6 +607,16 @@ impl Actions {
         }
         Some(out)
     }
+    /// Keeps the newest value of an entry that is only a hint where to look, never a result.
+    fn point(&self, a: &Action, out: &Output, note: &dyn Fn(String)) {
+        match encode(a, out).and_then(|(m, blob)| self.cas.put(&a.key, &m, &digest(&blob), &blob)) {
+            Ok(()) if self.server().is_some_and(|r| r.write) => {
+                self.pending.lock().unwrap().insert(a.key.clone());
+            }
+            Ok(()) => {}
+            Err(e) => note(format!("cannot write the action cache: {e}")),
+        }
+    }
     fn save(&self, step: &str, a: &Action, out: &Output, note: &dyn Fn(String)) {
         if out.files.iter().map(|f| f.1.len() as u64).sum::<u64>() > MAX_BLOB {
             return;
@@ -658,6 +675,7 @@ const NAMES: &str = "names";
 // destinations of shared metadata. Match the engine's content addresses.
 const SNAPSHOT: &str = "kotlin.snapshot";
 const CLASSES: &str = "tandoor.classes";
+const LATEST: &str = "latest.json";
 fn snapshot_name(bytes: &[u8]) -> String {
     format!("{}.snap", &digest(bytes)[..32])
 }
@@ -886,6 +904,60 @@ impl Engine {
         if inputs.into_iter().all(|p| self.hashes.still(p)) {
             self.actions.save(step, a, &out, &|n| self.note(n));
         }
+    }
+    /// Remembers which modules' snapshots the Kotlin result `a` was compiled against. `latest` has the key of `a` without
+    /// them, so a build in which only those modules look different finds `a` and can compare.
+    pub fn keep_latest(&self, step: &str, latest: &Action, a: &Action, saw: &[(String, Ver)]) {
+        if !self.actions.cas.manifest(&a.key).is_file() {
+            return;
+        }
+        let mut names = vec![];
+        for (_, v) in saw {
+            let Some(name) = Path::new(&v.snap).file_name().and_then(|n| n.to_str()) else { return };
+            let Some(key) = self.snapshot_action(name) else { return };
+            if !matches!(self.actions.cas.get(&key.key), Found::Hit(_)) {
+                let Ok(bytes) = fs::read(&v.snap) else { return };
+                if snapshot_name(&bytes) != name {
+                    return;
+                }
+                self.actions.save(step, &key, &Output { files: vec![(SNAPSHOT.into(), bytes)], ..Default::default() }, &|n| self.note(n));
+            }
+            names.push(name);
+        }
+        let Ok(list) = serde_json::to_vec(&(&a.key, names)) else { return };
+        self.actions.point(latest, &Output { files: vec![(LATEST.into(), list)], ..Default::default() }, &|n| self.note(n));
+    }
+    fn snapshot_action(&self, name: &str) -> Option<Action> {
+        let mut k = self.action("snapshot")?;
+        k.add("name", [name]);
+        Some(k.done())
+    }
+    /// The newest result that differs from the wanted one only in the snapshots of the modules it saw, if Kotlin finds no
+    /// changed name between them that this result ever looked up. It is the rule by which a build skips a compile
+    /// in a folder with earlier outputs. Whatever is missing or fails only means that the compiler runs.
+    pub fn latest(&self, step: &str, latest: &Action, saw: &[(String, Ver)], kotlin: impl FnOnce() -> Res<Msg>) -> Option<Action> {
+        let find = |a: &Action| self.actions.find(step, a, &|n| self.note(n)).map(Verified::into_output);
+        let take = |o: Output, name: &str| o.files.into_iter().find(|f| f.0 == name).map(|f| f.1);
+        let (key, names): (String, Vec<String>) = serde_json::from_slice(&take(find(latest)?, LATEST)?).ok()?;
+        if !is_digest(&key) || names.len() != saw.len() {
+            return None;
+        }
+        let a = Action { kind: "kotlin", key };
+        let looked_up = crate::reach::Names::read(&take(find(&a)?, NAMES)?).ok()?;
+        let mut before = vec![];
+        for ((id, v), name) in saw.iter().zip(&names) {
+            let path = Path::new(&v.snap).with_file_name(name);
+            if !path.is_file() {
+                let bytes = take(find(&self.snapshot_action(name)?)?, SNAPSHOT)?;
+                if snapshot_name(&bytes) != *name {
+                    return None;
+                }
+                files::write(&path, &bytes).ok()?;
+            }
+            before.push((id.clone(), Ver { snap: path.into_os_string().into_string().ok()?, ..Default::default() }));
+        }
+        let changed = self.changed_names(&before, saw, &kotlin().ok()?).ok()?;
+        (!looked_up.any(changed.get()?.as_ref().ok()?)).then_some(a)
     }
     /// Restores `outs` below `at`, or lets `run` make them and keeps them. True if they were restored. `run` gives its
     /// warnings. For tools whose reports might name a folder of this machine: such a result stays here.
