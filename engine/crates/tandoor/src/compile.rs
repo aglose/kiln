@@ -1115,6 +1115,10 @@ impl Engine {
         if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
             metro_edit = self.outside_metro(&at, o, &r, files)?;
         }
+        let reuse_contributions = metro_inputs.is_some() && self.p.kotlin_version == "2.4.21"
+            && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
+        let local = old.as_ref().filter(|_| reuse_contributions && metro_edit.is_some())
+            .and_then(|o| crate::metro::Local::read(&at, o, &modified));
         let old = match old {
             Some(o) if together.is_err() => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
@@ -1122,7 +1126,7 @@ impl Engine {
                 reason = Some(format!("{why}, full compilation for generated Kotlin delegation in {file}"));
                 None
             }
-            Some(o) if metro_edit.is_some()
+            Some(o) if metro_edit.is_some() && (!reuse_contributions || local.is_some())
                 && o.gives.len() == o.files.len() + 1
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
             Some(o) if metro => {
@@ -1143,6 +1147,11 @@ impl Engine {
             // once and distinguish these extra roots from actual edits.
             let before = modified.len();
             for f in together.iter().flat_map(|files| files.sources(own)).chain(witnesses) {
+                if !modified.contains(f) { modified.push(f.clone()); }
+            }
+            // A verified literal publishes a class without touching live
+            // compiler state. Refresh its source on the next normal IC run.
+            if let Some(f) = local.as_ref().and_then(|l| l.deferred.as_ref()) {
                 if !modified.contains(f) { modified.push(f.clone()); }
             }
             extra = modified.len() - before;
@@ -1269,14 +1278,12 @@ impl Engine {
             // Diagnostics must not affect action, seed or exact undo keys.
             let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
             if trace { q = q.with("fanout", "true"); }
-            let reuse_contributions = metro_inputs.is_some() && self.p.kotlin_version == "2.4.21"
-                && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
                 self.forget(&step)?;
                 let version = if emit { &abi_id } else { &step };
-                self.metro_compile(&at, q, edit, &mut why, version, reuse_contributions).map(|(answer, checked)| {
+                self.metro_compile(&at, q, edit, &mut why, version, local).map(|(answer, checked)| {
                     snapshot = checked;
                     answer
                 })
@@ -1284,14 +1291,14 @@ impl Engine {
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if trace {
-                let mode = if why.contains("full compilation after Metro lookup check") { "retry" }
+                let mode = if why.contains("full compilation after Metro lookup check") || why.contains("isolated string check declined") { "retry" }
                     else if incremental && old.is_some() { "incremental" } else { "full" };
                 let report = crate::lookups::fanout(&a.msg, &r.files, &modified, extra, mode, &self.dir);
                 self.fanout.lock().unwrap().insert(step.clone(), report);
             }
             // A failed diagnostic cache write must not invalidate a good build
             // or leave stale warnings eligible for IC or exact undo.
-            if reuse_contributions { valid_ic = crate::metro::save_warnings(&at, &a); }
+            if reuse_contributions { valid_ic = crate::metro::Local::save(&at, &r, &a); }
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();

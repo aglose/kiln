@@ -122,7 +122,7 @@ def summary(arms, output):
     print("|---|---:|---:|---:|---:|", file=output)
     def total(row, field):
         reports = row["fanout"].values()
-        if not reports or any(field not in f or f["mode"] != "incremental" for f in reports):
+        if not reports or any(field not in f or f["mode"] not in ("incremental", "isolated") for f in reports):
             return "–"
         return str(sum(len(f[field]) if field == "rounds" else f[field] for f in reports))
     for a, b in zip(arms["baseline"][2:], arms["candidate"][2:]):

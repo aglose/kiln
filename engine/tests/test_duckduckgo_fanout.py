@@ -34,6 +34,10 @@ class Fanout(unittest.TestCase):
         output = io.StringIO()
         bench.summary({"baseline": [a]*3, "candidate": [b]*3}, output)
         self.assertIn("2 → – | 4 → – | 4 → –", output.getvalue())
+        single = dict(label="edit", seconds=1, fanout={"one": dict(requested=1, compiled=1, mode="isolated")})
+        output = io.StringIO()
+        bench.summary({"baseline": [a]*3, "candidate": [single]*3}, output)
+        self.assertIn("2 → 1 | 4 → 1 | 4 → –", output.getvalue())
 
     def test_sequence_resets_signatures_and_keeps_each_body_isolated(self):
         with TemporaryDirectory() as tmp:

@@ -63,12 +63,47 @@ pub struct Outside {
 // This sidecar is covered by the IC tree digest and exact local history.
 // Portable actions never include IC. Each accepted compile replaces the
 // previous set, including when warnings were fixed or the trial retried.
-pub fn save_warnings(at: &Path, answer: &Answer) -> bool {
-    let notes: Vec<_> = answer.notes.iter().filter(|n| !n.error && n.text.starts_with("file://"))
-        .map(|n| &n.text).collect();
-    serde_json::to_vec(&notes).is_ok_and(|bytes| {
-        crate::files::put(&at.join("ic/metro-warnings.json"), &bytes).is_ok()
-    })
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Local {
+    warnings: Vec<String>,
+    classpath: String,
+    pub deferred: Option<String>,
+    // The changed source and its last accepted digest, before adding
+    // witnesses or delegated interfaces to the compiler input.
+    #[serde(skip)]
+    literal: Option<(String, String)>,
+}
+
+impl Local {
+    fn classpath(r: &Rec) -> String {
+        crate::engine::hash(std::iter::once(&r.key)
+            .chain(r.saw.iter().flat_map(|(id, v)| [id, &v.all])))
+    }
+
+    pub fn read(at: &Path, old: &Rec, modified: &[String]) -> Option<Self> {
+        let mut state: Self = serde_json::from_slice(&fs::read(at.join("ic/metro-local.json")).ok()?).ok()?;
+        // A lookup skip can advance old.saw without compiling the wrappers.
+        // Compare full dependency versions with the last actual compilation.
+        if let [file] = modified {
+            if file.ends_with(".kt") && state.classpath == Self::classpath(old)
+                && state.deferred.as_ref().is_none_or(|p| p == file) {
+                state.literal = old.files.get(file).map(|digest| (file.clone(), digest.clone()));
+            }
+        }
+        Some(state)
+    }
+
+    pub fn save(at: &Path, r: &Rec, answer: &Answer) -> bool {
+        let state = Self {
+            warnings: answer.notes.iter().filter(|n| !n.error && n.text.starts_with("file://"))
+                .map(|n| n.text.clone()).collect(),
+            classpath: Self::classpath(r),
+            deferred: answer.msg.get("isolated-source").map(String::from),
+            literal: None,
+        };
+        serde_json::to_vec(&state).is_ok_and(|bytes|
+            crate::files::put(&at.join("ic/metro-local.json"), &bytes).is_ok())
+    }
 }
 
 fn replay_warnings(request: &Msg, answer: &mut Answer, previous: Vec<String>) {
@@ -299,6 +334,67 @@ fn witnesses(every: &HashSet<u64>, required: &[Witness], extra: &[Witness]) -> V
     extra.iter().map(|(file, _)| (*file).to_owned()).collect()
 }
 
+// Try an annotated, ordinary expression-body edit outside the live IC
+// caches. Compare every emitted sibling with the previous whole build.
+fn isolated_literal(
+    at: &Path, request: &Msg, worker: &crate::worker::Compiler, last: &Local,
+    attempted: &mut bool,
+) -> Res<Option<Answer>> {
+    let Some((file, digest)) = &last.literal else { return Ok(None) };
+    let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str()) else { return Ok(None) };
+    if request.get("libs-same") != Some("true") || file.contains([',', ':'])
+        || at.to_string_lossy().contains([',', ':']) || Path::new(file).starts_with(at)
+        || !stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    { return Ok(None); }
+    if !fs::metadata(file).is_ok_and(|m| m.len() <= 65536) { return Ok(None); }
+    let Ok(text) = fs::read_to_string(file) else { return Ok(None) };
+    let (package, _, _) = shape::metro_header(&text);
+    if package.is_empty() || !text.contains('@') || !text.contains("(): String = \"")
+        || text.contains("inline") { return Ok(None); }
+    let temp = at.join(format!(".literal-{}", crate::files::unique()));
+    let classes = at.join("kotlin");
+    let shadow = temp.join("classpath");
+    let out = temp.join("out");
+    let package = std::path::PathBuf::from(package.replace('.', "/"));
+    let mut removed = Vec::new();
+    let trial = (|| {
+        // A source can conflict with its own previous Metro factory.
+        // Hide the entire owner family, and require every sibling back.
+        crate::kotlin_history::visit(&classes, Path::new(""), &mut |path, meta| {
+            let target = shadow.join(path);
+            if meta.is_dir() { return fs::create_dir_all(target); }
+            if path.parent() == Some(&package) && path.file_name().and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix(stem)).is_some_and(|suffix| suffix == ".class"
+                    || suffix.starts_with('$') && suffix.ends_with(".class")) {
+                removed.push(path.to_owned());
+                return Ok(());
+            }
+            fs::hard_link(classes.join(path), target)
+        }).ok()?;
+        if removed.is_empty() { return None; }
+        let mut single = request.clone();
+        single.0.retain(|(k, _)| !matches!(k.as_str(),
+            "ic" | "changes" | "snapshot" | "modified" | "removed" | "names" |
+            "libs-same" | "source" | "out" | "fanout"));
+        let single = single.with("source", file).with("out", crate::engine::s(&out))
+            .with("lib", crate::engine::s(&shadow))
+            .with("arg", format!("-Xfriend-paths={}", shadow.display()));
+        *attempted = true;
+        let mut answer = worker.call(single).ok()?;
+        answer.msg = answer.msg.with("compiled", file).with("isolated-source", file);
+        if !answer.notes.is_empty() || !unaffected_warnings(request, &answer.msg, &last.warnings)
+            || removed.iter().any(|p| !out.join(p).is_file()) { return None; }
+        let (dest, bytes) = crate::kotlin_history::edit::verified_class(&out, &classes, |old,new|
+            shape::metro_string_edit(&text, digest, old, new))?;
+        if !removed.iter().any(|p| classes.join(p) == dest) { return None; }
+        Some((dest, bytes, answer))
+    })();
+    remove(&temp)?;
+    let Some((dest, bytes, answer)) = trial else { return Ok(None) };
+    crate::files::put(&dest, &bytes)?;
+    Ok(Some(answer))
+}
+
 impl Engine {
     /// The same sources, with changes in ordinary functions only, and
     /// dependencies in which no name changed that a plugin may have read.
@@ -350,7 +446,7 @@ impl Engine {
         edit: Edit,
         why: &mut String,
         version: &str,
-        reuse_contributions: bool,
+        local: Option<Local>,
     ) -> Res<(Answer, Option<String>)> {
         let mut check_abi = false;
         let mut attempt = request.clone().with("verify-metro", "true");
@@ -368,9 +464,19 @@ impl Engine {
         let worker = self.worker()?;
         let plugins = at.join("ic/caches-jvm/compilerPluginFiles");
         let saved = at.join("ic/previous-compilerPluginFiles");
-        let previous = reuse_contributions.then(|| fs::read(at.join("ic/metro-warnings.json")).ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())).flatten();
-        let planned = (previous.is_some()
+        let refresh = local.as_ref().is_some_and(|l| l.deferred.is_some());
+        let mut tried_literal = false;
+        if let Some(last) = local.as_ref().filter(|_| edit.outside.is_none() && edit.files.is_empty()) {
+            if let Some(mut answer) = isolated_literal(at, &request, &worker, last, &mut tried_literal)? {
+                replay_warnings(&request, &mut answer, last.warnings.clone());
+                self.publish_warnings(&answer);
+                why.push_str(", incremental Kotlin for Metro body edit, compiled isolated string literal");
+                return Ok((answer, None));
+            }
+        }
+        if tried_literal { why.push_str(", isolated string check declined"); }
+        let previous = local.map(|last| last.warnings);
+        let planned = (!refresh && previous.is_some()
             && plugins.join("sources-referenced-by-plugins.tab").is_file()
             && !saved.exists()).then(|| isolation(at, &request, &edit)).flatten()
             .filter(|_| fs::rename(&plugins, &saved).is_ok());
@@ -380,7 +486,7 @@ impl Engine {
             attempt = attempt.with("alias-witness", *witness);
         }
         // Ordinary IC can also skip files that previously emitted warnings.
-        let carry = previous.as_ref().is_some_and(|notes| !notes.is_empty());
+        let carry = refresh || previous.as_ref().is_some_and(|notes| !notes.is_empty());
         if (isolated || carry) && attempt.get("fanout").is_none() {
             attempt = attempt.with("fanout", "true");
         }
@@ -470,6 +576,30 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn literal_requires_the_last_compiled_classpath_and_same_deferred_source() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        fs::create_dir_all(dir.join("ic")).unwrap();
+        let mut old = Rec::default();
+        old.files.insert("A.kt".into(), "a".into());
+        old.files.insert("B.kt".into(), "b".into());
+        old.saw.push(("api".into(), Ver { all: "v1".into(), snap: "same".into(), ..Default::default() }));
+        let local = |r: &Rec, files: &[&str]| Local::read(&dir, r, &files.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+        assert!(local(&old, &["A.kt"]).is_none());
+        let answer = Answer { msg: Msg::default().with("isolated-source", "A.kt"), notes: vec![] };
+        assert!(Local::save(&dir, &old, &answer));
+        assert_eq!(local(&old, &["A.kt"]).unwrap().literal, Some(("A.kt".into(), "a".into())));
+        assert!(local(&old, &["A.kt", "B.kt"]).unwrap().literal.is_none());
+        assert!(local(&old, &["B.kt"]).unwrap().literal.is_none());
+        old.saw[0].1.all = "v2".into();
+        let skipped = local(&old, &["A.kt"]).unwrap();
+        assert!(skipped.literal.is_none());
+        assert_eq!(skipped.deferred.as_deref(), Some("A.kt"));
+        assert!(Local::save(&dir, &old, &Answer { msg: Msg::default(), notes: vec![] }));
+        assert!(local(&old, &["B.kt"]).unwrap().deferred.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_replay_warnings_for_unchanged_inputs_without_fresh_diagnostics() {

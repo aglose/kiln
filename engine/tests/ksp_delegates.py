@@ -119,7 +119,14 @@ class Doc { val text = "interface Parent" }
         write(src / "Empty0.kt", "")
         write(src / "Empty1.kt", "")
     if metro:
-        write(src / "Other.kt", (src / "Other.kt").read_text().replace("class Other", "@dev.zacsweers.metro.Inject class Other"))
+        write(src / "Other.kt", '''package edits.lib
+@dev.zacsweers.metro.Inject class Other {
+    fun text(): String = "other"
+    data class Result(val value: String) {
+        override fun toString(): String = "nested"
+    }
+}
+''')
         write(src / "Graph.kt", """package edits.lib
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Inject
@@ -168,6 +175,12 @@ def check(root, metro, external, contributed=True):
         "    val banana: Long\n", "    val banana: Long\n    fun zebra(): String\n")
     edits = [("body", src / "Helper.kt", helper(2)),
              ("body again", src / "Helper.kt", helper(3))]
+    if metro and contributed and not external:
+        other = src / "Other.kt"
+        edits[1:1] = [
+            ("nested literal", other, other.read_text().replace('"nested"', '"changed"')),
+            ("literal after restart", other, other.read_text().replace('"nested"', '"again"')),
+        ]
     # The wrapper mentions this class, so Kotlin compiles it again.
     edits.append(("signature", src / "Helper.kt", helper(3, "    fun more(): Int { return 1 }\n")))
     # Kotlin finds out that the wrapper is affected after a first round without it.
@@ -187,6 +200,8 @@ def check(root, metro, external, contributed=True):
         edits.append(("order of the interface", api, reordered))
     done = []
     for label, file, text in edits:
+        if label == "literal after restart":
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)
         if label == "signature" and metro and external:
             # An unrelated API edit advances the dependency snapshot without
             # recompiling the library. Its next signature edit still needs
@@ -201,6 +216,16 @@ def check(root, metro, external, contributed=True):
         why, files = build(root, f"{name}, {label}")
         reason = why.get(":lib kotlin")
         assert reason, why
+        if metro and contributed and not external and label in ("nested literal", "literal after restart", "body again"):
+            report = json.loads((root / ".tandoor/why.json").read_text())
+            fanout = next(s["fanout"] for s in report["modules"][":lib"] if s["step"] == ":lib kotlin")
+            if label == "body again":
+                # Ordinary IC must catch up with the last isolated source.
+                assert fanout["mode"] == "incremental" and fanout["requested"] == body_roots + 1, fanout
+            else:
+                assert fanout["mode"] == "isolated" and fanout["compiled"] == fanout["requested"] == 1, fanout
+                assert fanout["generated"] == fanout["added"] == 0 and "rounds" not in fanout, fanout
+                assert graph_time(root) == before
         if metro and not external and label in ("body", "signature"):
             report = json.loads((root / ".tandoor/why.json").read_text())
             step = next(s for s in report["modules"][":lib"] if s["step"] == ":lib kotlin")
@@ -210,6 +235,7 @@ def check(root, metro, external, contributed=True):
             assert fanout["requested"] < limit, fanout
             # Only the contributed wrapper is forced back into a body edit.
             if label == "body":
+                body_roots = fanout["requested"]
                 assert fanout["generated"] == int(contributed), fanout
         if metro and label.startswith("body"):
             assert graph_time(root) == before, "a body edit reached the graph"

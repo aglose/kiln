@@ -52,7 +52,9 @@ With Kotlin 2.4.21 and Metro 1.6.0, `reused unchanged contributions` means Tando
 - A body edit with unchanged references must compile just the edited, unannotated file. A same-target import alias used only in direct calls adds one unchanged file as independent evidence for omitted plugin reads. Both cases require a single round and an unchanged Kotlin ABI.
 - An edit to ordinary top-level functions can change their signatures. Kotlin may add callers in later rounds. Every previously recorded reader of a changed name must be compiled, and every compiled file must have a fresh lookup row. Affected callers must also contain only ordinary top-level functions. A change visible to Metro, an annotated caller or an incomplete check discards the trial and triggers a full compile.
 
-Tandoor keeps source warnings in the checked local incremental cache. It replays them only for current sources skipped by the compiler that have no fresh diagnostic. A full compile replaces the saved warnings. Edits requiring additional delegated interfaces keep Kotlin's ordinary plugin processing.
+For a plain string returned by a zero-argument function with an explicit `String` return type, even an annotated source can qualify for `mode: isolated`. Tandoor compiles the source separately against the previous classes, hiding the class named after the file and its nested and generated siblings. The compiler must re-emit those siblings. Only one runtime string constant in one class may differ. Restoring the old string in memory must recover the exact previous source digest. The class shape, declaration and Metro fingerprints must match. The trial leaves the module metadata, delegated wrappers and lookup rows in place. This standalone invocation has no IC rounds. The next ordinary incremental build includes the source to refresh Kotlin's caches.
+
+Tandoor keeps source warnings in the checked local incremental cache. It replays them only for current sources skipped by the compiler that have no fresh diagnostic. A full compile replaces the saved warnings.
 
 ## Verify a build against a clean build
 

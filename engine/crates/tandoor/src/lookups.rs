@@ -122,6 +122,14 @@ pub fn fanout(
     out: &Path,
 ) -> serde_json::Value {
     let kotlin = |path: &&String| path.ends_with(".kt");
+    // A standalone operation has exactly one source and no IC rounds.
+    if mode == "incremental" && answer.get("isolated-source").is_some_and(|file|
+        modified.first().is_some_and(|s| s == file) && answer.list("compiled").eq([file])) {
+        return serde_json::json!({
+            "mode": "isolated", "sources": files.keys().filter(kotlin).count(),
+            "requested": 1, "added": 0, "compiled": 1, "generated": 0, "additional": 0,
+        });
+    }
     let mut requested: HashSet<_> = modified.iter().filter(kotlin).map(String::as_str).collect();
     // An isolated alias sends an unchanged witness straight to the compiler.
     // Count it once and only on the accepted incremental result.

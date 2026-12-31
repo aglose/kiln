@@ -355,7 +355,7 @@ fn metro_import(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Only split off an unambiguous, complete package and import block.
-fn metro_header(text: &str) -> (&str, &str, &str) {
+pub(crate) fn metro_header(text: &str) -> (&str, &str, &str) {
     let mut start = 0;
     while start < text.len() {
         if text.as_bytes()[start].is_ascii_whitespace() { start += 1; continue; }
@@ -622,7 +622,12 @@ fn int_expression(header: &str, expr: &str) -> Option<u8> {
 /// a non-inline function body. Keep the quotes, declarations and every
 /// other token, including whitespace, identical. No interpolation or escapes.
 pub fn string_edit(old: &str, new: &str) -> Option<(String, String)> {
-    if old == new || ["inline", "const", "expect", "actual", "${", "\"\"\"", "`"].iter().any(|s| old.contains(s)) {
+    if old.contains("const") { return None; }
+    body_string_edit(old, new)
+}
+
+fn body_string_edit(old: &str, new: &str) -> Option<(String, String)> {
+    if old == new || ["inline", "expect", "actual", "${", "\"\"\"", "`"].iter().any(|s| old.contains(s)) {
         return None;
     }
     let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b'$' | b'\\' | b'"'));
@@ -650,41 +655,65 @@ pub fn string_edit(old: &str, new: &str) -> Option<(String, String)> {
 /// invokedynamic concatenation, with U+0001 placeholders for operands.
 /// All indices, instructions, annotations and debug data must match.
 pub fn only_string_changed(old: &[u8], new: &[u8], before: &str, after: &str) -> bool {
-    fn check(old: &[u8], new: &[u8], before: &[u8], after: &[u8]) -> Option<bool> {
-        let mut r = R { b: old, i: 8 };
-        let n = usize::from(r.u2().ok()?);
-        let mut i = 1;
-        while i < n {
-            match r.u1().ok()? {
-                1 => {
-                    let start = r.i;
-                    let len = r.u2().ok()? as usize;
-                    let text = r.take(len).ok()?;
-                    let left = text.iter().take_while(|b| **b == 1).count();
-                    let right = text.iter().rev().take_while(|b| **b == 1).count();
-                    if len == left + before.len() + right && &text[left..len - right] == before
-                        && old[..start] == *new.get(..start)? && i + 1 < n {
-                        let mut next = R { b: new, i: start };
-                        let size = next.u2().ok()? as usize;
-                        let candidate = next.take(size).ok()?;
-                        if size == left + after.len() + right && &candidate[left..size - right] == after
-                            && candidate[..left] == text[..left] && candidate[size - right..] == text[len - right..]
-                            && old[r.i..] == new[next.i..] {
-                            return Some(r.u1().ok()? == 8 && usize::from(r.u2().ok()?) == i);
-                        }
-                    }
+    let Some((a, b)) = changed_constant(old, new) else { return false; };
+    let left = a.len() - a.trim_start_matches('\x01').len();
+    let right = a.len() - a.trim_end_matches('\x01').len();
+    a.trim_matches('\x01') == before && b.trim_matches('\x01') == after
+        && b.starts_with(&a[..left]) && b.ends_with(&a[a.len() - right..])
+        && b.len() == left + after.len() + right
+}
+
+// The caller checks the entire output tree and the changed class's visible
+// API. Recover one old literal in memory, then prove the exact old source
+// digest and both body checks. An annotation on the class is fine. An edit
+// to its arguments or to any other declaration must fail.
+pub fn metro_string_edit(current: &str, previous_digest: &str, old_class: &[u8], new_class: &[u8]) -> bool {
+    let Some((before, after)) = changed_constant(old_class, new_class) else { return false; };
+    // The keyword is not a prefix test: an @Inject constructor is common.
+    if current.as_bytes().split(|&b| !is_word(b)).any(|w| w == b"const") { return false; }
+    let quoted = format!("\"{after}\"");
+    let mut matches = current.match_indices(&quoted);
+    let Some((at, _)) = matches.next() else { return false; };
+    if matches.next().is_some() || !current[..at].ends_with("(): String = ")
+        || !current[at + quoted.len()..].split('\n').next().unwrap().trim().is_empty() { return false; }
+    let mut old = current.to_owned();
+    old.replace_range(at + 1..at + 1 + after.len(), before);
+    if &blake3::hash(old.as_bytes()).to_hex()[..32] != previous_digest { return false; }
+    let Some((a, b)) = body_string_edit(&old, current) else { return false; };
+    a == before && b == after && metro_bodies(old.as_bytes()).is_some_and(|key| metro_bodies(current.as_bytes()) == Some(key))
+}
+
+// The first differing pool entry must be a Utf8 followed by its String.
+// All other bytes (including the instructions using this entry) must match.
+fn changed_constant<'a, 'b>(old: &'a [u8], new: &'b [u8]) -> Option<(&'a str, &'b str)> {
+    let mut r = R { b: old, i: 8 };
+    let n = usize::from(r.u2().ok()?);
+    let mut i = 1;
+    while i < n {
+        match r.u1().ok()? {
+            1 => {
+                let start = r.i;
+                let len = r.u2().ok()? as usize;
+                let text = r.take(len).ok()?;
+                if new.get(start..r.i) == Some(&old[start..r.i]) { i += 1; continue; }
+                if i + 1 >= n || old[..start] != *new.get(..start)? { return None; }
+                let mut next = R { b: new, i: start };
+                let size = next.u2().ok()? as usize;
+                let candidate = next.take(size).ok()?;
+                if old[r.i..] != new[next.i..] || r.u1().ok()? != 8 || usize::from(r.u2().ok()?) != i {
+                    return None;
                 }
-                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4).ok()?; }
-                5 | 6 => { r.take(8).ok()?; i += 1; }
-                7 | 8 | 16 | 19 | 20 => { r.take(2).ok()?; }
-                15 => { r.take(3).ok()?; }
-                _ => return None,
+                return Some((std::str::from_utf8(text).ok()?, std::str::from_utf8(candidate).ok()?));
             }
-            i += 1;
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4).ok()?; }
+            5 | 6 => { r.take(8).ok()?; i += 1; }
+            7 | 8 | 16 | 19 | 20 => { r.take(2).ok()?; }
+            15 => { r.take(3).ok()?; }
+            _ => return None,
         }
-        None
+        i += 1;
     }
-    check(old, new, before.as_bytes(), after.as_bytes()) == Some(true)
+    None
 }
 
 /// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
@@ -878,6 +907,41 @@ mod tests {
             "abstract class C { abstract fun items(): List<String>\nconstructor() { println(\"old\") } }",
         ] {
             assert!(string_edit(src, &src.replace("old", "new")).is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn metro_literal_must_recover_the_whole_source_and_leave_declarations_alone() {
+        let class = |s: &str| {
+            let mut b = b"\xca\xfe\xba\xbe\0\0\0=\0\x03\x01".to_vec();
+            b.extend((s.len() as u16).to_be_bytes());
+            b.extend(s.as_bytes());
+            b.extend([8, 0, 1, 0]);
+            b
+        };
+        let valid = |old: &str, new: &str, a: &[u8], b: &[u8]| {
+            let digest = blake3::hash(old.as_bytes()).to_hex();
+            super::metro_string_edit(new, &digest[..32], a, b)
+        };
+        let (a, b) = (class("old"), class("edited"));
+        let old = r#"@Binding class C @Inject constructor() { override fun toString(): String = "old"
+}"#;
+        let new = old.replace("old", "edited");
+        assert!(valid(old, &new, &a, &b));
+        assert!(!valid(old, &format!("{new} "), &a, &b));
+        assert!(!valid(old, &new, &class("other"), &b));
+        assert!(!valid(old, &new, &a, &class("other")));
+        assert!(!valid(old, &new, &a, &[b.as_slice(), &[1]].concat()));
+        for src in [
+            r#"@Binding("old") class C { fun f(): String = "other" }"#,
+            r#"fun f() { @Label("old") val n = 1 }"#,
+            r#"fun f(x: String = "old") { print(x) }"#,
+            r#"inline fun f(): String = "old""#,
+            r#"const val TAG = "old""#,
+            r#"fun f(): String = "old" + "edited""#,
+            r#"fun f(): String = "old $name""#,
+        ] {
+            assert!(!valid(src, &src.replace("old", "edited"), &a, &b), "{src}");
         }
     }
 
