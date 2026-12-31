@@ -30,7 +30,7 @@ jobs:
         with: { name: recorded, path: recorded.tar.zst, compression-level: 0, if-no-files-found: error, retention-days: 14 }
   measure:
     needs: capture
-    strategy: { fail-fast: false, matrix: { part: "${{ fromJSON(needs.capture.outputs.parts) }}" } }
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { part: "${{ fromJSON(needs.capture.outputs.parts) }}" } }
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
