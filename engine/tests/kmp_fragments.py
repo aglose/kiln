@@ -14,22 +14,6 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def diagnostics(report):
-    # Clean dexing processes all classes. D8 can produce one rewrite warning
-    # per class plus parsing and version hints (see d8_metadata.py).
-    # Keep all other diagnostics including location, order and duplicates.
-    def d8_metadata(note):
-        message = note["message"]
-        return note["file"] is None and (
-            "Unexpected error during rewriting of Kotlin metadata" in message or
-            (message.startswith("D8 ") and " supports Kotlin metadata through " in message) or
-            (message.startswith("An error occurred when parsing kotlin metadata.") and
-             message.endswith("https://developer.android.com/studio/build/kotlin-d8-r8-versions"))
-        )
-
-    return [note for note in report["warnings"] if not d8_metadata(note)]
-
-
 def check(root):
     # Metro requires a separate proof of its module-wide lookups. The
     # original Metro fixture still exercises string edits across restarts.
@@ -66,7 +50,7 @@ inline fun label(f: (String) -> String) = f("initial")
         return write(common, name + ".kt", "package sample\n" + text + "\n")
 
     seed = os.urandom(6).hex()
-    source("Run", f'fun runLabel(): String = "{seed}"')
+    run_label = source("Run", f'fun runLabel(): String = "{seed}"')
     # An inline edit without a paired declaration must refresh its consumer.
     inline = source("Inline", "inline fun applyLabel(f: (String) -> String) = f(runLabel())")
     consumer = source("Consumer", "fun consumed() = applyLabel { it.lowercase() }")
@@ -89,6 +73,12 @@ inline fun label(f: (String) -> String) = f("initial")
     # Equal-length output paths let us compare the complete binary lookup
     # index, including path lengths and sorted rows for generated sources.
     reference = root / ".control"
+
+    def diagnostics(report):
+        # The fresh server uses a different output root. D8 embeds this
+        # absolute path in each class warning. Keep the entire ordered list.
+        return [dict(n, message=n["message"].replace(str(reference) + "/", str(builds) + "/"))
+                for n in report["warnings"]]
 
     def compare_names():
         path = "debug/shared/names"
@@ -126,11 +116,27 @@ inline fun label(f: (String) -> String) = f("initial")
         assert files and Path("sample/BannerKt.class") in files
         return step, (sha(Path(report["apk"])), files, diagnostics(report))
 
+    previous_warnings = []
+
     def compare(label, *, whole=False, initial=False, ok=True, warnings=0):
+        nonlocal previous_warnings
         step, result = build(clean=False, ok=ok, initial=initial)
         _, expected = build(clean=True, ok=ok)
         if not ok:
-            assert result == expected, (label, result, expected)
+            assert result[0] == expected[0], (label, result[0], expected[0])
+            # Failed builds may stop before dexing the independent leaf.
+            # If only one did that work, the only extra warnings allowed
+            # are the leaf rewrite and its two D8 hints.
+            if result[1] != expected[1]:
+                leaf = [n for n in previous_warnings if n["file"] is None and (
+                    "/debug/leaf/kotlin:leaf/LeafKt.class: Unexpected error during rewriting of Kotlin metadata" in n["message"] or
+                    n["message"].startswith("An error occurred when parsing kotlin metadata.") or
+                    (n["message"].startswith("D8 ") and " supports Kotlin metadata through " in n["message"]))]
+                assert any("leaf/LeafKt.class:" in n["message"] for n in leaf)
+                fewer, more = sorted([result[1], expected[1]], key=len)
+                assert [n for n in more if n in leaf] == leaf, (label, more, leaf)
+                assert [n for n in more if n not in leaf] == fewer, (label, more, fewer)
+                print(label, "leaf dex ran only on the", "warm" if more is result[1] else "clean", "side")
             print(label, "both rejected")
             return
         diff = [str(p) for p in result[1].keys() | expected[1].keys() if result[1].get(p) != expected[1].get(p)]
@@ -138,6 +144,7 @@ inline fun label(f: (String) -> String) = f("initial")
         assert not diff, (label, diff[:20])
         assert result[0] == expected[0], (label, "signed APK differs")
         assert result[2] == expected[2], (label, result[2], expected[2])
+        previous_warnings = expected[2]
         assert sum("use runLabel" in n["message"] for n in result[2]) == warnings, (label, result[2])
         if whole:
             assert "KMP fragment metadata changes" not in step["why"], (label, step)
@@ -264,6 +271,14 @@ inline fun label(f: (String) -> String) = f("initial")
     assert "full compilation for Kotlin Multiplatform" in step["why"], step
     assert not ic.exists()
     banner.write_text(banner.read_text().replace("revision-000", "isolated"))
+    compare("Compose text beside callable delegate")
+    assert not ic.exists()
+    # Compose can encode source offsets in more than the string constant.
+    # Use an ordinary method for the required isolated-compiler control.
+    run_label.write_text(run_label.read_text().replace(seed, seed + "-a"))
+    compare("whole reference for the isolated edit", whole=True)
+    assert (ic.parent / ".kmp-edit/input").read_text() == run_label.read_text()
+    run_label.write_text(run_label.read_text().replace(seed + "-a", seed + "-b"))
     step = compare("isolated literal with delegate")
     assert "KMP string edit" in step["why"] and not ic.exists(), step
     # Leaving the isolated compiler must start a new graph even if the

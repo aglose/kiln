@@ -55,9 +55,19 @@ The same source sequence checks the complete ordered warning records,
 including file, line, column, message, fix and duplicates. A new warning
 forces a retry. A second edit in another file checks the pre-existing
 warning, then a second warning is introduced and each is removed in
-turn. A failed platform access must give identical failures. Only the
-unlocated D8 metadata rewrite warning, parsing warning with the D8/R8
-compatibility link and metadata version hint are filtered. A clean D8 invocation processes more classes than an edit.
+turn. Successful builds compare every warning, including D8 metadata
+messages, after normalizing the two absolute output directories. A failed
+platform access must give identical failures. If one build stopped before
+dexing the independent leaf, only the leaf's exact metadata warning group
+from the preceding clean build may differ.
+
+The [first run with the combined cache tests](https://github.com/aglose/tandoor/actions/runs/53020866428)
+matched clean classes and lookup bytes after an exact restore and a
+subsequent statement. A Compose literal beside a callable delegate
+matched the clean APK but fell back to whole compilation. The test
+requires that this case leave no incremental graph. It checks the isolated
+compiler separately with a method that directly returns a literal, then
+removes the delegate and requires a fresh graph before a partial edit.
 
 ## How often are the source sets mixed?
 
