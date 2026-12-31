@@ -91,6 +91,38 @@ class LocalRace(unittest.TestCase):
         self.assertEqual(profile([{"step": ":private kotlin", "seconds": 3, "why": "private"},
                                   {"step": ":private private", "seconds": 1}]), {"kotlin": 3, "other": 1})
 
+    def test_app_compiler_decisions_are_distinct_from_retries(self):
+        from local_race import app_profile
+        for reason, mode in (("full compilation after Metro lookup check", "retry"),
+                             ("full compilation for module-wide Metro lookups", "full-metro"),
+                             ("incremental Kotlin for Metro body edit", "incremental-body"),
+                             ("restored previous Kotlin outputs", "restored")):
+            rows = [{"step": ":app kotlin", "seconds": 3, "why": "a path, " + reason},
+                    {"step": ":library kotlin", "seconds": 5, "why": "a path"}]
+            self.assertEqual(app_profile(rows), {"kotlin": {"mode": mode, "seconds": 3}})
+
+    def test_focused_session_changes_only_the_app_after_undo(self):
+        from unittest.mock import patch
+        from local_race import Arm, APP_CASES
+        arm = Arm.__new__(Arm)
+        arm.edits, arm.hashes = self.fixture("duckduckgo"), {}
+        files = arm.edits.files
+        middle = files["middle"].read_text()
+
+        def build(case, revision, **flags):
+            arm.hashes[case] = files["app"].read_text()
+            return {"seconds": 1}
+
+        with patch.object(arm, "build", build), patch.object(arm, "stop"):
+            for revision in (1, 2):
+                rows = arm.session(revision, app_only=True)
+                self.assertEqual(tuple(rows), APP_CASES)
+                self.assertEqual(len(ranking([{t: rows for t in TOOLS}])), 3)
+                self.assertEqual(arm.hashes["undo"], arm.hashes["warm"])
+                self.assertNotEqual(arm.hashes["undo"], arm.hashes["app-signature"])
+                self.assertIn(f"local_app_{50 + revision}_body", arm.hashes["app-signature"])
+                self.assertEqual(files["middle"].read_text(), middle)
+
     def test_session_has_one_measurement_per_case_and_resets_only_the_app(self):
         from unittest.mock import patch
         from local_race import Arm

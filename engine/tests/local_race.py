@@ -21,6 +21,7 @@ from kotlinconf_migrate import migrate
 from local_edits import CASES, Edits, PROJECTS
 
 TOOLS = ("gradle", "main", "candidate")
+APP_CASES = ("app-body", "undo", "app-signature")
 SMALL = os.getenv("SMALL") == "true"
 # Compare the project's normal Kotlin daemon with the clean race's larger
 # single heap. Keep tiered compilation enabled for long-lived daemons.
@@ -125,6 +126,26 @@ def profile(steps):
     return {k: round(t, 4) for k, t in times.items()}
 
 
+def app_profile(steps):
+    # Classify the engine's decision without retaining paths or source text.
+    reasons = {
+        "full compilation after Metro lookup check": "retry",
+        "full compilation for module-wide Metro lookups": "full-metro",
+        "full compilation for generated Kotlin delegation": "full-delegation",
+        "incremental Kotlin for Metro body edit": "incremental-body",
+        "incremental Kotlin for Metro reference change": "incremental-reference",
+        "restored previous": "restored",
+        "restored from": "cache",
+    }
+    result = {}
+    for step in steps:
+        if step["step"] in (":app kotlin", ":app ksp"):
+            name = step["step"].split()[-1]
+            mode = next((label for key, label in reasons.items() if key in step["why"]), "other")
+            result[name] = dict(mode=mode, seconds=step["seconds"])
+    return result
+
+
 class Arm:
     def __init__(self, tool, edits, temp):
         self.tool, self.root, self.temp = tool, edits.root, temp
@@ -198,6 +219,8 @@ class Arm:
                 if SMALL and (data["settings"]["threads"] != 2 or data["settings"]["memoryMiB"] != 8192):
                     raise ValueError("unexpected small runner limits")
                 row["steps"] = profile(data["steps"])
+                if self.edits.app == "duckduckgo":
+                    row["app"] = app_profile(data["steps"])
                 digest = sha256(apk)
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
@@ -207,11 +230,11 @@ class Arm:
             previous = self.previous_dex
             if dex_digest(apk) == previous:
                 raise ValueError("signature edit left DEX unchanged")
-        if case in ("low-body", "app-signature", "middle-signature"):
+        if case in ("undo", "low-body", "app-signature", "middle-signature"):
             self.previous_dex = dex_digest(apk)
         if marker:
             check_marker(apk, marker, r"classes\d*\.dex")
-        if case in ("manifest", "clean"):
+        if case == "manifest":
             check_marker(apk, f"rev_{revision}", "AndroidManifest.xml")
         if case in ("value", "new-resource", "branch"):
             key = f"local_new_{revision}" if case == "new-resource" else f"value_{revision + (100 if case == 'branch' else 0)}"
@@ -229,7 +252,7 @@ class Arm:
         finally:
             self.stop()
 
-    def session(self, revision):
+    def session(self, revision, app_only=False):
         e = self.edits
         self.hashes.clear()
         rows = {}
@@ -243,6 +266,10 @@ class Arm:
             rows["app-body"] = self.build("app-body", revision, marker=f"local_app_{revision}_body")
             e.change("app-body", hot)
             rows["undo"] = self.build("undo", revision, same="warm", marker=f"local_app_{hot}_body")
+            if app_only:
+                e.change("app-signature", revision)
+                rows["app-signature"] = self.build("app-signature", revision, marker=f"local_app_{hot}_body")
+                return {case: rows[case] for case in APP_CASES}
             with TemporaryDirectory(dir=self.temp) as tmp:
                 switch = e.branches(Path(tmp) / "branches", revision)
                 self.build("seed-b", revision, marker=f"local_app_{revision}_body")
@@ -322,7 +349,7 @@ def prepare_projects(app, temp):
 
 def ranking(samples):
     table = []
-    for case in CASES:
+    for case in samples[0]["gradle"]:
         values = {tool: [s[tool][case]["seconds"] for s in samples] for tool in TOOLS}
         mid = {tool: median(v) for tool, v in values.items()}
         table.append((mid["candidate"] - mid["gradle"] / 2, case, mid, values))
@@ -340,7 +367,7 @@ def report(samples):
     print("| Round | Case | First | Second | Third |")
     print("|---|---|---|---|---|")
     for i, session in enumerate(samples, 1):
-        for case in CASES:
+        for case in session["gradle"]:
             cells = [f'{tool} {rows[case]["seconds"]:.3f} / {rows[case]["peak_mib"]}' for tool, rows in session.items()]
             print(f"| {i} | {case} | " + " | ".join(cells) + " |")
 
@@ -356,16 +383,18 @@ def race():
     trials = tune(arms["gradle"])
     samples = []
     reverse = os.getenv("REVERSE") == "true"
+    app_only = os.getenv("APP_ONLY") == "true"
     for r in range(1, 6):
-        session = {tool: arms[tool].session(r) for tool in order(r - 1, runner + reverse)}
+        session = {tool: arms[tool].session(r, app_only) for tool in order(r - 1, runner + reverse)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
                 raise ValueError("candidate differs from main at " + case)
-        main.build("clean", r, clean=True, same="manifest")
+        main.build("clean", r, clean=True, same="app-signature" if app_only else "manifest")
         shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
-        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
+        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only,
+                      main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
                       tuning=trials, setting=arms["gradle"].setting, samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
