@@ -24,39 +24,15 @@ race.fresh("tandoor")
 race.forget_derived()
 env.update(GRAALVM_HOME=os.environ["GRAALVM_HOME"], TANDOOR=str(engine / "tandoor"))
 start = time.monotonic()
-probe = """
-import sys, tempfile, json, os
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import native_program as n
-def inspect(project, folder, args, pin):
-    with tempfile.TemporaryDirectory(prefix="check-d8-") as tmp:
-        path = Path(tmp) / "build"
-        a, _ = n.build(project, path, args)
-        b, stats = n.build(project, path, args, folder, pin)
-        n.used(stats)
-        print("COUNTS", json.dumps(n.differences(a,b)))
-        if a != b:
-            c, _ = n.build(project, path, args)
-            print("CONTROL", json.dumps(n.differences(a,c)))
-            print("REVERSE", json.dumps(n.differences(b,c)))
-            if sys.argv[5] == "kotlinconf":
-                print("PUBLIC", [k for k in a.keys() | b.keys() if a.get(k) != b.get(k)][:12])
-                if a["warnings"] != b["warnings"]:
-                    for x,y in ((a,b),(b,a)):
-                        print("PUBLIC", [w["message"][:150] for w in x["warnings"] if w not in y["warnings"]][:3])
-            raise RuntimeError("native parity")
-n.check=inspect
-n.make(Path(sys.argv[2]),Path(sys.argv[3]),[sys.argv[4]])
-"""
-r = subprocess.run([sys.executable, "-Bu", "-c", probe, Path(native.__file__).parent, race.APP, program, module, app],
+r = subprocess.run([sys.executable, "-Bu", native.__file__, "make", race.APP, program, module],
                    env=env, cwd=race.APP, capture_output=True, timeout=4200)
 for line in r.stdout.decode(errors="replace").splitlines():
-    if line.startswith(("COUNTS ", "CONTROL ", "REVERSE ")) or (app == "kotlinconf" and line.startswith("PUBLIC ")):
+    if line.startswith("Matched "):
         print(line)
 if r.returncode:
-    if app == "kotlinconf":
-        print(r.stderr[-900:].decode(errors="replace"))
+    for line in r.stderr.decode(errors="replace").splitlines():
+        if line.startswith(("RuntimeError: debug outputs or warnings differ", "RuntimeError: native D8 did not", "RuntimeError: locked debug build failed")):
+            print(line)
     raise race.Failed("D8 build or validation failed")
 print("Build, train and check", round(time.monotonic() - start, 2))
 pin = native.sha256(program / "manifest.json")
