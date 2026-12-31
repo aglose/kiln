@@ -57,7 +57,10 @@ pub fn run<E: Send>(steps: &[Step], lim: &Limits, keep_going: bool, run: impl Fn
         loop {
             let idle = s.running == [0, 0];
             if s.done == n || (!s.failed.is_empty() && !keep_going) || (idle && s.ready.iter().all(Ready::is_empty)) { wake.notify_all(); return; }
-            let full = s.running[1] >= lim.beside && (s.running[0] > 0 || !s.ready[0].is_empty());
+            // Screen a second single-threaded conversion on four logical CPUs
+            // when the rest of the graph cannot use the available slots.
+            let cap = if lim.at_once == 4 && lim.beside == 1 { 2 } else { lim.beside };
+            let full = s.running[1] >= cap && (s.running[0] > 0 || !s.ready[0].is_empty());
             let side = if full { None } else { s.ready[1].peek() };
             let next = if lim.beside < lim.at_once { s.ready[0].peek().or(side) } else { s.ready[0].peek().max(side) };
             // The most urgent step waits for memory rather than being overtaken, or it might never start. One step may always run, however much it needs.
