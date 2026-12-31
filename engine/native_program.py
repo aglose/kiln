@@ -173,10 +173,11 @@ def compare_shrink(reference, control, candidate):
     # varies between JVM controls. No report may disappear or be rewritten.
     if reference.keys() != control.keys() or reference.keys() != candidate.keys():
         raise RuntimeError("different shrink file set")
+    logs = {str(Path(path).with_name("resources.txt")) for path in reference if path.endswith("/r8/r8.json")}
     for path in reference:
         if reference[path] == control[path] == candidate[path]:
             continue
-        if path.endswith("/r8/resources.txt") and reference[path] != control[path]:
+        if path in logs and reference[path] != control[path]:
             continue
         raise RuntimeError(f"shrink outputs or warnings differ {differences(control, candidate)}")
 

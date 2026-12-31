@@ -64,7 +64,7 @@ class NativeProgram(unittest.TestCase):
     def test_only_an_existing_resource_log_variable_on_the_jvm_can_differ(self):
         log = "out/release/app/r8/resources.txt"
         files = {log: "ref", "out/release/app/r8/r8.json": "json", "warnings": ["one"],
-                 "out/release/app/resources.txt": "other", "out/release/app/app.apk": "apk", "signed": True}
+                 "out/release/app/assets/r8/resources.txt": "other", "out/release/app/app.apk": "apk", "signed": True}
         control = {**files, log: "repeat"}
         candidate = {**files, log: "third"}
         recipe.compare_shrink(files, control, candidate)
