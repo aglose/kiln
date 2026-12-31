@@ -130,6 +130,14 @@ def edits(root):
             assert not any("metadata" in w["message"].lower() for w in actual[1])
         same(build("skip"), actual)
         results.append((text, actual))
+        if text == stable:
+            # Undo and redo the removal of Replacement in this server. Both
+            # merged results must keep the per-class warnings checked below
+            # against cache-disabled clean builds.
+            for revision, expected in results:
+                source.write_text(revision)
+                same(build("restored previous dex merge"), expected)
+                same(build("skip"), expected)
     reset()
     source.write_text(stable + "class FromSeed")
     seeded = build("incremental dex from local seed")
