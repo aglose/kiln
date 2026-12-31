@@ -79,7 +79,7 @@ GRADLE = {
     "6g, Kotlin daemon with C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} {PARALLEL}", f"-Pkotlin.daemon.jvmargs=-Xmx4g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}"],
     "6g, Kotlin inside, room, C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}", IN_PROCESS],
 }
-CHOSEN = {(app, small): "6g, Kotlin inside" for app in CASES for small in (False, True)}
+CHOSEN = {(app, case): "6g, Kotlin inside, room, C1" for app in CASES for case in CASES[app]}
 
 # What the time of a step mostly is. The first six are programs that both tools run.
 KINDS = {
@@ -265,9 +265,9 @@ def environment(tool):
 
 
 def command(tool, offline, settings=None, engine="tandoor", profile=False):
-    app, case, task, variant, small = config()
+    app, case, task, variant, _ = config()
     if tool == "gradle":
-        return ["./gradlew", "--no-scan", "--no-build-cache", "--max-workers=4", *GRADLE[settings or CHOSEN[app, small]],
+        return ["./gradlew", "--no-scan", "--no-build-cache", "--max-workers=4", *GRADLE[settings or CHOSEN[app, case]],
                 *(["--offline"] if offline else []), *(["--profile"] if profile else []), task]
     return [Path(os.environ["RUNNER_TEMP"]) / "engine" / engine, "lint" if case == "lint" else "build", MODULE[app], "--variant", variant,
             *(["--bundle"] if case == "bundle" else []), "--once", "--locked", "--json", *(["--offline"] if offline else [])]
@@ -473,6 +473,13 @@ def prepare():
         (RACE / "bin/tandoor").symlink_to(Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor")
         run(RACE, dict(env, PATH=f"{RACE}/bin:{env['PATH']}"), [HERE / "kotlinconf_repository.sh", trees["tandoor"]], "KotlinConf project")
         shutil.rmtree(trees["tandoor"] / ".git")
+        if case == "lint":
+            # The Android plugin always writes XML. Tandoor writes it only on request, and the check reads it.
+            file = trees["tandoor"] / FOLDER[app] / "tandoor.xdl"
+            text = file.read_text()
+            if text.count("androidApplication {\n") != 1:
+                raise Failed("unexpected build file")
+            file.write_text(text.replace("androidApplication {\n", "androidApplication {\n  lint { xmlReport true }\n"))
     elif case == "optimized":
         prepare_optimized(trees)
     elif case == "bundle":
@@ -541,7 +548,7 @@ def clean(tool, settings=None, **options):
 
 
 def offline(tune=False):
-    app, case, _, _, small = config()
+    app, case, *_ = config()
     runner = int(os.environ["RUNNER_INDEX"])
     for tool in TOOLS[:1] if tune else TOOLS:
         fresh(tool)
@@ -565,7 +572,7 @@ def offline(tune=False):
             stats["steps"] = [[s["step"], round(s["start"], 2), round(s["seconds"], 2)] for s in json.loads(output).get("steps", ())]
             if seen.setdefault("result", made["result"]) != made["result"]:
                 raise Failed("two clean Tandoor builds differ")
-        rows.append(dict(pair=pair, place=i + 1, tool=tool, settings=settings or (CHOSEN[app, small] if tool == "gradle" else ""), **stats, **made))
+        rows.append(dict(pair=pair, place=i + 1, tool=tool, settings=settings or (CHOSEN[app, case] if tool == "gradle" else ""), **stats, **made))
         print({k: v for k, v in rows[-1].items() if k != "steps"}, flush=True)
         if not tune and i % 2:
             notes.update(check(environment("tandoor")))
@@ -702,7 +709,7 @@ def begin(tool, pair, cache):
 
 
 def finish(tool, pair, cache):
-    app, case, _, _, small = config()
+    app, case, *_ = config()
     *same, start = json.loads((RACE / "begin.json").read_text())
     if same != [tool, pair, cache]:
         raise Failed("the steps of the workflow are out of order")
@@ -729,7 +736,7 @@ def finish(tool, pair, cache):
     file = RACE / "rows.json"
     rows = json.loads(file.read_text()) if file.exists() else dict(samples=[], differences=[])
     rows["samples"].append(dict(pair=int(pair), place=len(rows["samples"]) + 1, tool=tool, cache=cache,
-                                settings=CHOSEN[app, small] if tool == "gradle" else "", **stats, **made))
+                                settings=CHOSEN[app, case] if tool == "gradle" else "", **stats, **made))
     print(rows["samples"][-1], flush=True)
     if len({r["result"] for r in rows["samples"] if r["tool"] == "tandoor"}) > 1:
         raise Failed("two clean Tandoor builds differ")
