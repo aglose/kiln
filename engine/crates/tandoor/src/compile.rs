@@ -628,7 +628,7 @@ impl Engine {
             let sets = self.sets(m);
             a.push("-Xmulti-platform".into());
             if let Some(arg) = common_sources(&sources[common]) { a.push(arg); }
-            if sets.len() > 2 {
+            if sets.len() > 2 || (step == "kotlin" && self.fragment_ic(m)) {
                 // A shared fragment may itself provide an actual or introduce
                 // an expect. Generated sources belong to the platform leaf.
                 let dirs: Vec<_> = sets.iter().flat_map(|name| {
@@ -824,6 +824,17 @@ impl Engine {
                 | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"))
     }
 
+    // Prototype of the two Kotlin 2.5 switches used together by Gradle for
+    // KT-86703. Restrict trials to the local Android debug server.
+    fn fragment_ic(&self, m: &Module) -> bool {
+        self.p.kotlin_version == "2.5.0" && self.v.build_type == "debug"
+            && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == "android")
+            && (m.features.compose.is_some() || m.features.kotlin_serialization)
+            && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
+            && self.cache_enabled() && self.standard_kmp(m)
+            && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
+    }
+
     /// Only let Kotlin reuse the IC graph for plain Kotlin sources. Plugins
     /// and generators can inspect declarations outside Kotlin's lookup graph.
     fn kmp_source_ic(&self, m: &Module) -> bool {
@@ -948,7 +959,11 @@ impl Engine {
         }
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         let kmp = self.standard_kmp(m);
-        let source_ic = kmp && self.kmp_source_ic(m);
+        let fragments = kmp && !emit && self.fragment_ic(m)
+            && !q.list("plugin-option").any(writes_reports)
+            && src.iter().all(|file| file.extension().is_some_and(|ext| ext == "kt"));
+        let source_ic = fragments || (kmp && self.kmp_source_ic(m));
+        if fragments { q = q.with("common-ic", "true").with("arg", "-Xuse-metadata-on-incremental-classpath"); }
         // On Kotlin 2.5+ we can collect complete lookup evidence (`names`)
         // without enabling JVM IC. Earlier Kotlin versions only populate
         // LOOKUP_TRACKER under IC, so keep IC on for them (restored modules
@@ -1010,7 +1025,9 @@ impl Engine {
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
-        let fixed = if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
+        let fixed = if fragments {
+            Some((hash(["fragment-metadata", &r.key]), "fragment metadata"))
+        } else if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
         let old = old.filter(|o| {
             if m.kotlin.kmp.is_none() { return true; }
             let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
