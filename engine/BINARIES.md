@@ -53,6 +53,35 @@ dispatch commit, creates no latest release and does not update existing releases
 Choose the commit while it is the tip of main. Older or unpublished pins can still
 build from source. This flow is separate from the versioned archives below.
 
+## D8 and R8 without warming up
+
+A new JVM spends most of a clean build on compiling D8 and R8 to machine code. For known versions Tandoor therefore runs them
+as a program that was compiled ahead of time from the same jar. The build asks for nothing and says nothing: it downloads the
+program in the background (about 100 MB) and keeps it in the store. Until it is there, the JVM does the work.
+
+The program is used only if all of this is true:
+
+- [`released.txt`](worker/native/released.txt) lists it. Its key stands for the bytes of the builder jar in `tandoor.lock` and of the
+  Java sources in Tandoor that call it, so another version of R8 or of Tandoor's steps never gets a wrong program.
+- The download has the SHA-256 in that list, which is part of the reviewed source.
+- The machine is Linux x64 with AVX2 (x86-64-v3) and 16 GB of memory, and the build is one-shot. In a server that stays, the JVM is warm.
+- The step changes no classes with Hilt, Firebase or JaCoCo, `TANDOOR_JAVA_OPTIONS` is not set, and nobody set `TANDOOR_NATIVE=off`.
+
+If the program does not start, dies or answers with an error, the JVM does the step again. So errors and warnings are always
+those of the jar, and a program can cost time but not a build. `TANDOOR_NATIVE=/path/to/program` uses a program that is not in the list.
+
+### Producing one
+
+Run [D8 and R8 as a program](../.github/workflows/engine-native.yml) on `main` with the versions of
+`com.android.tools.build:builder`. It compiles the program with Oracle GraalVM, lets a debug and a release build of a public app
+show it what is hot, and compares every file of both builds with those of the ordinary jar. With **publish** it attests the program
+and creates a prerelease `native-<key>`, whose text has the line for `released.txt`. Add that line in a pull request after
+`gh attestation verify`. **After a change to one of the Java files that `native.rs` lists, no released program fits any more** until
+this is done again. Builds stay correct in the meantime and take as long as without programs.
+
+GraalVM's Free Terms and Conditions cover the programs, and their text is part of each release. They allow passing such a program on only
+without a fee.
+
 ## Release downloads
 
 Choose a version on [Releases](https://github.com/aglose/tandoor/releases) that offers engine binaries. Download the `.tar.gz` archive for Linux x64 or macOS arm64 along with either its matching `.tar.gz.sha256` file or the multi-platform `SHA256SUMS.txt` bundle (plus `SHA256SUMS.txt.asc` or `SHA256SUMS.txt.sig` when signed) into an empty directory. Substitute the version and platform you chose below.
