@@ -251,17 +251,23 @@ class Provider : SymbolProcessorProvider {
 
     symbols = symbol_reader(
         'if (resolver.getClassDeclarationByName(resolver.getKSNameFromString("edits.api.Added")) == null) 0 else 1')
+    # A local class has no exported shape. Keep its row unchanged while
+    # changing a class-like string in another file in the same dependency.
+    write(dependency.parent / "Local.kt", """package edits.api
+fun local(): Any = object {}
+""")
+    revision("edits.api.Before")
     write(processor, symbols)
     assert ":app ksp" in build(root, "auto detect", *flags)[1]
-    revision("eight")
-    _, steps, eight = build(root, "auto body", *flags)
+    revision("edits.api.After")
+    _, steps, body_edit = build(root, "auto body", *flags)
     assert ":api kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
     shutil.rmtree(root / ".tandoor/debug")
-    assert build(root, "auto clean", *flags)[2] == eight
+    assert build(root, "auto clean", *flags)[2] == body_edit
     write(dependency, dependency.read_text() + "class Added\n")
     _, steps, added = build(root, "auto binary API", *flags)
     assert ":app ksp" in steps
-    assert any(p.endswith("/Generated.kt") and eight[p] != added[p] for p in eight)
+    assert any(p.endswith("/Generated.kt") and body_edit[p] != added[p] for p in body_edit)
     write(source, data(1, block=5))
     _, steps, block = build(root, "auto local block", *flags)
     assert ":app kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
@@ -279,6 +285,18 @@ class Provider : SymbolProcessorProvider {
     write(source, data(2, block=6))
     assert ":app ksp" not in build(root, "after undo", *flags)[1]
 
+    # Keep the qualified import, changing just its local name and call.
+    plain = data(2, block=6).replace("import androidx.room.*",
+        "import androidx.room.*\nimport java.lang.StringBuilder") + "fun make(): Any { return StringBuilder() }\n"
+    write(source, plain)
+    assert ":app ksp" in build(root, "new import", *flags)[1]
+    write(source, plain.replace("lang.StringBuilder", "lang.StringBuilder as Builder")
+                       .replace("return StringBuilder()", "return Builder()"))
+    _, steps, aliased = build(root, "body alias", *flags)
+    assert ":app kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
+    shutil.rmtree(root / ".tandoor/debug")
+    assert build(root, "alias clean", *flags)[2] == aliased
+
     # A symbol-only processor can inspect declarations inside a function.
     # It still qualifies for binary reuse, but must rerun on a local edit.
     nested = symbol_reader(
@@ -288,7 +306,7 @@ class Provider : SymbolProcessorProvider {
     assert ":app ksp" in build(root, "local reader", *flags)[1]
     write(source, data(2, block=7))
     assert ":app ksp" in build(root, "reader block", *flags)[1]
-    write(dependency, dependency.read_text().replace('"eight"', '"another"'))
+    write(dependency, dependency.read_text().replace('"edits.api.After"', '"another"'))
     _, steps, _ = build(root, "reader binary", *flags)
     assert ":api kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
 

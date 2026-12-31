@@ -264,8 +264,12 @@ impl Engine {
 fn same_declarations(before: &Classes, after: &Classes) -> bool {
     before.len() == after.len() && before.iter().all(|(name, a)| {
         after.get(name).is_some_and(|b| {
-            a.shape != "-" && !a.shape.is_empty() && a.shape == b.shape
+            // EnclosingMethod classes have no public shape. An identical
+            // row is as safe as an identical index, but a changed opaque
+            // row cannot prove that only the method body changed.
+            !a.shape.is_empty() && a.shape == b.shape
                 && a.declared == b.declared && a.supers == b.supers
+                && (a.shape != "-" || a.mentioned == b.mentioned)
         })
     })
 }
@@ -401,8 +405,18 @@ mod tests {
             modify(changed.get_mut("api/Owner").unwrap());
             assert!(!same_declarations(&before, &changed));
         }
+        let mut local = before["api/Owner"].clone();
+        local.shape = "-".into();
+        let mut mixed = before.clone();
+        mixed.insert("api/Owner$1".into(), local.clone());
+        let mut edited = after.clone();
+        edited.insert("api/Owner$1".into(), local);
+        assert!(same_declarations(&mixed, &edited));
+        edited.get_mut("api/Owner$1").unwrap().mentioned.clear();
+        assert!(!same_declarations(&mixed, &edited));
+        assert!(!same_declarations(&mixed, &after));
         let mut unknown = before.clone();
-        unknown.get_mut("api/Owner").unwrap().shape = "-".into();
+        unknown.get_mut("api/Owner").unwrap().shape.clear();
         assert!(!same_declarations(&unknown, &unknown));
         let renamed = Classes::from([("api/Other".into(), before["api/Owner"].clone())]);
         assert!(!same_declarations(&before, &renamed));

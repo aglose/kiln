@@ -28,9 +28,9 @@ class Profile(unittest.TestCase):
         rows = "  3  2 20\n  1 0 500\n  2 1 80\n  4 1 600\n  5 3 70\n"
         self.assertEqual(profile.tree_rss(2, rows), 170)
 
-    def test_ksp_check_rejects_local_steps_and_common_utils_fanout(self):
-        imports = dict(label="edit alias", compilers={":app ksp": {}})
-        for case in [*profile.EDITS, "app again", "warning"]:
+    def test_ksp_check_rejects_local_and_downstream_steps(self):
+        imports = dict(label="edit wildcard", compilers={":duckchat-impl ksp": {}})
+        for case in [*profile.EDITS, "app again", "warning", "alias"]:
             module = case if case in profile.EDITS else "app"
             row = dict(label=f"edit {case}", compilers={f":{module} kotlin": {}})
             profile.check_ksp_reuse([imports, row])
@@ -38,7 +38,8 @@ class Profile(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, f":{module} ksp"):
                 profile.check_ksp_reuse([row])
         downstream = dict(label="edit duckchat-impl", compilers={":app ksp": {}})
-        profile.check_ksp_reuse([downstream])
+        with self.assertRaisesRegex(AssertionError, ":app ksp"):
+            profile.check_ksp_reuse([downstream])
         downstream["label"] = "edit common-utils"
         with self.assertRaisesRegex(AssertionError, ":app ksp"):
             profile.check_ksp_reuse([downstream])

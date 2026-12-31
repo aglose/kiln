@@ -7,16 +7,48 @@ use blake3::{Hash, Hasher};
 /// type or Unit. Expression bodies must have a written type to qualify.
 /// A body that declares classes or uses annotations stays in, because some processors look for those.
 pub fn kotlin(src: &[u8]) -> Hash {
-    kotlin_shape(src, false)
+    kotlin_shape(src, false, |_| {})
 }
 
 /// Project processors can report the location of a later symbol. Keep each
 /// body's line count, and retain bodies with possible embedded declarations.
 pub fn local_ksp(src: &[u8]) -> Hash {
-    kotlin_shape(src, true)
+    let Some((text, alias)) = body_alias(src) else {
+        return kotlin_shape(src, true, |_| {});
+    };
+    let mut hidden = false;
+    let hash = kotlin_shape(text.as_bytes(), true, |body| {
+        hidden |= body.split(|&c| !is_word(c)).any(|word| word == alias.as_bytes());
+    });
+    if hidden { hash } else { kotlin_shape(src, true, |_| {}) }
 }
 
-fn kotlin_shape(src: &[u8], local: bool) -> Hash {
+// A single alias for a capitalized name cannot introduce an operator
+// convention. Retain the exact qualified import. Both spellings must be
+// absent from declarations, including inferred types and annotations.
+fn body_alias(src: &[u8]) -> Option<(String, &str)> {
+    let text = std::str::from_utf8(src).ok()?;
+    if !text.contains(" as ") { return None; }
+    let (_, imports, rest) = metro_header(text);
+    let mut aliases = imports.lines().filter(|line| line.contains(" as "));
+    let line = aliases.next()?;
+    let (_, name, alias) = metro_import(line)?;
+    if aliases.next().is_some() || name == alias || !name.as_bytes()[0].is_ascii_uppercase()
+        || !alias.as_bytes()[0].is_ascii_uppercase() || !rest.contains(&format!("{alias}(")) {
+        return None;
+    }
+    // One occurrence of each in the import and just one more use of
+    // the alias. The caller checks that use is inside an omitted body.
+    let words = text.split(|c: char| c.is_ascii() && !is_word(c as u8));
+    if words.clone().filter(|&w| w == name).count() != 1
+        || words.filter(|&w| w == alias).count() != 2 { return None; }
+    let end = text.len() - rest.len() - imports.len() + imports.find(line)? + line.len();
+    let mut normalized = text.to_owned();
+    normalized.replace_range(end - alias.len() - " as ".len()..end, "");
+    Some((normalized, alias))
+}
+
+fn kotlin_shape(src: &[u8], local: bool, mut omitted: impl FnMut(&[u8])) -> Hash {
     let mut h = Hasher::new();
     let (mut i, mut from) = (0, 0);
     while i < src.len() {
@@ -37,6 +69,7 @@ fn kotlin_shape(src: &[u8], local: bool) -> Hash {
                         h.update(&((a - from) as u64).to_le_bytes());
                         h.update(&(body.iter().filter(|&&c| c == b'\n').count() as u64).to_le_bytes());
                     }
+                    omitted(body);
                     h.update(&src[from..a]);
                     h.update(if src[a] == b'=' { b"=..." } else { b"{}" });
                     from = b;
@@ -342,13 +375,54 @@ fn metro_key(mut hash: Hasher, text: &str, package: &str, imports: &str, refs: &
     key
 }
 
+// Look ahead without advancing the fingerprint scanner. Modifiers and
+// annotations are part of the next declaration and must still be hashed.
+fn expression_boundary(mut tail: &str) -> bool {
+    let mut prefixed = false;
+    loop {
+        tail = tail.trim_start();
+        if tail.is_empty() || tail.starts_with(['}', ';']) { return !prefixed; }
+        let s = tail.as_bytes();
+        if tail.starts_with("//") || tail.starts_with("/*") {
+            tail = &tail[skip(s, 0).unwrap()..];
+            continue;
+        }
+        prefixed = true;
+        if s[0] == b'@' {
+            let mut i = 1;
+            loop {
+                let end = word(s, i);
+                if end == i { return false; }
+                i = end;
+                if s.get(i) != Some(&b'.') { break; }
+                i += 1;
+            }
+            if s.get(i) == Some(&b'(') {
+                let Some(end) = block(s, i) else { return false; };
+                i = end;
+            }
+            tail = &tail[i..];
+            continue;
+        }
+        let (token, rest) = tail.split_at(word(s, 0));
+        match token {
+            "fun" | "class" | "val" | "var" | "interface" | "object" | "typealias" => return true,
+            "public" | "private" | "protected" | "internal" | "override" | "suspend" |
+            "open" | "abstract" | "final" | "operator" | "infix" | "tailrec" | "external" |
+            "const" | "lateinit" | "data" | "sealed" | "enum" | "annotation" | "companion" |
+            "inner" | "value" => tail = rest,
+            _ => return false,
+        }
+    }
+}
+
 /// Keep declarations and all resolution-relevant tokens. In particular, the
 /// general KSP shape alone cannot justify retaining the old plugin lookups.
 pub fn metro_bodies(s: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(s).ok()?;
     if ["inline", "expect ", "actual ", "${", "\"\"\"", "`", "\0"].iter().any(|x| text.contains(x)) { return None; }
     let mut hash = Hasher::new();
-    hash.update(b"metro-bodies-v4\0");
+    hash.update(b"metro-bodies-v5\0");
     // Keep the ordered reference names alongside the structural hash. Equal
     // keys still mean a neutral edit. A changed target needs compiler proof.
     let mut references = Vec::new();
@@ -368,8 +442,7 @@ pub fn metro_bodies(s: &[u8]) -> Option<String> {
         if s[a] == b'=' {
             // Do not mistake the first line of a continued expression for
             // the entire body.
-            let tail = text.get(b..)?.trim_start();
-            if !(tail.is_empty() || ["}", ";", "fun ", "class ", "val ", "var "].iter().any(|x| tail.starts_with(x))) { continue; }
+            if !expression_boundary(text.get(b..)?) { continue; }
         }
         let contents = text.get(a + 1..if s[a] == b'{' { b - 1 } else { b })?;
         let ret = if s[a] == b'=' { Some(contents.trim()) } else { contents.trim().strip_prefix("return ") };
@@ -663,6 +736,25 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::kotlin as k;
+    #[test]
+    fn local_ksp_alias_must_be_confined_to_an_omitted_body() {
+        let key = |s: &str| super::local_ksp(s.as_bytes());
+        let plain = "package p\nimport x.Widget\nfun make(): Any { return Widget() }";
+        let alias = "package p\nimport x.Widget as Box\nfun make(): Any { return Box() }";
+        assert_eq!(key(plain), key(alias));
+        assert_ne!(key(plain), key(&alias.replace("x.Widget", "y.Widget")));
+        assert_ne!(key(plain), key(&alias.replace("x.Widget as Box", "x.*")));
+        for tail in ["val v = Box()", "@Box() class C", "fun f() = Box()", "fun f() { @A val v = Box() }",
+                     "fun f(): Widget { return Box() }", "fun f(): Box { return Box() }"] {
+            let with = format!("package p\nimport x.Widget as Box\n{tail}");
+            assert_ne!(key(&with), key(&with.replace(" as Box", "")), "{tail}");
+        }
+        for (name, alias) in [("Widget", "invoke"), ("get", "Box")] {
+            let with = format!("package p\nimport x.{name} as {alias}\nfun f() {{ {alias}() }}");
+            assert_ne!(key(&with), key(&with.replace(&format!(" as {alias}"), "")));
+        }
+    }
+
     #[test]
     fn local_ksp_preserves_locations_and_possible_declarations() {
         let key = |s: &str| super::local_ksp(s.as_bytes());
