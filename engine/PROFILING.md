@@ -27,9 +27,9 @@ Use the same setup and append `--metro` to the profiler command for a longer war
 
 The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
 
-### Local Metro measurements
+### Initial Metro measurements
 
-One paired run compared `514e75d` with the verified Metro implementation on the pinned checkout. Both release binaries used the same strict import, signing identity, three threads, 6 GiB heap and disabled action cache on a shared 24 GiB Mac. Each had a dedicated server and fresh outputs. The numbers below are warm CLI wall times in seconds. Other jobs ran on the host. Treat these as a trace of the compiler decisions. Repeat on an idle machine for a speed estimate.
+One paired run compared `514e75d` with the initial verified Metro implementation on the pinned checkout. Both release binaries used the same strict import, signing identity, three threads, 6 GiB heap and disabled action cache on a shared 24 GiB Mac. Each had a dedicated server and fresh outputs. The numbers below are warm CLI wall times in seconds. Other jobs ran on the host. Treat these as a trace of the compiler decisions. Repeat on an idle machine for a speed estimate.
 
 | Edit | Main | Branch | Undo on main | Undo on branch |
 |---|---:|---:|---:|---:|
@@ -45,11 +45,19 @@ The seven edits totaled 150.67 s on main and 154.31 s on the branch. Their undos
 
 The combined edit is separate from those totals. It reused work from earlier edits. It took 94.50 s on main and 40.76 s on the branch, which restored 58 KSP outputs. The combined signed APK matched an independent offline clean build byte for byte. A separate check of the saved lookup records found identical hashes in all 1,776 source rows across the three edited modules after normalizing output paths.
 
-The next targets are visible in the lookup records and the step reasons.
+### Follow-up on Metro retries and KSP invalidation
 
-- **App alias and warning.** Both retried after lookup verification. The alias kept the imported constructor, but changed probes in the package, `DividerAdapter` and `RecyclerView.Adapter`. The warning edit removed a `lowercase` probe in `RealAutoCompleteScorer`, while an unrelated `Uri.toString` lookup was already present. Check these receiver scopes and the shared graph reads before accepting such edits incrementally.
-- **Common utilities.** The first edit ran 60 KSP steps. Undo restored all 60 on the branch, up from one. A first-time edit still needs evidence about the project's processors before any work can be skipped.
-- **DuckChat.** Both the body and wildcard edit triggered the generated-delegate fallback. Kotlin needs to emit the same method order for local interfaces loaded from source and from class files before narrowing that compilation.
+A focused run compared the earlier PR build (`8e160a6`) and the updated release binary on the same strict `playDebug` import. Each run used a fresh output directory and one warm server with three threads, a 6 GiB heap and the action cache disabled. After the initial build and a no-op, the harness applied the profiler's common-utils, alias and warning edits in that order, undoing each before the next. The numbers are wall seconds from one run per version on a shared Mac. Host load varied.
+
+| Edit | Earlier PR | Updated | What changed |
+|---|---:|---:|---|
+| Common utilities | 15.06 | 1.91 | KSP ran in the edited module only, down from 60 modules. |
+| App alias | 43.16 | 12.77 | Kotlin verified the import and local receiver probes without a full retry. |
+| App warning | 63.78 | 26.34 | Kotlin kept the unrelated `Uri.toString` read and emitted the warning once without a full retry. |
+
+These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. The KSP shortcut covers four exact processor sets on the pinned checkout. A change to a processor binary, its dependencies or the loaded providers keeps the full check.
+
+The profiler summary now counts KSP steps across modules, including restorations, and full retries after Metro lookup checks. DuckChat still recompiles the whole module when Kotlin could change the method order of generated delegates.
 
 ## What the numbers mean
 

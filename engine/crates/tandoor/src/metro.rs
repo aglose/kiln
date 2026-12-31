@@ -107,10 +107,6 @@ impl Engine {
         why: &mut String,
         version: &str,
     ) -> Res<(Answer, Option<String>)> {
-        // Kotlin tracks the original declaration even when the call uses an alias.
-        fn target(s: &str) -> &str {
-            s.split_once(" as ").map_or(s, |(path, _)| path)
-        }
         let mut check_abi = false;
         let mut attempt = request.clone().with("verify-metro", "true");
         for (file, package, changes) in &edit.files {
@@ -119,8 +115,8 @@ impl Engine {
                 attempt = attempt
                     .with("rename-file", file)
                     .with("rename-package", package)
-                    .with("rename-from", target(from))
-                    .with("rename-to", target(to));
+                    .with("rename-from", from)
+                    .with("rename-to", to);
             }
         }
         let verified = self.worker()?.call(attempt).ok().filter(|a| {

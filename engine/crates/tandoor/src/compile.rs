@@ -477,7 +477,9 @@ impl Engine {
             if self.ksp_intact(&at, dirs, old)? {
                 let state = old.ksp.as_ref().unwrap();
                 valid = Some(old);
-                if state.same_sources(old, &r)? && (old.saw == r.saw || (state.known() && !self.ksp_reached(m, old, &r)?)) {
+                if state.same_sources(old, &r)? && (old.saw == r.saw
+                    || state.unchanged_binaries(old, &r)
+                    || (state.known() && !self.ksp_reached(m, old, &r)?)) {
                     if old.saw != r.saw || old.files != r.files {
                         r.ksp = Some(state.clone());
                         self.done(&step, r);
@@ -554,6 +556,9 @@ impl Engine {
                 fs::create_dir_all(&out).map_err(err(&out))?;
                 let providers = answer.msg.list("provider").collect::<Vec<_>>();
                 known = external_only && ksp::known(&providers);
+                if !external_only && ksp::binary_declarations(&sums, &providers) {
+                    r.ksp.get_or_insert_with(Default::default).trust_binary_declarations();
+                }
                 let processor_sum = |id: &str| {
                     if !self.libs("processors", m).iter().any(|n| n == id) { return ""; }
                     match self.lock.libraries.get(id).map(|files| files.as_slice()) {

@@ -139,6 +139,35 @@ public final class AndroidTest {
         for (String name : List.of("before", "unrelated", "specific")) drop.recordLookup("Screen.kt", "demo", null, name);
         check("remove both stars", drop.save(saved, true, sources));
         check("retire only wildcard probes", Arrays.equals(baseline, Files.readAllBytes(saved)));
+
+        // A partial compile can omit graph reads even in files it recompiles
+        // unchanged. An edited second file cannot establish that omission.
+        var files = Set.of("Screen.kt", "Other.kt", "Graph.kt");
+        var full = new Names();
+        for (var file : files) {
+            full.recordLookup(file, "demo", null, "Widget");
+            full.recordLookup(file, "graph", null, "SharedService");
+        }
+        full.recordLookup("Screen.kt", "base.Parent", null, "Widget");
+        for (var mode : List.of("changed", "present", "wrong receiver", "ok")) {
+            full.save(saved, false, files);
+            byte[] original = Files.readAllBytes(saved);
+            var msg = new Msg().put("verify-metro", "true").put("modified", "Screen.kt")
+                .put("rename-file", "Screen.kt").put("rename-package", "app")
+                .put("rename-from", "demo.Widget").put("rename-to", "demo.Widget as Item");
+            if (mode.equals("changed")) msg.put("modified", "Other.kt");
+            var ic = new Names(msg);
+            ic.recordLookup("Screen.kt", "demo", null, "Widget");
+            ic.recordLookup("Screen.kt", mode.equals("wrong receiver") ? "base.Other" : "base.Parent", null, "Item");
+            ic.recordLookup("Other.kt", "demo", null, "Widget");
+            if (mode.equals("present")) ic.recordLookup("Other.kt", "graph", null, "SharedService");
+            check("alias graph evidence " + mode, ic.save(saved, true, files) == mode.equals("ok"));
+            if (!mode.equals("ok")) check("failed alias is atomic", Arrays.equals(original, Files.readAllBytes(saved)));
+        }
+        long[] aliased = Names.load(saved).get("Screen.kt");
+        check("shared graph lookup restored", Arrays.binarySearch(aliased, Names.hash("graph", "SharedService")) >= 0);
+        check("old receiver probe retired", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Widget")) < 0);
+        check("new receiver probe saved", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Item")) >= 0);
     }
 
     // --- transform

@@ -57,6 +57,10 @@ pub struct State {
     /// Only for processors known to depend on declarations. Rec.files always
     /// keeps the full inputs, including Java sources and Room schema files.
     declarations: Option<BTreeMap<String, String>>,
+    /// Independent of source reuse. A processor may read source text but
+    /// see dependencies only as binary declarations through the resolver.
+    #[serde(default)]
+    binary_declarations: bool,
     output: String,
     previous: Option<Previous>,
 }
@@ -67,6 +71,29 @@ struct Previous {
     output: String,
     #[serde(default)]
     known: bool,
+    #[serde(default)]
+    binary_declarations: bool,
+}
+
+// Pin the complete ordered processor path, including project class files,
+// generated services, transitive jars and the actual ServiceLoader result.
+// Only the absolute directory roots vary between checkouts. The ordinary
+// step key still includes those roots, processor options and worker version.
+fn processor_id(sums: &[String], providers: &[&str]) -> String {
+    hash(sums.iter().map(|s| if Path::new(s).is_absolute() { "dir" } else { s.as_str() })
+        .chain(["providers"]).chain(providers.iter().copied()))
+}
+
+// DuckDuckGo Android ab60c8c9. The project processors query annotated
+// declarations and sentinel classes. Room and Glide also inspect types
+// and package members. None of these sets is trusted for source edits.
+pub fn binary_declarations(sums: &[String], providers: &[&str]) -> bool {
+    matches!(processor_id(sums, providers).as_str(),
+        "01ea1f6438ca52153985fd8a6b4acfa1" | // codegen
+        "8bd50babb9c9649e1c64ad7bb0177861" | // codegen + Room 2.8.4
+        "85f15328d933c649d016e4cbfd9f2191" | // codegen + Room + Glide 4.16.0
+        "48a3e9949b22869c4a2c0d52b95c8c60"   // content-scope privacy features
+    )
 }
 
 pub fn known(providers: &[&str]) -> bool {
@@ -192,7 +219,11 @@ impl Engine {
                 inputs: inputs(o),
                 output: o.ksp.as_ref().unwrap().output.clone(),
                 known: o.ksp.as_ref().unwrap().known(),
+                binary_declarations: o.ksp.as_ref().unwrap().binary_declarations,
             });
+            if restore {
+                r.ksp.as_mut().unwrap().binary_declarations = cached.unwrap().binary_declarations;
+            }
         }
         for name in dirs {
             let live = at.join(name);
@@ -226,6 +257,19 @@ impl Engine {
 }
 
 impl State {
+    pub fn trust_binary_declarations(&mut self) {
+        self.binary_declarations = true;
+    }
+
+    pub fn unchanged_binaries(&self, old: &Rec, new: &Rec) -> bool {
+        self.binary_declarations && old.files == new.files && old.saw.len() == new.saw.len()
+            && old.saw.iter().zip(&new.saw).all(|((a, x), (b, y))| {
+                a == b && (x == y || (a.ends_with(" kotlin")
+                    && !x.snap.is_empty() && x.snap == y.snap
+                    && !x.classes.is_empty() && x.classes == y.classes))
+            })
+    }
+
     pub fn known(&self) -> bool {
         self.declarations.is_some()
     }
@@ -283,6 +327,52 @@ mod tests {
         changed[0] = "custom.BodyReader";
         assert!(!hilt_declarations(&changed, hilt, dagger));
         assert!(!known(HILT_PROVIDERS));
+    }
+
+    #[test]
+    fn project_processor_identity_includes_code_dependencies_and_providers() {
+        let mut path = vec!["/build/proc".into(), "Reader.class".into(), "bytes".into(), "jar".into()];
+        let id = processor_id(&path, &["Reader"]);
+        path[0] = "/elsewhere/proc".into();
+        assert_eq!(id, processor_id(&path, &["Reader"]));
+        assert_ne!(id, processor_id(&path, &["Reader", "Other"]));
+        for i in 1..path.len() {
+            let mut changed = path.clone();
+            changed[i].push('x');
+            assert_ne!(id, processor_id(&changed, &["Reader"]));
+        }
+        path.reverse();
+        assert_ne!(id, processor_id(&path, &["Reader"]));
+        assert!(!binary_declarations(&path, &["androidx.room.RoomKspProcessor$Provider"]));
+    }
+
+    #[test]
+    fn binary_reuse_requires_unchanged_order_and_both_declaration_views() {
+        use crate::engine::Ver;
+        let version = Ver { all: "body".into(), snap: "members".into(), classes: "types".into() };
+        let mut old = Rec::default();
+        old.saw = vec![("a kotlin".into(), version.clone()), ("b kotlin".into(), version)];
+        let mut new = old.clone();
+        new.saw[0].1.all = "new body".into();
+        let mut state = State::default();
+        assert!(!state.unchanged_binaries(&old, &new));
+        state.trust_binary_declarations();
+        assert!(state.unchanged_binaries(&old, &new));
+        assert!(!state.known());
+        for mutate in [
+            (|r: &mut Rec| r.saw.reverse()) as fn(&mut Rec),
+            |r| { r.saw.pop(); },
+            |r| r.saw[0].1.snap.push('x'),
+            |r| r.saw[0].1.classes.push('x'),
+            |r| { r.files.insert("User.kt".into(), "changed".into()); },
+        ] {
+            let mut changed = new.clone();
+            mutate(&mut changed);
+            assert!(!state.unchanged_binaries(&old, &changed));
+        }
+        old.saw[0].1.classes.clear();
+        new.saw[0].1.classes.clear();
+        assert!(!state.unchanged_binaries(&old, &new));
     }
 
     #[test]

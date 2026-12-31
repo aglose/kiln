@@ -107,7 +107,7 @@ fun title(x: String): String {
         warnings = [w for w in report["warnings"] if (w.get("file") or "").endswith(".kt")]
         if check and expect is not None:
             assert expect in step["why"], step
-            if label == "scope change":
+            if label in ("scope change", "member warning"):
                 assert len(warnings) == 1 and warnings[0]["file"].endswith("Screen.kt"), report["warnings"]
             if expect == neutral or label in ("alias", "rename alias"):
                 assert names.stat().st_mtime_ns == lookup_time, label
@@ -189,6 +189,30 @@ fun title(x: String): String {
         warning = build("warning baseline", moved)
         build("clear warning", both, reference)
         assert warning == build("undo warning", moved, "restored previous Kotlin outputs")
+
+        # Calls inside a class also probe the enclosing class and its
+        # superclass. A separate receiver already uses the new spelling.
+        member = """package demo.app
+import demo.one.decorate
+""" + ui + """fun Header() { println("member") }
+open class Parent
+class Child : Parent() {
+    fun other(x: Int): String = x.toString()
+    fun render(x: String): String = decorate(x.lowercase())
+}
+"""
+        build("member baseline", member)
+        aliased = member.replace("one.decorate", "one.decorate as style").replace("decorate(", "style(")
+        renamed = aliased.replace("style", "pretty")
+        unaliased = renamed.replace(" as pretty", "").replace("pretty(", "decorate(").replace('"member"', '"title"')
+        warned = unaliased.replace("lowercase()", "toString()")
+        cases = [("member alias", aliased), ("member rename", renamed),
+                 ("member unalias", unaliased), ("member warning", warned)]
+        results = [(label, text, build(label, text, reference)) for label, text in cases]
+        for label, text, outputs in results:
+            shutil.rmtree(out)
+            assert outputs == build("clean " + label, text), label
+
         # A change of star import can alter a public signature with no
         # textual change at the declaration. Reject the entire attempt.
         for package in ("one", "two"):

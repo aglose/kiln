@@ -25,12 +25,27 @@ final class Names implements CompilerLookupTracker {
         for (int i = 0; i < name.length(); i++) h = (h ^ name.charAt(i)) * 0x100000001b3L;
         return h ^ h >>> 32;
     }
-    private record Change(String pkg, String from, String to) {
+    // Kotlin records the import under its declared name, but probes
+    // implicit receivers at the call site under its local spelling.
+    private record Change(String pkg, String from, String to, String oldLocal, String newLocal) {
+        private static String path(String ref) {
+            int i = ref.indexOf(" as ");
+            return i < 0 ? ref : ref.substring(0, i);
+        }
+        private static String local(String ref) {
+            int i = ref.indexOf(" as ");
+            return ref.substring(i < 0 ? ref.lastIndexOf('.') + 1 : i + 4);
+        }
+        Change(String pkg, String from, String to) {
+            this(pkg, path(from), path(to), local(from), local(to));
+        }
         String target() { return to.substring(to.lastIndexOf('.') + 1); }
+        boolean alias() { return from.equals(to) && !oldLocal.equals(newLocal); }
     }
     private static final class Edits {
         final List<Change> changes = new ArrayList<>();
         final Map<String, Set<String>> scopes = new HashMap<>();
+        final Set<String> receivers = ConcurrentHashMap.newKeySet();
         Set<String> oldStars = Set.of(), newStars = Set.of();
         Set<String> probes;
         private static Set<String> stars(String key) {
@@ -45,14 +60,17 @@ final class Names implements CompilerLookupTracker {
             }
             changes.add(change);
             scopes.computeIfAbsent(change.target(), k -> ConcurrentHashMap.newKeySet());
+            if (change.alias()) scopes.computeIfAbsent(change.newLocal(), k -> ConcurrentHashMap.newKeySet());
         }
     }
     private final Map<String, Edits> edits = new HashMap<>();
+    private Set<String> modified = Set.of();
     private final boolean verify;
 
     Names() { verify = false; }
     Names(Msg in) {
         verify = in.on("verify-metro");
+        if (verify) modified = Set.copyOf(in.all("modified"));
         var files = in.all("rename-file");
         for (int i = 0; i < files.size(); i++) {
             edits.computeIfAbsent(files.get(i), k -> new Edits()).add(new Change(
@@ -65,6 +83,7 @@ final class Names implements CompilerLookupTracker {
         if (!edits.isEmpty()) {
             var edit = edits.get(file);
             if (edit != null) {
+                edit.receivers.add(scope);
                 if (edit.probes != null && !edit.newStars.contains(scope)) edit.probes.add(name);
                 var seen = edit.scopes.get(name);
                 if (seen != null) seen.add(scope);
@@ -75,13 +94,12 @@ final class Names implements CompilerLookupTracker {
         of.clear();
         for (var edit : edits.values()) {
             edit.scopes.values().forEach(Set::clear);
+            edit.receivers.clear();
             if (edit.probes != null) edit.probes.clear();
         }
     }
 
-    // Only these graph lookups may disappear when Metro processes the edited
-    // source without the unchanged graph. A read common to all sources can
-    // also be an ordinary reference, so intersection alone is insufficient.
+    // Known graph lookups can disappear even in a one-file compilation.
     private static final Set<Long> GRAPH = Set.of(
         hash("dev.zacsweers.metro.internal", "Factory"),
         hash("dev.zacsweers.metro.internal", "ComptimeOnly"),
@@ -105,6 +123,20 @@ final class Names implements CompilerLookupTracker {
         if (scopes.isEmpty() || scopes.stream().anyMatch(Names::plugin)) return false;
         String from = change.from(), to = change.to();
         int a = from.lastIndexOf('.'), b = to.lastIndexOf('.');
+        if (change.alias() && a >= 0) {
+            String owner = from.substring(0, a);
+            long declaration = hash(owner, change.target());
+            if (!scopes.contains(owner) || Arrays.binarySearch(old, declaration) < 0) return false;
+            for (String scope : edit.scopes.get(change.newLocal())) {
+                if (scope.equals(owner) && change.newLocal().equals(change.target())) continue;
+                long source = hash(scope, change.oldLocal()), target = hash(scope, change.newLocal());
+                if (plugin(scope) || GRAPH.contains(source) || GRAPH.contains(target)
+                        || Arrays.binarySearch(old, source) < 0) return false;
+                allowed.add(source);
+                allowed.add(target);
+            }
+            return true;
+        }
         if (a >= 0 || b >= 0) {
             Set<String> before = a >= 0 ? Set.of(from.substring(0, a)) : edit.oldStars;
             Set<String> after = b >= 0 ? Set.of(to.substring(0, b)) : edit.newStars;
@@ -146,12 +178,21 @@ final class Names implements CompilerLookupTracker {
             if (edit.newStars.contains(scope) && !edit.oldStars.contains(scope)) continue;
             long source = hash(scope, from), target = hash(scope, to);
             if (GRAPH.contains(source) || GRAPH.contains(target)) return false;
+            // Another receiver may already call the new method. That
+            // unchanged read is not evidence for a rename on that receiver.
+            if (string && Arrays.binarySearch(old, source) < 0 && Arrays.binarySearch(old, target) >= 0) continue;
             if (Arrays.binarySearch(old, source) < 0 &&
-                    !(string && (scope.equals("kotlin.text") || scope.equals(change.pkg())))) return false;
+                    !(string && (scope.equals("kotlin.text") || scope.equals(change.pkg())
+                        || scope.startsWith(change.pkg() + ".")))) return false;
             allowed.add(source);
             allowed.add(target);
         }
         if (string) {
+            // An extension probes implicit receivers that a String member
+            // bypasses. Only consider scopes also observed in this file.
+            for (String scope : edit.receivers) {
+                if (scope.startsWith(change.pkg() + ".") && !plugin(scope)) allowed.add(hash(scope, from));
+            }
             allowed.add(hash("kotlin.text", from));
             allowed.add(hash(change.pkg(), from));
             allowed.add(hash("kotlin", "CharSequence"));
@@ -161,12 +202,14 @@ final class Names implements CompilerLookupTracker {
 
     // Prove the complete batch before changing or publishing any row.
     // A neutral body may only lose universal reads. With changed names,
-    // only known graph reads can be recovered from that intersection.
+    // require evidence that the compiler omitted the read independently
+    // of the edit. A common ordinary reference can still be retired.
     private boolean verifyMetro(Map<String, long[]> previous, Set<String> sources, Map<String, long[]> updates) {
         if (of.isEmpty() || !of.keySet().containsAll(edits.keySet()) || !sources.containsAll(previous.keySet())) return false;
         for (String path : sources) if (path.endsWith(".kt") && !previous.containsKey(path)) return false;
         for (long[] row : previous.values()) if (row == UNKNOWN) return false;
         var missing = new HashSet<Long>();
+        var omittedElsewhere = new HashSet<Long>();
         var restore = new HashMap<String, Set<Long>>();
         for (var entry : of.entrySet()) {
             String path = entry.getKey();
@@ -196,12 +239,15 @@ final class Names implements CompilerLookupTracker {
             }
             for (long h : old) {
                 if (fresh.contains(h) || allowed.contains(h)) continue;
-                if (!edits.isEmpty() && !GRAPH.contains(h)) return false;
                 missing.add(h);
+                if (!edits.isEmpty() && edit == null && !modified.contains(path)) omittedElsewhere.add(h);
                 if (edit != null) restore.computeIfAbsent(path, k -> new HashSet<>()).add(h);
             }
         }
         if (!missing.isEmpty() && previous.size() == of.size()) return false;
+        if (!edits.isEmpty()) {
+            for (long h : missing) if (!GRAPH.contains(h) && !omittedElsewhere.contains(h)) return false;
+        }
         for (long[] row : previous.values()) {
             for (long h : missing) if (Arrays.binarySearch(row, h) < 0) return false;
         }

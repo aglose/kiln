@@ -270,8 +270,8 @@ def profile(root, modules, *, metro=False):
 
 def summary(samples, output):
     print("### DuckDuckGo playDebug\n", file=output)
-    print("| Build | Wall (s) | Peak RSS (MiB) | Steps | App Kotlin (s) | App KSP (s) |", file=output)
-    print("| --- | ---: | ---: | ---: | ---: | ---: |", file=output)
+    print("| Build | Wall (s) | Peak RSS (MiB) | Steps | App Kotlin (s) | App KSP (s) | KSP steps | Metro retries |", file=output)
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |", file=output)
     for row in samples:
         def step(kind):
             timing = row["compilers"].get(f":app {kind}")
@@ -279,8 +279,11 @@ def summary(samples, output):
                 return "skipped"
             return f"{timing['seconds']:.3f}" + (" restored" if timing["restored"] else "")
 
+        ksp = sum(name.endswith(" ksp") for name in row["compilers"])
+        retries = sum("full compilation after Metro lookup check" in item.get("why", "")
+                      for item in row["compilers"].values())
         print(f"| {row['label']} | {row['seconds']:.3f} | {row['peak_rss_kib'] / 1024:.1f} | "
-              f"{row['ran']} | {step('kotlin')} | {step('ksp')} |", file=output)
+              f"{row['ran']} | {step('kotlin')} | {step('ksp')} | {ksp} | {retries} |", file=output)
     checked = ", ".join(s["label"][6:] for s in samples if s["label"].startswith("clean "))
     if checked:
         print(f"\nClean APK comparison passed for {checked}. Every undo restored the initial APK.", file=output)

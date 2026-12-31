@@ -32,7 +32,16 @@ class Profile(unittest.TestCase):
         output = io.StringIO()
         profile.summary([dict(label="undo app", seconds=2, peak_rss_kib=2048, ran=3,
                               compilers={":app kotlin": dict(restored=True, seconds=0.15)})], output)
-        self.assertIn("| undo app | 2.000 | 2.0 | 3 | 0.150 restored | skipped |", output.getvalue())
+        self.assertIn("| undo app | 2.000 | 2.0 | 3 | 0.150 restored | skipped | 0 | 0 |", output.getvalue())
+
+    def test_reports_ksp_steps_and_metro_retries_across_modules(self):
+        output = io.StringIO()
+        profile.summary([dict(label="edit", seconds=2, peak_rss_kib=2048, ran=4, compilers={
+            ":lib ksp": {}, ":other ksp": {"restored": True},
+            ":lib kotlin": {"why": "changed: File.kt, full compilation after Metro lookup check"},
+            ":other kotlin": {"why": "full compilation for generated Kotlin delegation"},
+        })], output)
+        self.assertIn("| skipped | skipped | 2 | 1 |", output.getvalue())
 
     def test_refuses_ambiguous_edits_and_restores_failed_edits(self):
         source = self.files["app"]
