@@ -1,5 +1,6 @@
 """KotlinConf only. Inspect per-module evidence and compare every low edit."""
 import hashlib
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -36,9 +37,10 @@ def summarize(root, data):
     classes = {str(f.relative_to(root)): sha(f.read_bytes()) for f in root.glob("debug/**/kotlin/**/*.class")}
     lookups = {(str(f.relative_to(root)), key): value for f in root.glob("debug/**/names") if f.is_file()
                for key,value in names(f, root).items()}
-    messages = {json.dumps(n, sort_keys=True).replace(str(root), '@out'):i for i,n in enumerate(data["warnings"])}
-    print("summary", sha(apk.read_bytes()), len(classes), len(lookups), len(messages))
-    return dict(apk={sha(apk.read_bytes()):1}, entries=entries, classes=classes, lookups=lookups, warnings=messages)
+    ordered = [json.dumps(n, sort_keys=True).replace(str(root), '@out') for n in data["warnings"]]
+    messages = Counter(ordered)
+    print("summary", sha(apk.read_bytes()), len(classes), len(lookups), len(ordered), len(messages))
+    return dict(apk={sha(apk.read_bytes()):1}, entries=entries, classes=classes, lookups=lookups, warnings=messages, order={i:sha(w.encode()) for i,w in enumerate(ordered)})
 
 def compare(case, warm):
     clean = temp / "copy-out"
@@ -53,7 +55,7 @@ def compare(case, warm):
         if label == "warnings" and diff:
             import difflib
             aa, bb = sorted(a.keys() - b.keys()), sorted(b.keys() - a.keys())
-            print("warning symmetric differences", len(aa), len(bb))
+            print("warning counts", sum(a.values()),sum(b.values()),"symmetric differences", len(aa), len(bb))
             for x,y in zip(aa[:2], bb[:2]):
                 print(list(difflib.unified_diff(json.loads(x)["message"].splitlines(),json.loads(y)["message"].splitlines(), lineterm=""))[:30])
         if diff: failures.append((case,label))
