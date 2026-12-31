@@ -1,0 +1,51 @@
+name: Optimized critical path screen
+on:
+  push:
+    branches: [perf/optimized-critical-path]
+    paths: [.github/workflows/optimized-critical-path.yml]
+permissions: { contents: read }
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      GRADLE_USER_HOME: /home/runner/gradle-r8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - name: Build instrumented main
+        working-directory: harness
+        run: |
+          python3 -B engine/tests/optimized_probe.py instrument
+          mkdir "$RUNNER_TEMP/engine"
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          cp engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: kotlinconf/source
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
+          path: homesafe/source
+          persist-credentials: false
+      - name: Compare KotlinConf APK
+        working-directory: kotlinconf
+        run: APP=kotlinconf CASE=optimized python3 -Bu ../harness/engine/tests/optimized_probe.py
+      - name: Compare HomeSafe APK
+        if: always()
+        working-directory: homesafe
+        run: APP=homesafe CASE=optimized python3 -Bu ../harness/engine/tests/optimized_probe.py
+      - name: Compare KotlinConf bundle
+        if: always()
+        working-directory: kotlinconf
+        run: APP=kotlinconf CASE=bundle python3 -Bu ../harness/engine/tests/optimized_probe.py
+      - name: Compare HomeSafe bundle
+        if: always()
+        working-directory: homesafe
+        run: APP=homesafe CASE=bundle python3 -Bu ../harness/engine/tests/optimized_probe.py
