@@ -378,6 +378,47 @@ fun calls{i}(list: MutableList<Int>, text: String?, numbers: LongArray): Any {{
         assert f"[{issue}]" in text, text
 
 
+def compiler(p):
+    """The same classes and lint results with a separate compiler for Metro and with one shared compiler."""
+    project = p.root / "tandoor.xdl"
+    project.write_text(project.read_text().replace('kotlin "2.3.0"', 'kotlin "2.5.0"'))
+    leaf = p.root / "leaf/tandoor.xdl"
+    leaf.write_text(leaf.read_text().replace("androidLibrary {", 'androidLibrary {\n  metro { version "1.6.1" }'))
+    sources = p.root / "leaf/src/main/kotlin"
+    write(sources / "Service.kt", """package keep.leaf
+import dev.zacsweers.metro.Inject
+@Inject class Service
+""")
+    # Cross the project threshold while staying below lint's per-file size limit.
+    for i in range(16):
+        write(sources / f"Padding{i}.kt", "package keep.leaf\n// " + "x" * (256 * 1024) + "\n")
+    baseline = p.root / "app/baseline.xml"
+    before = baseline.read_bytes()
+    outputs = p.root / ".tandoor"
+    (p.root / "tandoor.lock").unlink()
+    seed = subprocess.run(["tandoor", "lint", "--once", "--json"], cwd=p.root, env=p.env, stdout=subprocess.PIPE, text=True)
+    assert seed.returncode == 0, seed.stdout[:4000]
+
+    def clean(threads):
+        shutil.rmtree(outputs)
+        report = p.lint(TANDOOR_THREADS=str(threads), TANDOOR_HEAP="6g",
+                        TANDOOR_JAVA_OPTIONS="-Xlog:class+load=info:file=.tandoor/compiler-%p.log")
+        loads = sum(log.read_bytes().count(b"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler source:")
+                    for log in outputs.glob("compiler-*.log"))
+        assert report["ok"] and report["reused"] == 0 and baseline.read_bytes() == before
+        classes = {f: f.read_bytes() for f in outputs.rglob("*.class")}
+        assert any(f.name == "Service.class" for f in classes)
+        return loads, (classes, report, p.state(report))
+
+    separate, reference = clean(2)
+    shared, actual = clean(4)
+    assert separate == 2, separate
+    assert actual == reference
+    # The four-CPU hosted runner must exercise sharing. A local CPU quota can keep it off.
+    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        assert shared == 1, shared
+
+
 def surprises(p):
     p.check("first run", ALL)
     # Nothing in the file gives this one away. Java asks for a proxy before it connects.
@@ -397,7 +438,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises, compiler)}
 
 
 def main(names):

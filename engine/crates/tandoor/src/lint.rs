@@ -301,7 +301,7 @@ fn prepare(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Prepared
     crate::solve::fetch(&e.p, &e.lock, lint_inputs, &e.store, offline)?;
     roots.extend(&features);
     roots.extend(used);
-    e.prepare_lint(app, &roots)?;
+    e.prepare_lint(app, &roots, vital)?;
     let mut checks = BTreeMap::new();
     for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
     // Lint loads each registry once in an aggregate app analysis. An
@@ -776,14 +776,17 @@ impl Engine {
     }
 
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
-    fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
+    fn prepare_lint(&self, app: &Module, roots: &[&Module], vital: bool) -> Res {
         let all = self.needed(roots)?;
         let manifests: BTreeSet<_> = self.parts(app)?.0.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str()).collect();
         let mut plan = Plan::default();
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
             0.5, 50, || self.manifest(app));
+        // Vital lint can run inside a release build that still needs this worker.
+        if !vital { self.plan_compiler(&plan); }
         let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
+        if !vital { self.finish_compiler_plan(); }
         let moved = self.drop_moved();
         self.save()?;
         if !moved.is_empty() { return Err("sources changed during compilation. Run lint again".into()); }
