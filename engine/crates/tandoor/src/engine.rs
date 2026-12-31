@@ -403,11 +403,8 @@ impl Engine {
 
     /// Keep the existing large-build policy for minified builds. Smaller
     /// clean builds can share the compiler without changing either JVM's JIT.
-    pub fn plan_package_compiler(&self, plan: &crate::build::Plan<'_>, shrink: bool) {
-        if shrink {
-            self.plan_compiler(plan);
-            if self.kotlin_plan() == KotlinPlan::Long { return; }
-        }
+    pub fn plan_shared_compiler(&self, plan: &crate::build::Plan<'_>, shrink: bool) {
+        if self.kotlin_plan() == KotlinPlan::Long { return; }
         if crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             || self.threads < 4 || self.lock.parts("metro").next().is_none()
             || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
