@@ -38,7 +38,7 @@ Measured on December 26, 2026. The raw reports use Tandoor’s former name, `kil
 
 </details>
 
-**What changes for a full Android app?** In [four warm rounds building the KotlinConf debug APK](engine/KOTLINCONF.md#compare-the-application-with-gradle), Tandoor finished a shared asset edit in **151 ms** versus Gradle’s **836 ms**. Gradle won the shared Kotlin edit, **2,691 ms** versus **3,626 ms**. Tandoor recompiled the whole shared module. Measure the edits your team makes most.
+**What changes for a full Android app?** In [four warm rounds building the KotlinConf debug APK](engine/KOTLINCONF.md#compare-the-application-with-gradle), Tandoor finished a shared asset edit in **151 ms** versus Gradle’s **836 ms**. Gradle won the shared Kotlin edit, **2,691 ms** versus **3,626 ms**. Tandoor recompiled the whole shared module. In a large app, DuckDuckGo, [edits are not faster than with Gradle yet](engine/GAPS.md). Measure the edits your team makes most.
 
 ## Quickstart
 
@@ -116,7 +116,7 @@ Replace `--output ../greeting-tandoor` with `--dry-run --json` to preview the co
 
 Start with a Kotlin or Java library. Simple Android targets need `--compile-sdk`. Add host tests explicitly with `--test-target`. Maven libraries, Java levels and annotation processors convert on their own. Custom rules and generated code can block conversion. Compare the outputs before switching CI.
 
-**Tried on real code.** Copybara’s 111 Bazel modules import in one command, and 1,312 of 1,314 classes have the same bytecode. Across five public repositories, 146 of 252 sampled libraries convert. [See what works and what does not](docs/migration.md#tested-on-real-repositories).
+**Tried on real code.** Copybara’s 113 Bazel modules import in one command, and 1,322 of their 1,330 class files match the original’s code, constants and signatures. The other 8 differ in redundant bridge methods, metadata or how a lambda is created. Across five public repositories, 147 of 252 sampled libraries convert. [See what works and what does not](docs/migration.md#tested-on-real-repositories).
 
 [Bazel guide](docs/migration.md#from-bazel) · [Buck2 guide](docs/migration.md#from-buck2) · [Supported inputs](docs/migration.md#supported-inputs) · [Verification](docs/migration.md#verify-the-port)
 
@@ -153,7 +153,7 @@ Give your agent [AGENTS.md](AGENTS.md), the [verification checklist](docs/migrat
 | `"$TD" why :app --json` | Last successful build’s decisions and reasons |
 | `"$TD" test :app --locked --again --json` | Fresh test results, failures and JUnit XML paths |
 
-Check the engine’s exit code before using artifacts. For an imported project, set `TANDOOR_STRICT_IMPORT=1` in CI to reject stale imports, accepted gaps and variant mismatches.
+Check the engine’s exit code before using artifacts. For a project imported from Gradle, set `TANDOOR_STRICT_IMPORT=1` in CI to reject stale imports, accepted gaps and variant mismatches. It does not check copies from Bazel or Buck2. For those, repeat the [comparison](docs/migration.md#verify-the-port).
 
 For a read-only Gradle assessment, run `./tandoor doctor -p ../my-app --json`. Inspect `ci_commands` and `findings`. A finding with `"level": "stop"` blocks the trial even when the command exits successfully.
 

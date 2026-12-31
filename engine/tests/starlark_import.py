@@ -68,7 +68,7 @@ load(":rules.bzl", {", ".join(map(repr, kinds))})
 {kinds[0]}(name="demo", srcs=["Greeting.kt"], deps=[":base"])
 {kinds[0]}(name="bad", srcs=["Greeting.kt"], plugins=["custom"])
 external_jar(name="junit")
-{kinds[1]}(name="suite", srcs=["GreetingTest.kt"], deps=[":demo", ":junit"])
+{kinds[1]}(name="GreetingTest", srcs=["GreetingTest.kt"], deps=[":demo", ":junit"])
 android_binary(name="app", manifest="AndroidManifest.xml", deps=[":demo"])
 """)
     write(root, "demo/Unused.kt", "deliberate syntax error")
@@ -98,7 +98,7 @@ def exercise(directory, tool, engine):
         return data
 
     command = ("import", "--" + tool)
-    target = (*command, "//demo:demo", "--test-target", "//demo:suite")
+    target = (*command, "//demo:demo", "--test-target", "//demo:GreetingTest")
     mapped = (*target, "--maven", "//demo:junit=junit:junit:4.13.2")
     try:
         blocked = run(root, *command, "//demo:bad", "--output", output, ok=False)

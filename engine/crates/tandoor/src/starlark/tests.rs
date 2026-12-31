@@ -92,21 +92,21 @@ fn buck_rejects_foreign_generated_and_ambiguous_sources() {
     let plan = |data| convert::plan(&tmp.0, &query::buck(data, "app").unwrap(), &opt, None);
     let rule = |s: &str| json!({"buck.type":"java_library","srcs":[s]});
     for value in [
-        "other//A.java",
+        "other///A.java",
         "app//:gen (cfg)",
-        "app//../A.java",
-        "app//Link.java",
-        "app//X.jar",
+        "app///../A.java",
+        "app///Link.java",
+        "app///X.jar",
     ] {
         assert!(
             plan(json!({"app//:lib (a)":rule(value)})).is_err(),
             "{value}"
         );
     }
-    let r = rule("app//A.java");
+    let r = rule("app///A.java");
     assert!(plan(json!({"app//:lib (a)":r})).is_ok());
     assert!(plan(json!({"app//:lib (a)":r,"app//:lib (b)":r})).is_ok());
-    assert!(plan(json!({"app//:lib (a)":r,"app//:lib (b)":rule("app//B.java")})).is_err());
+    assert!(plan(json!({"app//:lib (a)":r,"app//:lib (b)":rule("app///B.java")})).is_err());
 }
 
 #[test]
@@ -186,9 +186,10 @@ fn bazel_libraries_from_maven_need_no_mapping_and_keep_their_versions() {
         lib.contains("com.google.guava:guava:33.0") && lib.contains("com.google.truth:truth:1.4"),
         "{lib}"
     );
-    assert!(lib.contains("runtimeOnly [\"a:run:1\"]"), "{lib}");
-    // The library below guava has no line of its own in a module, and still cannot move.
-    assert!(!lib.contains("failureaccess"));
+    let (compile, run) = lib.split_once("runtimeOnly").unwrap();
+    assert!(run.contains("a:run:1") && !compile.contains("a:run:1"));
+    // What the graph has below guava counts, whatever its POM says.
+    assert!(compile.contains("failureaccess") && compile.contains("transitive false"));
     assert!(p.xdl["tandoor.xdl"].contains("com.google.guava:failureaccess:1.0.2"));
 }
 
@@ -243,13 +244,56 @@ fn compiler_flags_are_mapped_reported_or_refused() {
         &["--add-exports=a/b=ALL-UNNAMED"]
     )
     .is_err());
-    let action = json!({
+    // The last one of each counts, and quotes are removed.
+    let p = make(
+        "--bazel //:lib --dry-run",
+        &["--release 11", "--release 8", "-Am='a b'"],
+    )
+    .unwrap();
+    let lib = &p.xdl["lib/tandoor.xdl"];
+    assert!(
+        lib.contains("java 8") && lib.contains("\"m\": \"a b\""),
+        "{lib}"
+    );
+    for bad in ["-source 8", "-Am='a", "-Xplugin:x"] {
+        assert!(make("--bazel //:lib --dry-run", &[bad]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn flags_of_the_workspace_come_from_the_compile_action() {
+    let action = |id: u32, target: u32, flags: &[&str]| {
+        let mut words = vec!["java", "--javacopts"];
+        words.extend(flags);
+        words.extend(["--", "--other"]);
+        json!({"configurationId":id,"targetId":target,"arguments":words})
+    };
+    let mut data = json!({
         "configuration":[{"id":1,"isTool":true},{"id":2}],
-        "actions":[{"configurationId":1,"arguments":["-source","25"]},
-            {"configurationId":2,"arguments":["java","--javacopts","-source","11","-source","8"]}]
+        "targets":[{"id":7,"label":"//:lib"}],
+        "actions":[action(1, 7, &["-source","25"]),
+            action(2, 7, &["-source","11","-target","11","-parameters","-Xmaxwarns","-1","--should-stop=ifError=FLOW","-Xep:A:OFF","-source","17","-target","17","-Ak=v"])]
     });
-    assert_eq!(query::level(&action), Some(11));
-    assert_eq!(query::level(&json!({})), None);
+    let tmp = Temp::new();
+    let make = |data: &Value, args: &str| {
+        let javac = query::javac(data)?;
+        let level = query::level(&javac, "//:lib");
+        assert_eq!(level, Some(11));
+        let g = bazel(json!({"//:lib": {"kind":"java_library"}})).with_javac(javac);
+        convert::plan(&tmp.0, &g, &parse(args).unwrap(), level)
+    };
+    let lib = make(&data, "--bazel //:lib --dry-run").unwrap().xdl["lib/tandoor.xdl"].clone();
+    assert!(
+        lib.contains("java 17") && lib.contains("\"k\": \"v\""),
+        "{lib}"
+    );
+    // --java only raises.
+    assert!(make(&data, "--bazel //:lib --dry-run --java 11")
+        .unwrap()
+        .xdl["lib/tandoor.xdl"]
+        .contains("java 17"));
+    data["actions"][1] = action(2, 7, &["-source", "11", "--add-exports=a/b=ALL-UNNAMED"]);
+    assert!(make(&data, "--bazel //:lib --dry-run").is_err());
 }
 
 #[test]
@@ -259,11 +303,13 @@ fn resources_go_where_bazel_puts_them() {
         "java/com/r.txt",
         "plain/r.txt",
         "java/x/src/r.txt",
+        "plain/.r",
+        "k/src/main/kotlin/y.txt",
     ]);
     let opt = parse("--bazel //:lib --dry-run").unwrap();
-    let make = |file: &str, strip: &str| {
+    let make = |kind: &str, file: &str, strip: &str| {
         let g = bazel(
-            json!({"//:lib": {"kind":"java_library","resources":[file],"resource_strip_prefix":strip}}),
+            json!({"//:lib": {"kind":kind,"resources":[file],"resource_strip_prefix":strip}}),
         );
         convert::plan(&tmp.0, &g, &opt, None)
             .map(|p| p.sources.keys().next().unwrap().display().to_string())
@@ -275,34 +321,128 @@ fn resources_go_where_bazel_puts_them() {
         ("//plain:r.txt", "plain", "r.txt"),
     ] {
         assert_eq!(
-            make(file, strip).unwrap(),
+            make("java_library", file, strip).unwrap(),
             format!("lib/src/main/resources/{want}")
         );
     }
-    assert!(make("//java/x:src/r.txt", "").is_err());
-    assert!(make("//plain:r.txt", "other").is_err());
+    assert!(make("java_library", "//java/x:src/r.txt", "").is_err());
+    assert!(make("java_library", "//plain:r.txt", "other").is_err());
+    assert!(make("java_library", "//plain:.r", "").is_err());
+    // rules_kotlin does not know a plain `java` folder.
+    for (file, want) in [
+        ("//java/com:r.txt", "java/com/r.txt"),
+        ("//a:src/main/resources/x/r.txt", "x/r.txt"),
+        ("//k:src/main/kotlin/y.txt", "y.txt"),
+    ] {
+        assert_eq!(
+            make("kt_jvm_library", file, "").unwrap(),
+            format!("lib/src/main/resources/{want}")
+        );
+    }
 }
 
 #[test]
 fn a_bazel_test_runs_the_class_that_bazel_starts() {
-    let tmp = workspace(&["ATest.java", "BTest.java"]);
-    let opt = parse("--bazel //:lib --test-target //:t/a --dry-run").unwrap();
-    let make = |class: &str, flag: &str| {
-        let g = bazel(json!({
-            "//:lib": {"kind":"java_library"},
-            "//:t/a": {"kind":"java_test","srcs":["//:ATest.java","//:BTest.java"],"deps":["//:lib"],"test_class":class,"jvm_flags":[flag]},
-        }));
+    let tmp = workspace(&["K.kt"]);
+    for (file, text) in [
+        ("ATest.java", "package p.q;\nclass ATest {}"),
+        ("BTest.java", "class BTest {}"),
+        (
+            "S.java",
+            "import x;\n@RunWith(Suite.class) @SuiteClasses({ATest.class}) class S {}",
+        ),
+    ] {
+        fs::write(tmp.0.join(file), text).unwrap();
+    }
+    let make = |name: &str, more: Value| {
+        let mut test = json!({"kind":"java_test","deps":["//:lib"],
+            "srcs":["//:ATest.java","//:BTest.java","//:S.java"]});
+        test.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let g = bazel(json!({"//:lib": {"kind":"java_library"}, name: test}));
+        let opt = parse(&format!(
+            "--bazel //:lib --test-target {name} --dry-run --kotlin 2.4.0"
+        ))
+        .unwrap();
         convert::plan(&tmp.0, &g, &opt, None).map(|p| p.xdl["lib/tandoor.xdl"].clone())
     };
-    let lib = make("ATest", "-Da=b").unwrap();
+    let lib = make(
+        "//:t/a",
+        json!({"test_class":"p.q.ATest","jvm_flags":["-Da=b '-Dc=d e'"]}),
+    )
+    .unwrap();
     assert!(
-        lib.contains("includeTests [\"ATest\"]") && lib.contains("jvmArguments [\"-Da=b\"]"),
+        lib.contains("includeTests [\"p.q.ATest\"]")
+            && lib.contains("jvmArguments [\"-Da=b\", \"-Dc=d e\"]"),
         "{lib}"
     );
-    assert!(!make("other.AllTests", "-Da=b")
+    // Without `test_class`, the source with the name of the target.
+    assert!(make("//:x/BTest", json!({}))
         .unwrap()
-        .contains("includeTests"));
-    assert!(make("ATest", "-Da=$(location //:x)").is_err());
+        .contains("includeTests [\"BTest\"]"));
+    for (name, more) in [
+        ("//:t", json!({})),
+        ("//:t", json!({"test_class":"other.AllTests"})),
+        ("//:t", json!({"test_class":"S"})),
+        ("//:BTest", json!({"use_testrunner":false})),
+        ("//:BTest", json!({"jvm_flags":["-Da=$(location //:x)"]})),
+    ] {
+        assert!(make(name, more.clone()).is_err(), "{name} {more}");
+    }
+    // Kotlin that only a test needs does not reach the library.
+    let lib = make("//:K", json!({"kind":"kt_jvm_test","srcs":["//:K.kt"]})).unwrap();
+    assert!(
+        lib.contains("addStdlib false") && lib.contains("kotlin-stdlib:2.4.0"),
+        "{lib}"
+    );
+}
+
+#[test]
+fn compile_only_replaced_and_mapped_libraries_keep_their_meaning() {
+    let tmp = Temp::new();
+    let jar = |c: &str, more: Value| {
+        let mut r = json!({"kind":"jvm_import","tags":[format!("maven_coordinates={c}"),"maven_repository=https://repo1.maven.org/maven2"]});
+        r.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        r
+    };
+    let rules = json!({
+        "//:lib": {"kind":"java_library","deps":["@m//:servlet","@m//:http","//:nl"]},
+        "//:nl": {"kind":"java_library","neverlink":true},
+        "//:codec": {"kind":"java_library"},
+        "@m//:servlet": jar("s:servlet:1", json!({"neverlink":true})),
+        "@m//:http": jar("h:http:2", json!({"deps":["//:codec"]})),
+        "@m//:other": jar("h:http:2", json!({})),
+    });
+    let make = |rules: &Value, args: &str| {
+        convert::plan(
+            &tmp.0,
+            &bazel(rules.clone()),
+            &parse(&format!("--bazel //:lib --dry-run {args}")).unwrap(),
+            None,
+        )
+    };
+    let p = make(&rules, "").unwrap();
+    let lib = &p.xdl["lib/tandoor.xdl"];
+    let (api, only) = lib.split_once("compileOnlyApi").unwrap();
+    assert!(
+        only.contains("s:servlet:1") && only.contains(":projects.nl"),
+        "{lib}"
+    );
+    // The workspace replaces a library below another one.
+    assert!(
+        api.contains("h:http:2") && api.contains(":projects.codec"),
+        "{lib}"
+    );
+    let mut two = rules.clone();
+    two["//:codec"]["deps"] = json!(["@m//:other"]);
+    let clash = make(&two, "--maven @m//:other=h:http:1").err().unwrap();
+    assert!(
+        clash.contains("h:http:1") && clash.contains("h:http:2"),
+        "{clash}"
+    );
 }
 
 #[test]
@@ -337,4 +477,38 @@ fn buck_libraries_come_from_their_download_and_bring_nothing_else() {
     assert!(p
         .sources
         .contains_key(Path::new("p/lib/src/main/resources/a.txt")));
+}
+
+#[test]
+fn buck_flags_groups_and_processors_are_not_guessed() {
+    let tmp = workspace(&["p/A.kt", "p/res/a.txt", "p/T.kt"]);
+    let opt = parse("--buck2 //p:lib --dry-run --test-target //p:t").unwrap();
+    let make = |lib: Value, test: Value| {
+        let mut data = json!({
+            "c//p:lib (x)": {"buck.type":"kotlin_library","srcs":["c//p/A.kt"]},
+            "c//p:t (x)": {"buck.type":"kotlin_test","srcs":["c//p/T.kt"],"deps":[{"arm":"c//p:lib (x)","x86":"c//p:lib (y)"}]},
+            "c//p:g (x)": {"buck.type":"filegroup","srcs":["c//p/res/a.txt"]},
+        });
+        for (key, more) in [("c//p:lib (x)", lib), ("c//p:t (x)", test)] {
+            data[key]
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+        }
+        convert::plan(&tmp.0, &query::buck(data, "c").unwrap(), &opt, None)
+    };
+    let flag = json!({"extra_kotlinc_arguments":["-Xa=b//c (d)"]});
+    let p = make(flag.clone(), flag.clone()).unwrap();
+    assert!(p.xdl["p/lib/tandoor.xdl"].contains("-Xa=b//c (d)"));
+    assert!(make(json!({}), flag).is_err());
+    assert!(make(
+        json!({"extra_kotlinc_arguments":["-Xf=$(location :x)"]}),
+        json!({})
+    )
+    .is_err());
+    assert!(make(
+        json!({"resources":["c//p:g (x)"],"resources_root":"res"}),
+        json!({})
+    )
+    .is_err());
 }

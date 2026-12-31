@@ -57,14 +57,14 @@ cd ../greeting-tandoor
 
 | Input | Automatic conversion |
 |:--|:--|
-| JVM libraries | `java_library`, `kt_jvm_library` and `kotlin_library` with local Java and Kotlin files, file groups, aliases and `resources`. |
-| Java level | Read from Bazel's compile action, from `javacopts` and from Buck2's `source`, `target` and `java_version`. Java 17 where nothing says it. `--java N` sets the default and raises lower levels to N. |
+| JVM libraries | `java_library`, `kt_jvm_library` and `kotlin_library` with local Java and Kotlin files, aliases, Bazel file groups and `resources`. Hidden resource files and Buck2 file groups stop the import. |
+| Java level | Read from Bazel’s compile actions, which include `.bazelrc` and the toolchain, and from Buck2’s `source`, `target` and `java_version`. Java 17 where nothing says it. `--java N` raises lower levels to N. |
 | Kotlin version | 2.3.0 unless you pass `--kotlin`. Pass the version of the original toolchain to get the same class files. |
-| Compiler flags | `-A` processor options, `-Xopt-in` and `-X` flags for Kotlin. Lint and Error Prone checks are left out and listed in `notes`. Other flags, such as `--add-exports`, stop the import. |
-| External libraries | Mapped on their own from the `maven_coordinates` tags of `rules_jvm_external` and from Buck2's `mvn:` downloads. Every version in the graph is pinned with `force`. The report's `libraries` compares the new lock with the original versions and checksums. |
-| Annotation processors | `java_plugin` on Java sources, from Maven or built in the workspace. Processors on Kotlin sources need [kapt or KSP](../engine/KAPT.md) by hand. |
-| Dependencies | Buck2 `deps` → `implementation`. Bazel `deps` → `api`, because Bazel compiles against the whole graph below them. `exports` or `exported_deps` → `api`, `runtime_deps` → `runtimeOnly`, `provided_deps` and `neverlink` libraries → `compileOnly`. Add `--maven LABEL=group:name:version` for a library that the graph does not identify. |
-| Host tests | Add one `java_test`, `kt_jvm_test` or `kotlin_test` with `--test-target`. Its `deps` must include the requested target. `test_class` and `jvm_flags` are kept. Tests with `data` or `env` stop the import. Other test targets stay in the original build. |
+| Compiler flags | `-A` processor options, including those from `.bazelrc`. `-Xopt-in` and `-X` flags for Kotlin. Lint and Error Prone checks are left out and listed in `notes`. Other flags, such as `--add-exports`, stop the import. |
+| External libraries | Mapped on their own from the `maven_coordinates` tags of `rules_jvm_external` and from Buck2’s `mvn:` downloads. The original graph decides what stands below each library, so overrides and exclusions are kept, and every version is pinned with `force`. A library from a repository of your own can only come from there. The report’s `libraries` compares the new lock with the original versions and checksums, and `notes` names each difference. |
+| Annotation processors | `java_plugin` on Java sources, from Maven or built in the workspace. Each becomes a module that names its `processor_class`. Processors on Kotlin sources need [kapt or KSP](../engine/KAPT.md) by hand. |
+| Dependencies | Buck2 `deps` → `implementation`. Bazel `deps` → `api`, because Bazel compiles against the whole graph below them. `exports` or `exported_deps` → `api`, `runtime_deps` → `runtimeOnly`, `provided_deps` → `compileOnly`, `neverlink` libraries → `compileOnlyApi`. Add `--maven LABEL=group:name:version` for a library that the graph does not identify. |
+| Host tests | Add one `java_test`, `kt_jvm_test` or `kotlin_test` with `--test-target`. Its `deps` must include the requested target. For Bazel the copy runs the same one class: `test_class`, or the source with the name of the target. `jvm_flags` are kept. Suites and tests with `data` or `env` stop the import. Other test targets stay in the original build. |
 | Android debug builds | `android_library`, `kt_android_library`, `android_binary` and `kt_android_binary` with a local manifest, namespace from `custom_package` or the manifest package, numeric `minSdkVersion` and explicit `--compile-sdk N`. Apps need a manifest package and numeric `targetSdkVersion`. Declared `resource_files` copy into `src/main/res`. |
 
 When an import stops on an external label, map the exact label in the message to the reviewed artifact. Replace `--bazel` with `--buck2` for a Buck2 project.
@@ -79,42 +79,52 @@ When an import stops on an external label, map the exact label in the message to
 
 For Android, try `"$TD" import --buck2 //app:app --compile-sdk 36 --dry-run --json`. Tandoor uses its own debug signing and packaging. The importer leaves original keys behind. If absent, app versions default to code `1` and name `1.0`.
 
-**Limits.** The importer accepts one explicit `//package:target` and rejects a target whose configurations differ. Repeat `--query-arg=FLAG` to pass flags to the original tool’s queries, such as `--query-arg=--config=ci` or `--query-arg=--target-platforms=//platforms:default`. It cannot translate arbitrary Starlark behavior, generated sources such as protobuf, prebuilt JARs without Maven coordinates, symlinks, separate resource rules, custom compiler plugins or remote execution. A target with a recognized rule name may still implement custom behavior. Check the original actions and compare outputs. An explicit Maven mapping substitutes a pinned artifact for that dependency’s entire target, so review its transitive graph.
+**Limits.** The importer accepts one explicit `//package:target` and rejects a target whose configurations differ. Repeat `--query-arg=FLAG` to pass flags to the original tool’s queries, such as `--query-arg=--config=ci` or `--query-arg=--target-platforms=//platforms:default`. It cannot translate arbitrary Starlark behavior, generated sources such as protobuf, prebuilt JARs without Maven coordinates, symlinks, separate resource rules, an Android `custom_package` that differs from the manifest, custom compiler plugins or remote execution. A copy has no record of the original’s later changes: reimport it or repeat the comparison. If you interrupt an import, delete the `.tandoor-import-*` folder beside the output. A target with a recognized rule name may still implement custom behavior. Check the original actions and compare outputs. An explicit Maven mapping substitutes a pinned artifact for that dependency’s entire target, so review its transitive graph.
 
 To exercise both query paths locally, install the quickstart toolchain, Bazel 9.4 and Buck2. From the Tandoor repository root run `python3 engine/tests/starlark_import.py "$TD"`. The [fixture](../engine/tests/starlark_import.py) uses small Starlark rules to expose the graph and then builds the generated Kotlin libraries, tests and Android debug apps with Tandoor.
 
 ## Tested on real repositories
 
-On 2026-12-31 we ran a dry-run import for 252 Java and Kotlin library targets in five public repositories. The first version of the importer converted 3 of them. This version converts 146.
+On 2026-12-31 we ran a dry-run import for 252 Java and Kotlin library targets in five public repositories. The first version of the importer converted 3 of them. This version converts 147.
 
 | Repository | Commit | Converted | What stops the rest |
 |:--|:--|--:|:--|
 | [Copybara](https://github.com/google/copybara) (Bazel) | `1915ee6` | 67 of 69 | Runtime `data` files |
-| [Dagger](https://github.com/google/dagger) (Bazel) | `5513545` | 22 of 51 | Annotation processors on Kotlin sources, `add_exports` |
+| [Dagger](https://github.com/google/dagger) (Bazel) | `5513545` | 23 of 51 | Annotation processors on Kotlin sources, `add_exports` |
 | [Buildfarm](https://github.com/buildfarm/buildfarm) (Bazel) | `445bfb7` | 4 of 43 | Generated protobuf and gRPC code |
 | [Flogger](https://github.com/google/flogger) (Bazel) | `dd07963` | 2 of 10 | JARs that a `genrule` builds |
 | [Buck2’s Java and Kotlin toolchain](https://github.com/facebook/buck2) (Buck2) | prelude of release 2026-12-25 | 51 of 79 | `--add-exports`, generated protobuf code, JARs without coordinates |
 
-For Copybara and Buck2 this is every second target. For Dagger it covers the compiler, runtime, producers, SPI and `third_party` packages. A converted dry run is not proof, so we built the following ports and compared every class of every imported module with the original JARs.
+For Copybara and Buck2 this is every second target. For Dagger it covers the compiler, runtime, producers, SPI and `third_party` packages. [Every target and its result](../engine/benchmarks/starlark/survey.json).
+
+A converted dry run is not proof, so we built the following ports and compared the JAR of every imported module with the original one.
 
 | Target | Modules | Source files | Classes | Same bytes | Same code | Different |
 |:--|--:|--:|--:|--:|--:|--:|
-| Copybara `copybara_main` | 111 | 723 | 1,314 | 139 | 1,173 | 2 |
-| Copybara `kotlin` | 4 | 18 | 38 | 4 | 33 | 1 |
+| Copybara `copybara_main` | 113 | 723 | 1,330 | 149 | 1,173 | 8 |
+| Copybara `kotlin` | 4 | 18 | 38 | 4 | 32 | 2 |
 | Dagger `producers` | 4 | 102 | 188 | 69 | 119 | 0 |
 | Dagger `spi` | 12 | 79 | 117 | 60 | 57 | 0 |
-| Buck2 `android/resources` | 24 | 96 | 164 | 163 | 1 | 0 |
-| Buck2 `android/apk` | 26 | 95 | 163 | 162 | 1 | 0 |
-| Buck2 `android/bundle` with `--java 17` | 30 | 100 | 172 | 0 | 172 | 0 |
+| Buck2 `android/resources` with `--kotlin 2.4.21` | 24 | 96 | 164 | 164 | 0 | 0 |
+| Buck2 `android/apk` with `--kotlin 2.4.21` | 26 | 95 | 163 | 163 | 0 | 0 |
 | Buck2 `resource_source_map` with `--kotlin 2.4.21` | 23 | 49 | 100 | 100 | 0 | 0 |
+| Buck2 `android/bundle` with `--kotlin 2.4.21 --java 17` | 30 | 100 | 172 | 0 | 0 | 172 |
 
-“Same code” means equal members and instructions. Bazel also compiles with `-parameters`, which Tandoor does not, so a program that reads parameter names by reflection can behave differently. The two different classes in `copybara_main` lack bridge methods that they inherit from their superclass. The one in `kotlin` comes from another Kotlin compiler version. That port also lists `kotlin-stdlib`, which Bazel’s toolchain supplies. All external libraries that the originals pin had the same version and checksum.
+“Same code” means that instructions, constants, annotations, signatures, flags and the class file version are equal. What can differ is the order of the constant pool, debug data and parameter names. Bazel compiles with `-parameters`, which Tandoor does not, so a program that reads parameter names by reflection can behave differently.
 
-We also ran 12 Copybara test targets without `data` in both tools. Seven converted and passed with the same number of tests as in Bazel, 52 in total. Five need environment variables and were refused.
+The differences:
+
+- **`copybara_main`:** two classes lack bridge methods that they inherit from their superclass. Five have another flag in the metadata of a nested class from another module, and one creates a lambda with another factory method.
+- **`kotlin`:** its two Kotlin classes and the module metadata come from another Kotlin compiler version. The port also lists `kotlin-stdlib`, which Bazel’s toolchain supplies.
+- **`android/bundle`:** a library in it needs Java 17, so the import asks for `--java 17` where the original writes Java 11 class files.
+
+All external libraries that the originals pin had the same version and checksum. [Full reports](../engine/benchmarks/starlark/parity.json).
+
+We also ran 12 Copybara test targets without `data` in both tools. Seven converted and passed with the same number of tests as in Bazel, 52 in total. Five need environment variables and were refused. [Counts for each](../engine/benchmarks/starlark/copybara-tests.json).
 
 These results need the right compilers: the JDK that the original uses in `JAVA_HOME`, and its Kotlin version in `--kotlin`. With another version, `javac` and `kotlinc` write different instructions for the same source. We tested no Android app from these repositories. The Buck2 demo app did not build with Buck2 itself on the test machine.
 
-Compare your own target with [the same script](../engine/tests/starlark_parity.py), from the root of the original workspace:
+Compare your own target with [the same script](../engine/tests/starlark_parity.py), from the root of the original workspace. It is for JVM libraries, and passes your `--query-arg` flags to the original build too.
 
 ```sh
 TANDOOR_JAVA_HOME=/path/to/original/jdk \

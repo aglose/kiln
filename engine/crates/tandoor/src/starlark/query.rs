@@ -21,6 +21,8 @@ pub(super) struct Graph {
     // Bazel file labels use a colon. Buck2 uses cell-relative file paths.
     sources: BTreeSet<String>,
     cell: Option<String>,
+    /// What Bazel really passes to javac, with the flags of the toolchain, of `--javacopt` and of the rule.
+    javac: BTreeMap<String, Vec<String>>,
 }
 
 fn query(tool: &str, args: &[&str], extra: &[String]) -> Res<Value> {
@@ -100,41 +102,71 @@ pub(super) fn read(opt: &Options, root: &Path) -> Res<Graph> {
     }
 }
 
-/// The Java level that Bazel's own flags and toolchain give the target, which no attribute of the rule says.
-pub(super) fn java_level(opt: &Options) -> Res<Option<u32>> {
-    let t = &opt.target;
-    // Nothing runs the Java compiler for a Kotlin library or a list of exports, but for what is below it.
-    for of in [t.clone(), format!("deps({t}, 2)")] {
-        let actions = query(
-            "bazel",
-            &[
-                "aquery",
-                &format!("mnemonic(\"^Javac$\", {of})"),
-                "--output=jsonproto",
-            ],
-            &opt.query,
-        )?;
-        if let Some(found) = level(&actions) {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
+/// Every Java compilation that the target needs, which holds flags that no attribute of a rule says.
+pub(super) fn actions(opt: &Options) -> Res<Value> {
+    let of = match &opt.test {
+        Some(t) => format!("set({} {t})", opt.target),
+        None => opt.target.clone(),
+    };
+    query(
+        "bazel",
+        &[
+            "aquery",
+            &format!("mnemonic(\"^Javac$\", deps({of}))"),
+            "--output=jsonproto",
+            "--include_artifacts=false",
+        ],
+        &opt.query,
+    )
 }
 
-/// The first one comes from the toolchain. Flags of the target follow it, and the importer reads those from the rule.
-/// Tools of the build, such as annotation processors, have a level of their own.
-pub(super) fn level(actions: &Value) -> Option<u32> {
+/// The javac flags by target. Tools of the build, such as annotation processors, are compiled in another configuration.
+pub(super) fn javac(actions: &Value) -> Res<BTreeMap<String, Vec<String>>> {
     let list = |key: &str| actions[key].as_array().into_iter().flatten();
     let tools: Vec<_> = list("configuration")
         .filter(|c| c["isTool"] == true)
         .map(|c| &c["id"])
         .collect();
-    let action = list("actions").find(|a| !tools.contains(&&a["configurationId"]))?;
-    let mut words = action["arguments"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str);
-    words.find(|w| matches!(*w, "-source" | "--release"))?;
+    let labels: Vec<_> = list("targets").map(|t| (&t["id"], &t["label"])).collect();
+    let mut all = BTreeMap::new();
+    for action in list("actions").filter(|a| !tools.contains(&&a["configurationId"])) {
+        let Some(label) = labels
+            .iter()
+            .find(|(id, _)| **id == action["targetId"])
+            .and_then(|(_, l)| l.as_str())
+        else {
+            continue;
+        };
+        let words = || {
+            action["arguments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        };
+        let flags: Vec<String> = words()
+            .skip_while(|w| *w != "--javacopts")
+            .skip(1)
+            .take_while(|w| *w != "--")
+            .map(Into::into)
+            .collect();
+        if let Some(old) = all.insert(label.to_string(), flags) {
+            if old != all[label] {
+                return Err(format!("{label} is compiled with different flags in different configurations. Import one configuration at a time"));
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// The level of the toolchain, which comes before the flags of a rule: for modules that compile no Java themselves.
+pub(super) fn level(javac: &BTreeMap<String, Vec<String>>, target: &str) -> Option<u32> {
+    let flags = javac.get(target).or_else(|| {
+        let mut own = javac.iter().filter(|(l, _)| l.starts_with("//"));
+        own.next().map(|(_, f)| f)
+    })?;
+    let mut words = flags.iter();
+    words.find(|w| matches!(w.as_str(), "-source" | "--source" | "--release"))?;
     words.next()?.trim_start_matches("1.").parse().ok()
 }
 
@@ -146,6 +178,14 @@ impl Graph {
         } else {
             self.rules.insert(name, rule);
         }
+    }
+
+    pub fn with_javac(self, javac: BTreeMap<String, Vec<String>>) -> Self {
+        Self { javac, ..self }
+    }
+
+    pub fn javac(&self, label: &str) -> Option<&Vec<String>> {
+        self.javac.get(label)
     }
 
     pub fn buck(&self) -> bool {
@@ -238,7 +278,8 @@ impl Graph {
             if local.contains(':') {
                 return Err(invalid());
             }
-            return Ok(local.into());
+            // Files of the root package are written `cell///File`.
+            return Ok(local.strip_prefix('/').unwrap_or(local).into());
         }
         if !self.sources.contains(&label) {
             return Err(invalid());
@@ -253,16 +294,44 @@ impl Graph {
 }
 
 /// `cell//a:b (configuration)` in every attribute becomes the plain label, so that two configurations can be compared.
+/// Text that only contains a label, such as a compiler flag, stays as it is.
 fn plain(graph: &Graph, value: &Value) -> Value {
+    let label = |s: &str| {
+        let name = s.split_once(" (").map_or(s, |(name, _)| name);
+        name.contains("//")
+            && !name.contains("://")
+            && !name.starts_with('-')
+            && !name.contains(['$', '=', '"', ' '])
+            && (name.len() == s.len() || s.ends_with(')'))
+    };
     match value {
-        Value::String(s) if s.contains("//") && !s.contains("://") => graph.label(s).into(),
+        Value::String(s) if label(s) => graph.label(s).into(),
         Value::Array(a) => a.iter().map(|v| plain(graph, v)).collect(),
         Value::Object(o) => o
             .iter()
-            .map(|(k, v)| (graph.label(k), plain(graph, v)))
+            .map(|(k, v)| {
+                let key = if label(k) { graph.label(k) } else { k.clone() };
+                (key, plain(graph, v))
+            })
             .collect::<Map<_, _>>()
             .into(),
         _ => value.clone(),
+    }
+}
+
+/// An app is built for several processors, and lists each dependency once for each of them.
+fn same_for_every_processor(attrs: &mut Map<String, Value>) {
+    let Some(Value::Array(deps)) = attrs.get_mut("deps") else {
+        return;
+    };
+    for dep in deps {
+        let Value::Object(split) = dep else { continue };
+        let mut all = split.values();
+        if let Some(first) = all.next().filter(|v| v.is_string()).cloned() {
+            if all.all(|v| *v == first) {
+                *dep = first;
+            }
+        }
     }
 }
 
@@ -280,8 +349,19 @@ pub(super) fn buck(data: Value, cell: &str) -> Res<Graph> {
             name.clone(),
             Rule {
                 kind: kind.into(),
-                attrs: match plain(&graph, attrs) {
-                    Value::Object(o) => o,
+                attrs: match attrs {
+                    // Flags are text, even where they look like a label.
+                    Value::Object(o) => {
+                        let mut o: Map<_, _> = o
+                            .iter()
+                            .map(|(k, v)| {
+                                let flags = k.ends_with("arguments") || k.ends_with("args");
+                                (k.clone(), if flags { v.clone() } else { plain(&graph, v) })
+                            })
+                            .collect();
+                        same_for_every_processor(&mut o);
+                        o
+                    }
                     _ => return Err(format!("missing attributes for {name}")),
                 },
             },

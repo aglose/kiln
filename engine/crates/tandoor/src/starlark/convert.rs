@@ -68,6 +68,12 @@ fn files(g: &Graph, r: &Rule, key: &str) -> Res<Vec<String>> {
                 continue;
             }
             match g.rules.get(&label).filter(|r| r.kind == "filegroup") {
+                // Buck2 passes such a group on as one folder, under a path of its own.
+                Some(_) if g.buck() => {
+                    return Err(format!(
+                        "filegroup {label} is a folder in Buck2. List its files or port it manually"
+                    ))
+                }
                 Some(_) => add(g, strings(g.rule(&label)?, "srcs")?, seen, out)?,
                 None => out.push(value.into()),
             }
@@ -98,9 +104,11 @@ fn strings<'a>(r: &'a Rule, key: &str) -> Res<Vec<&'a str>> {
 // Bazel reports explicitly supplied attributes. Buck2 also reports defaults.
 // Reject unfamiliar work instead of silently dropping plugins or compiler settings.
 fn check(r: &Rule, kind: &str) -> Res {
+    let buck = r.attrs.contains_key("buck.type");
     for (key, value) in &r.attrs {
+        // Bazel only reports what the build file says, and `False` can turn off something that is on by default.
         if value.is_null()
-            || value == false
+            || value == false && buck
             || value == ""
             || value.as_array().is_some_and(Vec::is_empty)
             || value.as_object().is_some_and(|o| o.is_empty())
@@ -139,9 +147,11 @@ fn check(r: &Rule, kind: &str) -> Res {
             "exported_plugins" | "neverlink" if kind != "test" => {}
             "processor_class" | "generates_api" if r.kind == "java_plugin" => {}
             "resources_root" if r.attrs.contains_key("buck.type") => {}
-            "extra_kotlinc_arguments" | "module_name" => {}
+            // The plan compares the flags of a test with those of its library.
+            "extra_kotlinc_arguments" => {}
+            "module_name" if kind != "test" => {}
             "resource_strip_prefix" if !r.attrs.contains_key("buck.type") => {}
-            // How Bazel schedules and starts a test. Tandoor runs every test class in the sources.
+            // How Bazel schedules and starts a test.
             "launcher" | "size" | "timeout" | "shard_count" | "flaky" | "test_class"
             | "jvm_flags"
                 if kind == "test" => {}
@@ -183,48 +193,123 @@ fn check(r: &Rule, kind: &str) -> Res {
     Ok(())
 }
 
+/// Splits flags at spaces and removes quotes, as Bazel does with a shell's rules.
+fn words(flags: &[&str]) -> Res<Vec<String>> {
+    let mut out = vec![];
+    for flag in flags {
+        let (mut word, mut open, mut quote) = (String::new(), false, None);
+        let mut chars = flag.chars();
+        let bad = || format!("unbalanced quotes in flag {flag}");
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (None, '\'' | '"') => (quote, open) = (Some(c), true),
+                (Some('"') | None, '\\') => {
+                    word.push(chars.next().ok_or_else(bad)?);
+                    open = true;
+                }
+                (None, c) if c.is_whitespace() => {
+                    if std::mem::take(&mut open) {
+                        out.push(std::mem::take(&mut word));
+                    }
+                }
+                (_, c) => {
+                    word.push(c);
+                    open = true;
+                }
+            }
+        }
+        if quote.is_some() {
+            return Err(bad());
+        }
+        if open {
+            out.push(word);
+        }
+    }
+    Ok(out)
+}
+
+type Pairs = Vec<(String, String)>;
+
 /// The Java level and the processor options of a target. Refuses flags that change the class files in another way.
 fn javac(
+    g: &Graph,
     r: &Rule,
     label: &str,
     notes: &mut BTreeSet<String>,
-) -> Res<(Option<u32>, Vec<(String, String)>)> {
+) -> Res<(Option<u32>, Pairs)> {
     let level = |v: &str| -> Res<u32> {
         v.strip_prefix("1.")
             .unwrap_or(v)
             .parse()
             .map_err(|_| format!("unsupported Java level {v}"))
     };
-    let mut java = None;
-    for key in ["java_version", "target", "source"] {
-        if let Some(v) = r.attrs.get(key).filter(|v| !v.is_null()) {
-            let v = v.as_str().map_or_else(|| v.to_string(), Into::into);
-            java = java.max(Some(level(&v)?));
-        }
-    }
-    let mut options = vec![];
-    let mut flags = vec![];
-    for key in ["javacopts", "extra_arguments"] {
-        flags.extend(strings(r, key)?.into_iter().flat_map(str::split_whitespace));
-    }
-    let mut flags = flags.into_iter();
+    let attribute = |key: &str| -> Res<Option<u32>> {
+        let Some(v) = r.attrs.get(key).filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        level(&v.as_str().map_or_else(|| v.to_string(), Into::into)).map(Some)
+    };
+    let both = attribute("java_version")?;
+    let mut source = attribute("source")?.or(both);
+    let mut target = attribute("target")?.or(both);
+    let own = if g.buck() {
+        // Buck2 passes each one on as it is.
+        strings(r, "extra_arguments")?
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    } else {
+        words(&strings(r, "javacopts")?)?
+    };
+    // The command line of Bazel also has the flags of the toolchain and of the workspace.
+    let flags = g.javac(label).unwrap_or(&own);
+    let mut options = Pairs::new();
+    let mut flags = flags.iter().map(String::as_str);
     while let Some(f) = flags.next() {
+        let mine = own.iter().any(|o| o == f);
         match f {
             "-source" | "--source" | "-target" | "--target" | "--release" | "-release" => {
-                let v = flags.next().ok_or_else(|| format!("{f} needs a value"))?;
-                java = java.max(Some(level(v)?));
+                let v = Some(level(
+                    flags.next().ok_or_else(|| format!("{f} needs a value"))?,
+                )?);
+                // The last one of each counts.
+                if !f.ends_with("target") {
+                    source = v;
+                }
+                if !f.ends_with("source") {
+                    target = v;
+                }
             }
-            "-g" => {}
+            "-g" | "-parameters" => {}
+            // rules_kotlin runs processors with kapt before javac. The plan refuses those.
+            "-proc:none" if r.kind.starts_with("kt_") && !mine => {}
+            // How much the compiler reports, and when it gives up.
+            _ if f.starts_with("--should-stop=") => {}
+            "-Xmaxwarns" | "-Xmaxerrs" => {
+                flags.next();
+            }
+            "-encoding"
+                if flags
+                    .next()
+                    .is_some_and(|e| e.replace('-', "").eq_ignore_ascii_case("utf8")) => {}
+            "-XDskipDuplicateBridges=true" | "-XDcompilePolicy=simple" if !mine => {}
             _ if f.starts_with("-Xlint")
                 || f.starts_with("-Xdoclint")
                 || f.starts_with("-Xep")
                 || matches!(f, "-Werror" | "-nowarn" | "-deprecation") =>
             {
-                notes.insert(format!("{label}: compiler check {f} is left out"));
+                if mine {
+                    notes.insert(format!("{label}: compiler check {f} is left out"));
+                }
             }
-            _ => match f.strip_prefix("-A").filter(|o| !o.is_empty()) {
+            _ => match f
+                .strip_prefix("-A")
+                .filter(|o| !o.is_empty() && !o.contains("$("))
+            {
                 Some(o) => {
                     let (k, v) = o.split_once('=').unwrap_or((o, ""));
+                    options.retain(|(old, _)| old != k);
                     options.push((k.into(), v.into()));
                 }
                 None => {
@@ -235,7 +320,16 @@ fn javac(
             },
         }
     }
-    Ok((java, options))
+    if source != target {
+        let say = |l: Option<u32>| l.map_or("the default".to_string(), |l| l.to_string());
+        return Err(format!(
+            "javac reads Java {} and writes Java {}. Tandoor has one level for both",
+            say(source),
+            say(target)
+        ));
+    }
+    options.sort();
+    Ok((source, options))
 }
 
 /// The Kotlin settings of a target. The compiler and its flags are the same, so they are passed on. Plugins need more than a flag.
@@ -247,7 +341,7 @@ fn kotlinc(g: &Graph, label: &str, r: &Rule, kotlin: bool) -> Res<String> {
             .or_else(|| flag.strip_prefix("-opt-in="))
         {
             opt_in.extend(name.split(',').map(quote));
-        } else if flag.starts_with("-X") && !flag.contains("plugin") {
+        } else if flag.starts_with("-X") && !flag.contains("plugin") && !flag.contains("$(") {
             other.push(quote(flag));
         } else {
             return Err(format!(
@@ -300,14 +394,27 @@ fn below(label: &str, root: &str) -> Res<String> {
     Ok(parts.join("/"))
 }
 
-/// Where Bazel puts a resource in the JAR.
-fn resource_path(path: &str, strip: Option<&str>) -> Res<String> {
+/// Where Bazel puts a resource in the JAR. rules_kotlin has rules of its own.
+fn resource_path(path: &str, strip: Option<&str>, kotlin: bool) -> Res<String> {
     if let Some(prefix) = strip {
         return path
             .strip_prefix(prefix.trim_end_matches('/'))
             .and_then(|p| p.strip_prefix('/'))
             .map(Into::into)
             .ok_or_else(|| format!("resource {path} is not below resource_strip_prefix {prefix}"));
+    }
+    if kotlin {
+        let roots = [
+            "src/main/java",
+            "src/main/resources",
+            "src/test/java",
+            "src/test/resources",
+            "kotlin",
+        ];
+        let below = roots
+            .iter()
+            .find_map(|r| Some(path.split_once(r)?.1).filter(|rest| !rest.is_empty()));
+        return Ok(below.unwrap_or(path).trim_start_matches('/').into());
     }
     let parts: Vec<_> = path.split('/').collect();
     let after = |i: usize| parts[i..].join("/");
@@ -393,8 +500,17 @@ impl Plan {
                     .and_then(|at| Some(Path::new(rel).strip_prefix(at).ok()?.to_str()?.to_string()))
                     .ok_or_else(|| format!("resource {value} depends on the src_roots of the workspace. Port it manually"))?
             } else {
-                resource_path(rel, text("resource_strip_prefix").filter(|s| !s.is_empty()))?
+                resource_path(
+                    rel,
+                    text("resource_strip_prefix").filter(|s| !s.is_empty()),
+                    r.kind.starts_with("kt_"),
+                )?
             };
+            if path.split('/').any(|p| p.starts_with('.')) {
+                return Err(format!(
+                    "resource {value} is hidden, and Tandoor packages no hidden files"
+                ));
+            }
             let dest = Path::new(dir)
                 .join(format!("src/{set}/resources"))
                 .join(path);
@@ -430,6 +546,13 @@ impl Plan {
             .and_then(Value::as_str)
             .or_else(|| manifest.attribute("package"))
             .ok_or("missing manifest package or custom_package")?;
+        // Tandoor's merger refuses the difference, and without `package` the names of components would move.
+        if manifest
+            .attribute("package")
+            .is_some_and(|p| p != namespace)
+        {
+            return Err(format!("custom_package {namespace} differs from the package in {value}. Make the names of its components absolute, remove `package` and port it manually"));
+        }
         let android = "http://schemas.android.com/apk/res/android";
         let uses = manifest.children().find(|n| n.has_tag_name("uses-sdk"));
         let level = |key: &str| -> Res<u32> {
@@ -495,42 +618,62 @@ enum Dep {
     Mapped(String),
 }
 
+/// How a library that something depends on is used.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Use {
+    Always,
+    Runtime,
+    /// `neverlink`: everything above compiles with it and nothing runs with it.
+    Compile,
+}
+
 struct Deps<'a> {
     graph: &'a Graph,
     opt: &'a Options,
     todo: Vec<String>,
     mapped: BTreeSet<String>,
     pins: Pins,
-    pinned: BTreeSet<String>,
 }
+
 impl Deps<'_> {
-    /// Follows aliases and the wrappers around external libraries to modules and Maven artifacts. `true` marks run time only.
+    /// Follows aliases and the wrappers around external libraries to modules and Maven artifacts.
     fn resolve(
         &mut self,
         name: &str,
-        runtime: bool,
-        seen: &mut BTreeSet<(String, bool)>,
-        out: &mut Vec<(Dep, bool)>,
+        how: Use,
+        seen: &mut BTreeSet<(String, Use)>,
+        out: &mut Vec<(Dep, Use)>,
     ) -> Res {
         let label = self.graph.label(name);
-        if !seen.insert((label.clone(), runtime)) {
+        let never = self.graph.rules.get(&label).is_some_and(|r| {
+            r.attrs
+                .get("neverlink")
+                .is_some_and(|v| v == true || v == 1)
+        });
+        let how = if never { Use::Compile } else { how };
+        if !seen.insert((label.clone(), how)) {
             return Ok(());
         }
         if let Some(coord) = self.opt.maven.get(&label) {
+            self.pins.map(coord);
             self.mapped.insert(label);
-            out.push((Dep::Mapped(coord.clone()), runtime));
+            out.push((Dep::Mapped(coord.clone()), how));
             return Ok(());
         }
         let needs =
             || format!("external dependency {label} needs --maven {label}=group:name:version");
         if let Some(a) = self.graph.artifact(&label)? {
-            self.pins.repository(&a);
-            self.pin(&label)?;
-            out.push((Dep::Library(a), runtime));
-            // Buck compiles against what a prebuilt JAR names, whatever its POM says.
-            if self.graph.buck() {
-                for dep in strings(self.graph.rule(&label)?, "deps")? {
-                    self.resolve(dep, runtime, seen, out)?;
+            self.pins.add(a.clone());
+            out.push((Dep::Library(a), how));
+            // What stands below a library in the graph counts, whatever its POM says: the build can replace or exclude it.
+            let rule = self.graph.rule(&label)?;
+            for key in ["deps", "exports", "exported_deps", "runtime_deps"] {
+                let how = match key {
+                    "runtime_deps" if how == Use::Always => Use::Runtime,
+                    _ => how,
+                };
+                for dep in strings(rule, key)? {
+                    self.resolve(dep, how, seen, out)?;
                 }
             }
             return Ok(());
@@ -550,10 +693,10 @@ impl Deps<'_> {
                 .get("actual")
                 .and_then(Value::as_str)
                 .ok_or_else(needs)?;
-            return self.resolve(actual, runtime, seen, out);
+            return self.resolve(actual, how, seen, out);
         }
         if local {
-            out.push((Dep::Module(label), runtime));
+            out.push((Dep::Module(label), how));
             return Ok(());
         }
         let wrapper = rule.kind == "java_library"
@@ -565,39 +708,20 @@ impl Deps<'_> {
         }
         let exports = strings(rule, "exports")?;
         for dep in &exports {
-            self.resolve(dep, runtime, seen, out)?;
+            self.resolve(dep, how, seen, out)?;
         }
+        let below = if how == Use::Always {
+            Use::Runtime
+        } else {
+            how
+        };
         for key in ["deps", "runtime_deps"] {
             for dep in strings(rule, key)?
                 .into_iter()
                 .filter(|d| !exports.contains(d))
             {
-                self.resolve(dep, true, seen, out)?;
+                self.resolve(dep, below, seen, out)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Records an external library and everything below it.
-    fn pin(&mut self, name: &str) -> Res {
-        let label = self.graph.label(name);
-        if !self.pinned.insert(label.clone()) {
-            return Ok(());
-        }
-        if let Some(a) = self.graph.artifact(&label)? {
-            self.pins.repository(&a);
-            self.pins.add(a);
-        }
-        let Some(rule) = self.graph.rules.get(&label) else {
-            return Ok(());
-        };
-        for key in ["deps", "exports", "runtime_deps", "exported_deps"] {
-            for dep in strings(rule, key)? {
-                self.pin(dep)?;
-            }
-        }
-        if let Some(actual) = rule.attrs.get("actual").and_then(Value::as_str) {
-            self.pin(actual)?;
         }
         Ok(())
     }
@@ -605,8 +729,7 @@ impl Deps<'_> {
     fn entry(&mut self, dep: Dep) -> Res<String> {
         Ok(match dep {
             Dep::Mapped(coord) => quote(&coord),
-            // Buck lists every library that it uses, and its rules stand for them here.
-            Dep::Library(a) => a.xdl(self.graph.buck()),
+            Dep::Library(a) => a.xdl(),
             Dep::Module(label) => {
                 let name = format!(":projects.{}", module(&label)?.replace('/', "."));
                 self.todo.push(label);
@@ -624,10 +747,7 @@ impl Deps<'_> {
     ) -> Res<Vec<String>> {
         let graph = self.graph;
         let mut plugins: Vec<String> = strings(r, "plugins")?.into_iter().map(Into::into).collect();
-        let mut todo: Vec<String> = vec![];
-        for key in ["deps", "exports"] {
-            todo.extend(strings(r, key)?.into_iter().map(Into::into));
-        }
+        let mut todo: Vec<String> = strings(r, "deps")?.into_iter().map(Into::into).collect();
         let mut seen = BTreeSet::new();
         while let Some(name) = todo.pop() {
             let label = graph.label(&name);
@@ -684,18 +804,20 @@ impl Deps<'_> {
                 ));
                 continue;
             };
+            // A module of its own names the one class to run, which a JAR from elsewhere need not declare itself.
             let mut deps = vec![];
-            for dep in strings(rule, "deps")? {
-                self.resolve(dep, false, &mut BTreeSet::new(), &mut deps)?;
-            }
-            // Part of this workspace: a module of its own, which names the processor for the compiler.
-            if !files(graph, rule, "srcs")?.is_empty()
-                || deps.iter().any(|(d, _)| matches!(d, Dep::Module(_)))
-            {
-                if !label.starts_with("//") {
+            if label.starts_with("//") {
+                deps.push((Dep::Module(label.clone()), Use::Always));
+            } else {
+                for dep in strings(rule, "deps")? {
+                    self.resolve(dep, Use::Always, &mut BTreeSet::new(), &mut deps)?;
+                }
+                if !files(graph, rule, "srcs")?.is_empty()
+                    || deps.iter().any(|(d, _)| matches!(d, Dep::Module(_)))
+                {
                     return Err(format!("annotation processor {label} is built in another workspace. Port it manually"));
                 }
-                deps = vec![(Dep::Module(label.clone()), false)];
+                notes.insert(format!("{label}: {class} runs only if its library declares it. Compare the generated classes"));
             }
             for (dep, _) in deps {
                 let entry = self.entry(dep)?;
@@ -710,14 +832,21 @@ impl Deps<'_> {
         Ok(out)
     }
 
-    fn block(&mut self, r: &Rule, test: bool, processors: Vec<String>) -> Res<String> {
+    fn block(
+        &mut self,
+        r: &Rule,
+        test: bool,
+        processors: Vec<String>,
+        more: Option<String>,
+    ) -> Res<String> {
         let mut linked = false;
-        let mut scopes: [(&str, Vec<String>); 5] = [
+        let mut scopes: [(&str, Vec<String>); 6] = [
             "implementation",
             "api",
             "runtimeOnly",
             "compileOnly",
             "annotationProcessor",
+            "compileOnlyApi",
         ]
         .map(|s| (s, vec![]));
         for (scope, keys) in [
@@ -729,18 +858,18 @@ impl Deps<'_> {
             for key in keys {
                 for dep in strings(r, key)? {
                     let mut found = vec![];
-                    self.resolve(dep, false, &mut BTreeSet::new(), &mut found)?;
-                    for (dep, runtime) in found {
+                    self.resolve(dep, Use::Always, &mut BTreeSet::new(), &mut found)?;
+                    for (dep, how) in found {
                         if test && scope == 0 && dep == Dep::Module(self.opt.target.clone()) {
                             linked = true;
                             continue;
                         }
-                        let never = matches!(&dep, Dep::Module(l) if self.graph.rules.get(l).is_some_and(|r| r.attrs.get("neverlink").is_some_and(|v| v == true || v == 1)));
                         // Bazel compiles against everything below `deps`, not only against what they export.
                         let through = !test && !self.graph.buck();
                         let to = match scope {
-                            _ if never => 3,
-                            0 | 1 if runtime => 2,
+                            0 | 1 if how == Use::Compile && !test => 5,
+                            _ if how == Use::Compile => 3,
+                            0 | 1 if how == Use::Runtime => 2,
                             0 if through => 1,
                             _ => scope,
                         };
@@ -753,6 +882,7 @@ impl Deps<'_> {
             }
         }
         scopes[4].1 = processors;
+        scopes[0].1.extend(more);
         if test && !linked {
             return Err(format!(
                 "host test must depend directly on {}",
@@ -784,6 +914,55 @@ fn java_only(g: &Graph, r: &Rule, processors: &[String]) -> Res {
     Ok(())
 }
 
+const KOTLIN: &str = "2.3.0";
+
+/// The one class that Bazel starts for a test: `test_class`, or the source with the name of the target.
+fn started(root: &Path, g: &Graph, label: &str, test: &Rule) -> Res<String> {
+    let given = test
+        .attrs
+        .get("test_class")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty());
+    let name = given.map_or(label_parts(label)?.1.rsplit('/').next(), |c| {
+        c.rsplit('.').next()
+    });
+    for value in files(g, test, "srcs")? {
+        let file = input(root, g, &value)?;
+        if file.file_stem().and_then(|s| s.to_str()) != name {
+            continue;
+        }
+        let text = fs::read_to_string(&file).map_err(crate::files::err(&file))?;
+        let package = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("package "))
+            .map(|p| p.split([';', '/']).next().unwrap().trim());
+        let class = match (package, name.unwrap()) {
+            (Some(p), n) => format!("{p}.{n}"),
+            (None, n) => n.to_string(),
+        };
+        if given.is_some_and(|g| g != class) {
+            continue;
+        }
+        if [
+            "SuiteClasses",
+            "TestSuite",
+            "Suite.class",
+            "AllTests.class",
+            "@Suite",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+        {
+            return Err(format!("{label}: {class} is a suite, which chooses other classes. Import a test for each of them or port it manually"));
+        }
+        return Ok(class);
+    }
+    Err(match given {
+        Some(c) => format!("{label}: test_class {c} is not in its sources. Port it manually"),
+        None => format!("{label}: Bazel starts one class, and no source has the name of the target. Set test_class"),
+    })
+}
+
 pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) -> Res<Plan> {
     let mut result = Plan::default();
     if opt.java.or(level).is_none() {
@@ -794,7 +973,7 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
     if !g.buck() {
         result.notes.insert("Bazel compiles Java with -parameters. Tandoor does not, so reflection finds no parameter names".into());
     }
-    let level = opt.java.or(level).unwrap_or(17);
+    let level = opt.java.max(level).unwrap_or(17);
     let mut dirs = BTreeSet::new();
     let mut deps = Deps {
         graph: g,
@@ -802,7 +981,6 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
         todo: vec![opt.target.clone()],
         mapped: BTreeSet::new(),
         pins: Pins::default(),
-        pinned: BTreeSet::new(),
     };
     while let Some(label) = deps.todo.pop() {
         if result.modules.contains_key(&label) {
@@ -833,11 +1011,20 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                     .ok_or("missing processor_class")?;
                 let service =
                     "src/main/resources/META-INF/services/javax.annotation.processing.Processor";
-                result
-                    .generated
-                    .insert(Path::new(&dir).join(service), format!("{class}\n"));
+                let service = Path::new(&dir).join(service);
+                match result.sources.get(&service) {
+                    None => {
+                        result.generated.insert(service, format!("{class}\n"));
+                    }
+                    Some(own) => {
+                        let text = fs::read_to_string(own).map_err(crate::files::err(own))?;
+                        if !text.lines().any(|l| l.trim() == class) {
+                            return Err(format!("{} does not name {class}", own.display()));
+                        }
+                    }
+                }
             }
-            let (own, mut options) = javac(r, &label, &mut result.notes)?;
+            let (own, mut options) = javac(g, r, &label, &mut result.notes)?;
             let java = match (own, opt.java) {
                 (Some(own), Some(least)) if own < least => {
                     result.notes.insert(format!(
@@ -858,19 +1045,15 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                     opt.sdk.ok_or("pass --compile-sdk N for Android targets")?,
                 )?);
             }
-            let mut sources = files(g, r, "srcs")?;
-            if let Some(t) = opt.test.as_ref().filter(|_| label == opt.target) {
-                sources.extend(files(g, g.rule(t)?, "srcs")?);
-            }
-            body.push_str(&kotlinc(
-                g,
-                &label,
-                r,
-                sources.iter().any(|f| f.ends_with(".kt")),
-            )?);
+            let kotlin = |r: &Rule| -> Res<bool> {
+                Ok(files(g, r, "srcs")?.iter().any(|f| f.ends_with(".kt")))
+            };
+            let own_kotlin = kotlin(r)?;
+            body.push_str(&kotlinc(g, &label, r, own_kotlin)?);
             let processors = deps.processors(&label, r, &mut result.notes)?;
             java_only(g, r, &processors)?;
-            body.push_str(&deps.block(r, false, processors)?);
+            let processes = !processors.is_empty();
+            body.push_str(&deps.block(r, false, processors, None)?);
             if let Some(t) = opt.test.as_ref().filter(|_| label == opt.target) {
                 let test = g.rule(t)?;
                 if !matches!(
@@ -882,49 +1065,57 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                 }
                 check(test, "test").map_err(|e| format!("{t}: {e}"))?;
                 result.sources(root, g, t, test, &dir, "test")?;
-                let (level, more) = javac(test, t, &mut result.notes)?;
+                let (level, more) = javac(g, test, t, &mut result.notes)?;
                 if level.is_some_and(|l| l > java) {
                     return Err(format!(
                         "{t}: the test needs Java {} and its library another level",
                         level.unwrap()
                     ));
                 }
-                options.extend(more);
                 let processors = deps.processors(t, test, &mut result.notes)?;
                 java_only(g, test, &processors)?;
-                body.push_str(&deps.block(test, true, processors)?);
+                // A module has one list of options for both.
+                if options != more && (processes && !more.is_empty() || !processors.is_empty()) {
+                    return Err(format!("{t} and {label} give their annotation processors different -A options. Port them manually"));
+                }
+                if !more.is_empty() {
+                    options = more;
+                }
+                let kotlinc = |r: &Rule| r.attrs.get("extra_kotlinc_arguments").cloned();
+                let test_kotlin = kotlin(test)?;
+                if test_kotlin
+                    && kotlinc(test).is_some_and(|f| f != serde_json::json!([]))
+                    && kotlinc(test) != kotlinc(r)
+                {
+                    return Err(format!("{t}: extra_kotlinc_arguments differ from those of {label}. Port them manually"));
+                }
+                // The library stays without Kotlin when only its test needs it.
+                let stdlib = (test_kotlin && !own_kotlin).then(|| {
+                    let version = opt.kotlin.as_deref().unwrap_or(KOTLIN);
+                    quote(&format!("org.jetbrains.kotlin:kotlin-stdlib:{version}"))
+                });
+                body.push_str(&deps.block(test, true, processors, stdlib)?);
                 if strings(test, "jvm_flags")?.iter().any(|f| f.contains("$(")) {
                     return Err(format!(
                         "{t}: jvm_flags name files of the build. Port them manually"
                     ));
                 }
-                let flags: Vec<_> = strings(test, "jvm_flags")?
-                    .into_iter()
-                    .flat_map(str::split_whitespace)
-                    .map(quote)
+                let flags: Vec<_> = words(&strings(test, "jvm_flags")?)?
+                    .iter()
+                    .map(|f| quote(f))
                     .collect();
                 let mut settings = String::new();
                 if !flags.is_empty() {
                     settings.push_str(&format!("jvmArguments [{}]\n", flags.join(", ")));
                 }
-                // Bazel starts this one class. Without it, or with a suite from elsewhere, all classes in the sources count.
-                let class = test.attrs.get("test_class").and_then(Value::as_str);
-                if let Some(class) = class.filter(|c| {
-                    let file = format!("/{}", c.replace('.', "/"));
-                    sources.iter().any(|f| {
-                        f.replace(':', "/")
-                            .rsplit_once('.')
-                            .is_some_and(|(f, _)| f.ends_with(&file))
-                    })
-                }) {
-                    settings.push_str(&format!("includeTests [{}]\n", quote(class)));
+                if !g.buck() {
+                    let class = started(root, g, t, test)?;
+                    settings.push_str(&format!("includeTests [{}]\n", quote(&class)));
                 }
                 if !settings.is_empty() {
                     body.push_str(&format!("testing {{ unit {{\n{settings}}} }}\n"));
                 }
             }
-            options.sort();
-            options.dedup();
             if !options.is_empty() {
                 let list: Vec<_> = options
                     .iter()
@@ -946,7 +1137,7 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
             return Err(format!("unused --maven mapping {name}"));
         }
     }
-    let kotlin = opt.kotlin.as_deref().unwrap_or("2.3.0");
+    let kotlin = opt.kotlin.as_deref().unwrap_or(KOTLIN);
     if opt.kotlin.is_none()
         && result
             .sources
@@ -955,6 +1146,7 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
     {
         result.notes.insert(format!("Kotlin {kotlin} is assumed. The toolchain of the original sets its own version and Java level. Set --kotlin and --java to match it"));
     }
+    deps.pins.check()?;
     let project = format!(
         "project {{\nname {}\n{}tools {{ kotlin {} }}\n}}\n",
         quote(&module(&opt.target)?.replace('/', "-")),

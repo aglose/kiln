@@ -205,12 +205,31 @@ pub fn run(args: &[String], out: &Out) -> Res {
         .map(|d| destination(&root, d))
         .transpose()?;
     let graph = query::read(&opt, &root)?;
-    let level = match opt.java {
-        None if opt.tool == "bazel" => query::java_level(&opt)?,
-        _ => None,
+    let (graph, level) = if opt.tool == "bazel" {
+        let javac = query::javac(&query::actions(&opt)?)?;
+        let level = query::level(&javac, &opt.target);
+        (graph.with_javac(javac), level)
+    } else {
+        (graph, None)
     };
-    let plan = convert::plan(&root, &graph, &opt, level)?;
+    let mut plan = convert::plan(&root, &graph, &opt, level)?;
     let libraries = dest.as_ref().map(|d| publish(d, &plan, out)).transpose()?;
+    for (key, what) in [
+        (
+            "differentVersion",
+            "has another version than in the original",
+        ),
+        (
+            "differentChecksum",
+            "has another checksum than the file of the original. Check where it comes from",
+        ),
+        ("added", "is not in the original graph"),
+    ] {
+        for name in libraries.iter().flat_map(|l| l[key].as_array()).flatten() {
+            plan.notes
+                .insert(format!("{} {what}", name.as_str().unwrap_or_default()));
+        }
+    }
     let mut advice = vec!["Snapshot only. Compare the toolchain, dependencies, artifacts and tests with the original build before switching CI."];
     if plan
         .sources

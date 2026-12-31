@@ -1,0 +1,126 @@
+[
+ {
+  "target": "//javatests/com/google/copybara:CheckoutFileSystemTest_checkout_file_system_test",
+  "bazel": {
+   "tests": 6,
+   "failed": 0
+  },
+  "port": {
+   "passed": 6,
+   "failed": 0,
+   "skipped": 0
+  }
+ },
+ {
+  "target": "//javatests/com/google/copybara/config:MapConfigFileTest_all_tests",
+  "bazel": {
+   "tests": 3,
+   "failed": 0
+  },
+  "port": {
+   "passed": 3,
+   "failed": 0,
+   "skipped": 0
+  }
+ },
+ {
+  "target": "//javatests/com/google/copybara/git:GerritDestinationTest_all_tests",
+  "bazel": {
+   "tests": 69,
+   "failed": 0
+  },
+  "port": "//java/com/google/copybara/git:git: //javatests/com/google/copybara/git:GerritDestinationTest_all_tests: unsupported java_test attribute env. Port its behavior manually"
+ },
+ {
+  "target": "//javatests/com/google/copybara/git:GitHubPostSubmitApprovalsProviderTest_all_tests",
+  "bazel": {
+   "tests": 8,
+   "failed": 0
+  },
+  "port": "//java/com/google/copybara/git:git: //javatests/com/google/copybara/git:GitHubPostSubmitApprovalsProviderTest_all_tests: unsupported java_test attribute env. Port its behavior manually"
+ },
+ {
+  "target": "//javatests/com/google/copybara/git:GitMirrorTest_all_tests",
+  "bazel": {
+   "tests": 44,
+   "failed": 0
+  },
+  "port": "//java/com/google/copybara/git:git: //javatests/com/google/copybara/git:GitMirrorTest_all_tests: unsupported java_test attribute env. Port its behavior manually"
+ },
+ {
+  "target": "//javatests/com/google/copybara/git:github/api/GitHubApiTransportImplTest_all_tests",
+  "bazel": {
+   "tests": 10,
+   "failed": 0
+  },
+  "port": "//java/com/google/copybara/git:git: //javatests/com/google/copybara/git:github/api/GitHubApiTransportImplTest_all_tests: unsupported java_test attribute env. Port its behavior manually"
+ },
+ {
+  "target": "//javatests/com/google/copybara/git/gitlab/api/entities:PaginatedPageListTest_all_tests",
+  "bazel": {
+   "tests": 7,
+   "failed": 0
+  },
+  "port": "//java/com/google/copybara/git/gitlab/api/entities:entities: //javatests/com/google/copybara/git/gitlab/api/entities:PaginatedPageListTest_all_tests: unsupported java_test attribute env. Port its behavior manually"
+ },
+ {
+  "target": "//javatests/com/google/copybara/http/auth:RedirectLoggingInterceptorTest_all_tests",
+  "bazel": {
+   "tests": 8,
+   "failed": 0
+  },
+  "port": {
+   "passed": 8,
+   "failed": 0,
+   "skipped": 0
+  }
+ },
+ {
+  "target": "//javatests/com/google/copybara/kotlin:DummyKotlinJavaTest_all_tests",
+  "bazel": {
+   "tests": 1,
+   "failed": 0
+  },
+  "port": {
+   "passed": 1,
+   "failed": 0,
+   "skipped": 0
+  }
+ },
+ {
+  "target": "//javatests/com/google/copybara/profiler:ConsoleProfilerListenerTest_all_tests",
+  "bazel": {
+   "tests": 1,
+   "failed": 0
+  },
+  "port": {
+   "passed": 1,
+   "failed": 0,
+   "skipped": 0
+  }
+ },
+ {
+  "target": "//javatests/com/google/copybara/rust:RustModuleTest_all_tests",
+  "bazel": {
+   "tests": 14,
+   "failed": 0
+  },
+  "port": {
+   "passed": 14,
+   "failed": 0,
+   "skipped": 0
+  }
+ },
+ {
+  "target": "//javatests/com/google/copybara/transform:SequenceTest_all_tests",
+  "bazel": {
+   "tests": 19,
+   "failed": 0
+  },
+  "port": {
+   "passed": 19,
+   "failed": 0,
+   "skipped": 0
+  }
+ }
+]
