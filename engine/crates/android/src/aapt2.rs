@@ -2,6 +2,8 @@
 //! Resource files are compiled one by one, so that an edit costs one file, and the app is linked from the compiled
 //! files in overlay order: what comes later replaces what came before.
 
+mod values;
+
 use crate::error::{At, Error, Result};
 use crate::zip::Archive;
 use crate::{own_pipes_only, packaging, par_map, temp_beside};
@@ -196,6 +198,22 @@ impl Aapt2 {
     }
 
     fn compile_resource(&self, file: &ResFile, out_dir: &Path, crunch: bool, pseudo: bool, name: Option<String>) -> Result<(PathBuf, Vec<String>)> {
+        if let Some(xml) = values::adjusted(file)? {
+            let scratch = Scratch::new(out_dir)?;
+            return self.compile_values(file, &xml, &scratch.0, out_dir, pseudo, name);
+        }
+        self.compile_input(file, out_dir, crunch, pseudo, name)
+    }
+
+    fn compile_values(&self, file: &ResFile, xml: &str, scratch: &Path, out_dir: &Path, pseudo: bool, name: Option<String>) -> Result<(PathBuf, Vec<String>)> {
+        let dir = scratch.join(&file.folder);
+        std::fs::create_dir_all(&dir).at(&dir)?;
+        let input = ResFile { path: dir.join(&file.name), ..file.clone() };
+        std::fs::write(&input.path, xml).at(&input.path)?;
+        self.compile_input(&input, out_dir, true, pseudo, Some(name.unwrap_or(text(&file.path)?)))
+    }
+
+    fn compile_input(&self, file: &ResFile, out_dir: &Path, crunch: bool, pseudo: bool, name: Option<String>) -> Result<(PathBuf, Vec<String>)> {
         let mut args = Vec::with_capacity(10);
         if pseudo { args.extend(PSEUDO.map(String::from)); }
         if !crunch && file.name.ends_with(".png") && !file.name.ends_with(".9.png") {
@@ -245,11 +263,33 @@ impl Aapt2 {
 
     /// Use the consuming application's pseudo-locales for library resources as well.
     pub fn compile_aar_resources(&self, res: &Path, out: &Path, pseudo: bool) -> Result<Vec<String>> {
-        list_res(res)?; // names the file when a name is not valid, which aapt2 does not always do
+        let files = list_res(res)?; // names the file when a name is not valid, which aapt2 does not always do
         let temp = temp_beside(out);
         let mut args = vec!["--legacy".into(), "--dir".into(), text(res)?, "-o".into(), text(&temp)?];
         if pseudo { args.extend(PSEUDO.map(String::from)); }
         let warnings = self.run("c", &args)?;
+        // Keep the single --dir invocation and its source paths. Only an AAR
+        // with affected values needs replacement flats. Copy all other entries
+        // with their original packed bytes, without editing the unpacked AAR.
+        let mut changes = Vec::new();
+        for file in &files {
+            if let Some(xml) = values::adjusted(file)? {
+                changes.push((file, xml));
+            }
+        }
+        if !changes.is_empty() {
+            use crate::apk::{self, Source};
+            let scratch = Scratch::new(out.parent().unwrap())?;
+            let mut entries = apk::linked_resources(&temp)?;
+            for (file, xml) in changes {
+                let (flat, _) = self.compile_values(file, &xml, &scratch.0, &scratch.0, pseudo, None)?;
+                let name = file.flat_name();
+                let entry = entries.iter_mut().find(|e| e.name == name)
+                    .ok_or_else(|| Error::at(&file.path, format!("aapt2 omitted {name}")))?;
+                entry.source = Source::File(flat);
+            }
+            apk::write(&temp, entries, &apk::Options { signer: None, min_sdk: 24, level: apk::DEBUG_LEVEL, threads: 1, state: None })?;
+        }
         std::fs::rename(&temp, out).at(out)?;
         Ok(warnings)
     }
@@ -316,6 +356,22 @@ impl Aapt2 {
         }
         std::fs::rename(&out, l.out).at(l.out)?;
         Ok(Linked { warnings })
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(parent: &Path) -> Result<Self> {
+        let path = temp_beside(&parent.join("values"));
+        std::fs::create_dir(&path).at(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
