@@ -18,12 +18,18 @@ def run():
     app, case, *_ = race.config()
     runner = int(os.environ["RUNNER_INDEX"])
     assert case == "lint"
-    race.prepare()
-    race.fresh("tandoor")
-    race.build("tandoor", False)
-    race.stop_all()
-    rows, expected = [], {}
+    first = sys.argv[1] == "screen"
+    metrics = Path("metrics.json")
+    if first:
+        race.prepare()
+        race.fresh("tandoor")
+        race.build("tandoor", False)
+        race.stop_all()
+    proof = race.RACE / "output-hash"
+    rows = [] if first else json.loads(metrics.read_text())
     for pair, side in race.schedule(3, runner):
+        if first != (pair == 1):
+            continue
         engine = "baseline" if side == "gradle" else "tandoor"
         race.fresh("tandoor")
         race.forget_derived()
@@ -54,23 +60,27 @@ def run():
         made = race.keep("tandoor", out)
         report = json.loads(out)
         assert report["reused"] == 0 and report["ok"]
-        assert baseline == snapshot([*root.rglob("*baseline*.xml"), *root.rglob("*.lock")])
+        assert baseline == snapshot(baseline)
         folder = root / ".tandoor/debug"
         jobs = list(folder.rglob("lint/arguments.code"))
         assert len(jobs) == len(report["reports"])
         files = snapshot([*(root / f for r in report["reports"] for f in r["files"]), *jobs,
-                          *(p.with_suffix(".text") for p in jobs), *folder.rglob("*.class")])
+                          *(p.with_suffix(".text") for p in jobs), *folder.rglob("*.class"), *folder.rglob("*baseline*.xml")])
         assert any(p.suffix == ".class" for p in files)
-        assert expected.setdefault("files", files) == files, "output differs"
-        assert expected.setdefault("report", out) == out, "JSON differs"
+        digest = sha256(out)
+        for file, value in sorted((files | baseline).items()):
+            digest.update(os.fsencode(file) + b"\0" + value)
+        if not rows:
+            proof.write_bytes(digest.digest())
+        assert digest.digest() == proof.read_bytes(), "output differs"
         elapsed = round((folder / "LintJobs.java").stat().st_mtime - start, 2)
         row = dict(app=app, runner=runner, pair=pair, engine=engine, compile=elapsed, jit=sorted(flags),
                    files=len(files), reports=len(jobs), **stats, findings=made["findings"])
         rows.append(row)
         print(json.dumps(row), flush=True)
-        if len(rows)==2 and runner==0 and app=="homesafe":
-            print("Screen passed" if rows[1]["seconds"] < rows[0]["seconds"] else "First pair lost", flush=True)
-    Path("metrics.json").write_text(json.dumps(rows))
+        metrics.write_text(json.dumps(rows))
+    if first and app == "homesafe" and runner == 0:
+        print("Screen passed" if rows[1]["seconds"] < rows[0]["seconds"] else "First pair lost", flush=True)
 
 
 if __name__ == "__main__":

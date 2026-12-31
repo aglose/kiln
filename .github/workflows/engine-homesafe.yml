@@ -258,8 +258,10 @@ jobs:
             cp "$CARGO_TARGET_DIR/release/tandoor" "$RUNNER_TEMP/engine/$name"
           done
           ! cmp -s "$RUNNER_TEMP/engine/baseline" "$RUNNER_TEMP/engine/tandoor"
-      - name: Compare clean lint
-        run: python3 -Bu harness/engine/tests/lint_pairs.py
+      - name: Compare clean lint first pair
+        run: python3 -Bu harness/engine/tests/lint_pairs.py screen
+      - name: Compare clean lint pairs two and three
+        run: python3 -Bu harness/engine/tests/lint_pairs.py confirm
       - uses: actions/upload-artifact@v7
         with:
           name: lint-tune-${{ matrix.plan }}
