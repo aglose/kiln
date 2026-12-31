@@ -279,9 +279,12 @@ impl Engine {
             Ok(())
         })
     }
+    pub(crate) fn shared_path(&self, kind: &str, key: &str) -> PathBuf {
+        self.store.dir.join(kind).join(hash([&self.maker, key]))
+    }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
-        let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
+        let to = self.shared_path(kind, key); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
         cell.get_or_init(|| {
             if to.is_dir() { return Ok(to.clone()); }
             let new = self.store.dir.join("new"); let tmp = new.join(unique()); fs::create_dir_all(&new).map_err(err(&new))?; fs::create_dir(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
