@@ -35,3 +35,30 @@ the same four-module workload on older and newer binaries. It times
 `tandoor build --locked --offline --json`, discards one warmup edit and reports
 the median of seven private body edits. Worker RSS samples are taken after
 each build and can miss transient peaks.
+
+## Declarations before classes
+
+A module whose only Kotlin is the accessors that Tandoor generated for its
+Compose resources also has an `abi.jar`. All Kotlin consumers use it, also those
+with Compose, Metro or serialization. Its own tests use the classes.
+
+In a first `--once` build with at least four threads this JAR comes before the
+classes. Tandoor compiles a copy of the accessors in which the value of each
+`by lazy` property is `null`, and makes the JAR from that. The consumers start,
+and the real accessors compile beside them. The step `declarations check` then
+makes the JAR again from the real classes. Both must have the same bytes.
+
+If they differ, or if the copy does not compile, the real JAR takes its place
+and all consumers that saw the other one are compiled again. If a consumer fails
+before the check, Tandoor finishes the check first, so an error is only reported
+if the declarations were right. Java, KSP, kapt, dexing, shrinking, tests and
+packaging always wait for the real classes. A server, a tree that was built
+before, fewer threads and assembling several device tests together use the usual
+order, with the same JAR.
+
+Other modules keep the usual order. Kotlin 2.5.0 has `-Xheader-mode`, but it
+leaves out private members. That changes the metadata of a class with a private
+constructor property, and what Compose thinks of its stability. The serialization
+plugin fails with it. `python3 engine/tests/early_declarations.py` covers clean
+builds in both orders, wrong and broken declarations, an error in a consumer, and
+edits.
