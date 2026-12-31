@@ -11,6 +11,7 @@ on:
       cases: { description: "all, or a list of debug,optimized,bundle,lint,stability. Only HomeSafe has stability", type: string, default: all }
       kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune], default: both }
       tandoor: { description: Commit or branch of the Tandoor engine, type: string, default: main }
+      caches: { description: "job: both states of the cache, or only builds with the usual one", type: choice, options: [both, usual], default: both }
       runners: { description: How many runners for each case, type: choice, options: ['1', '2', '3', '4'], default: '2' }
       parallel: { description: How many jobs of each kind at once, type: string, default: '4' }
       settings: { description: "tune: names from GRADLE in clean_race.py, with ; between them. Empty for all", type: string, default: "" }
@@ -149,16 +150,20 @@ jobs:
       - *prepare
       # Two pairs without a cache and two with it. Who starts changes with every pair and every runner.
       - uses: ./harness/.github/actions/clean-race-arm
+        if: inputs.caches == 'both'
         with: { tool: "${{ matrix.first }}", pair: 1, cache: none }
       - uses: ./harness/.github/actions/clean-race-arm
+        if: inputs.caches == 'both'
         with: { tool: "${{ matrix.second }}", pair: 1, cache: none }
       - uses: ./harness/.github/actions/clean-race-arm
         with: { tool: "${{ matrix.first }}", pair: 1, cache: usual }
       - uses: ./harness/.github/actions/clean-race-arm
         with: { tool: "${{ matrix.second }}", pair: 1, cache: usual }
       - uses: ./harness/.github/actions/clean-race-arm
+        if: inputs.caches == 'both'
         with: { tool: "${{ matrix.second }}", pair: 2, cache: none }
       - uses: ./harness/.github/actions/clean-race-arm
+        if: inputs.caches == 'both'
         with: { tool: "${{ matrix.first }}", pair: 2, cache: none }
       - uses: ./harness/.github/actions/clean-race-arm
         with: { tool: "${{ matrix.second }}", pair: 2, cache: usual }
@@ -189,5 +194,6 @@ jobs:
           started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
           gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f "ref=$REF" -f per_page=100 -f sort=created_at \
             --jq '.actions_caches[] | [.id, .key, .created_at, .size_in_bytes] | @tsv' > caches.tsv
-          python3 -B harness/engine/tests/clean_race.py caches caches.tsv "$started" "$([[ "$REF" == "$MAIN" ]] && echo main || echo branch)" |
+          filled=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | startswith("Fill the caches")) | .completed_at] | max // ""')
+          python3 -B harness/engine/tests/clean_race.py caches caches.tsv "$started" "$([[ "$REF" == "$MAIN" ]] && echo main || echo branch)" "$filled" |
             while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done

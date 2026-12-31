@@ -11,7 +11,7 @@ steps `begin`, those that restore a cache, and `finish`, because actions restore
     clean_race.py begin|finish TOOL PAIR CACHE   kind "job", one build
     clean_race.py seed                       fill both caches with what CASES of APP need
     clean_race.py report FOLDER              tables from the metrics of all jobs
-    clean_race.py caches LIST SINCE BRANCH   which caches this run made, to delete them
+    clean_race.py caches LIST SINCE BRANCH FILLED  which caches this run made, to delete them
 
 Only fixed labels, numbers, hashes, and names of steps and tasks of the two public apps leave the runner.
 """
@@ -729,14 +729,11 @@ def begin(tool, pair, cache):
     (RACE / "begin.json").write_text(json.dumps([tool, pair, cache, time.time()]))
 
 
-def conversions():
-    return {p.name: p for p in (STORE / "dex").glob("*")}
-
-
-def key_inputs(app):
-    sdk = Path(os.environ["ANDROID_HOME"])
-    return {"lock": next(APP.glob("tandoor.lock")), "engine": Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor",
-            **{p.parent.name: p for p in (sdk / "platforms").glob("android-3[67]*/android.jar")}}
+def from_libraries(tool, home, store):
+    """What a cache of this tool is for, by folder. A build that adds to it did not find it there."""
+    if tool == "gradle":
+        return {"files": {p.name for p in (home / "caches/modules-2/files-2.1").glob("*/*/*/*")}}
+    return {folder: {p.name for p in (store / folder).glob("*")} for folder in ("files", "dex")}
 
 
 def finish(tool, pair, cache):
@@ -758,16 +755,17 @@ def finish(tool, pair, cache):
         commit, digest = (HERE / "ci_actions.pin").read_text().strip().split(":")
         run(HERE, dict(os.environ), [sys.executable, HERE.parent / "install_prebuilt.py", commit, "--sha256", digest, "--to", RACE / "tool/tandoor"], "engine")
         mark("engine")
-    kept = conversions() if tool == "tandoor" else {}
+    paused = time.time()
+    kept = from_libraries(tool, gradle_home(), STORE)
+    start += time.time() - paused
     output, stats = build(tool, False)
     mark("build")
     total = time.time() - start
     stop_all()
-    if tool == "tandoor":
-        # Says whether the cache did what it is for: libraries that it brought and those converted all the same.
-        now = conversions()
-        stats["libraries"] = dict(restored=len(kept), new=len(now.keys() - kept.keys()))
-        print("Key inputs:", {n: sha256(f.read_bytes()).hexdigest()[:12] for n, f in key_inputs(app).items()}, sorted(kept)[:3], sorted(now.keys() - kept.keys())[:3])
+    now = from_libraries(tool, gradle_home(), STORE)
+    stats["cached"] = {folder: dict(restored=len(kept[folder]), new=len(now[folder] - kept[folder])) for folder in now}
+    if (tool, cache) == ("tandoor", "usual") and any(n["new"] for n in stats["cached"].values()):
+        raise Failed(f"the cache lacked something: {stats['cached']}")
     made = keep(tool, output)
     stats.update(seconds=round(total, 3), parts={k: round(v, 1) for k, v in marks})
     file = RACE / "rows.json"
@@ -783,6 +781,16 @@ def finish(tool, pair, cache):
     write(rows, "job")
 
 
+def gather(store, kept):
+    """Adds what the store has from libraries. The same name is the same content, whatever case it is from."""
+    for folder in LIBRARIES:
+        for entry in (store / folder).glob("*"):
+            to = kept / folder / entry.name
+            if not to.exists():
+                to.parent.mkdir(parents=True, exist_ok=True)
+                entry.rename(to)
+
+
 def seed():
     """Both caches as the default branch would leave them after all cases of one app. Gradle's holds downloads and what it derives
     from libraries, so Tandoor's does too. Neither has anything made from the app's own modules."""
@@ -795,12 +803,7 @@ def seed():
             print("Filling the cache of", tool, "with", case, flush=True)
             build(tool, False)
             stop_all()
-        # The same name is the same content, whatever case it is from.
-        for folder in LIBRARIES:
-            if (STORE / folder).is_dir():
-                (kept / folder).mkdir(parents=True, exist_ok=True)
-                subprocess.run(["cp", "-Rn", STORE / folder / ".", kept / folder], check=True)
-        print("Key inputs:", {n: sha256(f.read_bytes()).hexdigest()[:12] for n, f in key_inputs(os.environ["APP"]).items()}, sorted(p.name for p in (kept / "dex").glob("*"))[:3])
+        gather(STORE, kept)
         print("Left out:", *sorted(p.name for p in STORE.iterdir() if p.name not in LIBRARIES))
         wipe(RACE)
     RACE.mkdir()
@@ -925,12 +928,13 @@ def report(folder):
     print("\n".join(head + tuning(metrics) + summary(metrics) + profiles(metrics) + details(metrics)))
 
 
-def own_caches(rows, started, run, on_main):
-    """What this run saved. On the default branch other workflows save entries of setup-gradle under the same names, so there those stay."""
+def own_caches(rows, started, run, on_main, filled):
+    """What this run saved. The names of setup-gradle's entries do not say whose they are, but they are from before `filled`, when the
+    jobs that save ended. On the default branch other workflows save such entries too, so there they stay."""
     found = []
     for id, key, created, size in rows:
         sure = key.startswith("clean-race-") and key.endswith("-" + run)
-        if created >= started and (sure or not on_main and key.startswith("gradle-")):
+        if created >= started and (sure or not on_main and key.startswith("gradle-") and created <= filled):
             print(key, int(size) // 10**6, "MB", file=sys.stderr)
             found.append(id)
     return found
@@ -956,7 +960,7 @@ def main(args):
         probe(args[1])
     elif args[0] == "caches":
         rows = [line.split("\t") for line in Path(args[1]).read_text().splitlines()]
-        print("\n".join(own_caches(rows, args[2], os.environ["GITHUB_RUN_ID"], args[3] != "branch")))
+        print("\n".join(own_caches(rows, args[2], os.environ["GITHUB_RUN_ID"], args[3] != "branch", args[4])))
     elif args[0] == "report":
         report(args[1])
     elif os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":

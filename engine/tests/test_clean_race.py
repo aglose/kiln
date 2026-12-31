@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -85,8 +86,23 @@ class CleanRace(unittest.TestCase):
         rows = [("1", "clean-race-homesafe-77", "2026-02", "1"), ("2", "clean-race-homesafe-76", "2026-02", "1"), ("3", "gradle-deps", "2026-02", "1"),
                 ("4", "gradle-deps", "2026-01", "1"), ("5", "tandoor-store", "2026-02", "1")]
         with patch("sys.stderr"):
-            self.assertEqual(race.own_caches(rows, "2026-02", "77", True), ["1"])
-            self.assertEqual(race.own_caches(rows, "2026-02", "77", False), ["1", "3"])
+            self.assertEqual(race.own_caches(rows, "2026-02", "77", True, "2026-03"), ["1"])
+            self.assertEqual(race.own_caches(rows, "2026-02", "77", False, "2026-03"), ["1", "3"])
+            # Another race on this branch filled its caches while this one was still at work.
+            later = [*rows, ("6", "gradle-home", "2026-04", "1"), ("7", "clean-race-app-78", "2026-04", "1")]
+            self.assertEqual(race.own_caches(later, "2026-02", "77", False, "2026-03"), ["1", "3"])
+
+    def test_a_filled_store_has_the_layout_of_a_store(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for case in ("a", "b"):
+                for entry in (f"files/{case}", "files/both", f"dex/{case}", f"actions/{case}", f"seeds/{case}"):
+                    (root / case / entry).mkdir(parents=True)
+                    (root / case / entry / "it").write_text(entry)
+                race.gather(root / case, root / "kept")
+            found = {p.relative_to(root / "kept").as_posix() for p in (root / "kept").rglob("it")}
+            self.assertEqual(found, {"files/a/it", "files/b/it", "files/both/it", "dex/a/it", "dex/b/it"})
+            self.assertEqual(race.from_libraries("tandoor", None, root / "kept"), {"files": {"a", "b", "both"}, "dex": {"a", "b"}})
 
     def test_workflow_runs_two_pairs_of_each_cache_and_has_no_secrets(self):
         text = (ROOT / ".github/workflows/engine-clean-race.yml").read_text()
