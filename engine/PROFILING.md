@@ -27,11 +27,35 @@ Use the same setup and append `--metro` to the profiler command for a longer war
 
 The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
 
+### Local Metro measurements
+
+One paired run compared `514e75d` with the verified Metro implementation on the pinned checkout. Both release binaries used the same strict import, signing identity, three threads, 6 GiB heap and disabled action cache on a shared 24 GiB Mac. Each had a dedicated server and fresh outputs. The numbers below are warm CLI wall times in seconds. Other jobs ran on the host. Treat these as a trace of the compiler decisions. Repeat on an idle machine for a speed estimate.
+
+| Edit | Main | Branch | Undo on main | Undo on branch |
+|---|---:|---:|---:|---:|
+| App body | 34.28 | 16.54 | 17.39 | 4.17 |
+| Second app body | 17.70 | 16.72 | 13.04 | 3.68 |
+| DuckChat | 17.17 | 13.05 | 16.86 | 9.03 |
+| Common utilities | 12.44 | 9.45 | 12.89 | 1.24 |
+| App warning | 45.57 | 54.66 | 32.08 | 51.57 |
+| App alias | 12.86 | 35.53 | 8.44 | 0.97 |
+| DuckChat wildcard | 10.65 | 8.35 | 13.22 | 7.31 |
+
+The seven edits totaled 150.67 s on main and 154.31 s on the branch. Their undos totaled 113.92 s and 77.98 s. Initial builds took 206.09 s and 295.80 s with different shared-store work. Both unchanged builds ran zero steps. All edited and restored APKs matched across binaries.
+
+The combined edit is separate from those totals. It reused work from earlier edits. It took 94.50 s on main and 40.76 s on the branch, which restored 58 KSP outputs. The combined signed APK matched an independent offline clean build byte for byte. A separate check of the saved lookup records found identical hashes in all 1,776 source rows across the three edited modules after normalizing output paths.
+
+The next targets are visible in the lookup records and the step reasons.
+
+- **App alias and warning.** Both retried after lookup verification. The alias kept the imported constructor, but changed probes in the package, `DividerAdapter` and `RecyclerView.Adapter`. The warning edit removed a `lowercase` probe in `RealAutoCompleteScorer`, while an unrelated `Uri.toString` lookup was already present. Check these receiver scopes and the shared graph reads before accepting such edits incrementally.
+- **Common utilities.** The first edit ran 60 KSP steps. Undo restored all 60 on the branch, up from one. A first-time edit still needs evidence about the project's processors before any work can be skipped.
+- **DuckChat.** Both the body and wildcard edit triggered the generated-delegate fallback. Kotlin needs to emit the same method order for local interfaces loaded from source and from class files before narrowing that compilation.
+
 ## What the numbers mean
 
 - **Initial** uses fresh project outputs. **Unchanged** must run zero steps and return the identical signed APK. Both use the same dedicated Tandoor server as the edits.
 - **Edit** changes one explicitly typed function body in `DividerAdapter`, `PdfPageContextResolver` or `ActivePlugin`. Its module must recompile and the APK must change. **Undo** restores the original bytes and must reproduce the initial APK before another file changes.
-- **Clean** repeats each edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
+- **Clean** repeats each default edit or the combined Metro edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
 - **seconds** measures the CLI call, excluding import, server startup and APK hashing. **peak_rss_kib** samples the Tandoor server and its descendants, including the compiler JVM, via `ps` every 250 ms. Sampling can miss short spikes and shared pages can be counted more than once. This is process memory, not live Java heap usage.
 - **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Tandoor. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. The `delegation_fallback` field marks full compilation for generated delegates. The app edit fails if its three external delegates force that fallback. Kotlin timings include other compiler work alongside Metro. Parallel step durations can overlap.
 
