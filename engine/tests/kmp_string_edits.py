@@ -206,3 +206,6 @@ if __name__ == "__main__":
             check(root)
         finally:
             subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+    from kmp_restart import android_restart
+    with TemporaryDirectory(prefix="tandoor-kmp-restart-") as tmp:
+        android_restart(Path(tmp).resolve())

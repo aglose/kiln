@@ -198,9 +198,7 @@ jobs:
       - name: Verify shared Compose methods and clean JARs and AARs across thread budgets
         run: python3 -u engine/tests/kmp_shared.py --check-backend
       - name: Check isolated shared Kotlin edits, diagnostics and clean output parity
-        run: |
-          python3 -u engine/tests/kmp_string_edits.py
-          python3 -u engine/tests/kmp_restart.py
+        run: python3 -u engine/tests/kmp_string_edits.py
       - name: Verify Metro application undo, redo and changed dependencies against clean APKs
         run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
       - name: Verify Metro and BuildConfig in instrumentation APKs against a clean rebuild
