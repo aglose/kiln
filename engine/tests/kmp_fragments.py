@@ -1,4 +1,5 @@
 """Compare common JVM source IC with a fresh signed Android build after every edit."""
+from difflib import unified_diff
 import hashlib
 import os
 from pathlib import Path
@@ -143,13 +144,22 @@ inline fun label(f: (String) -> String) = f("initial")
         print(label, step["why"], result[0], flush=True)
         assert not diff, (label, diff[:20])
         assert result[0] == expected[0], (label, "signed APK differs")
-        assert result[2] == expected[2], (label, result[2], expected[2])
+        if initial:
+            assert result[:2] == cold[:2], "cold APK or shared classes differ"
+        if result[2] != expected[2]:
+            def lines(warnings):
+                return [line for w in warnings for line in w["message"].splitlines()]
+            difference = list(unified_diff(lines(expected[2]), lines(result[2]), lineterm=""))
+            raise AssertionError((label, len(expected[2]), len(result[2]), difference[:40]))
         previous_warnings = expected[2]
         assert sum("use runLabel" in n["message"] for n in result[2]) == warnings, (label, result[2])
         if whole:
             assert "KMP fragment metadata changes" not in step["why"], (label, step)
         return step
 
+    # Use equally primed external dex on both sides even if this fixture
+    # runs alone. Validate the signed APK and classes from that cold build.
+    _, cold = build(clean=True, initial=True, ok=True)
     compare("initial", whole=True, initial=True)
     # KT-89707 concerns duplicate source reporting. Change one common file
     # and require exactly one Kotlin step for it, with a clean result.
