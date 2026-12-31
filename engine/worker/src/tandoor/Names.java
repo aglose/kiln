@@ -332,7 +332,7 @@ final class Names implements CompilerLookupTracker {
         return false;
     }
 
-    private static void write(Path to, Map<String, long[]> all) throws IOException {
+    static void write(Path to, Map<String, long[]> all) throws IOException {
         var tmp = to.resolveSibling(to.getFileName() + ".new"); Files.createDirectories(to.getParent());
         try (var o = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 1 << 16))) {
             for (var e : all.entrySet()) { o.writeUTF(e.getKey()); o.writeInt(e.getValue() == UNKNOWN ? -1 : e.getValue().length); for (long x : e.getValue()) o.writeLong(x); }

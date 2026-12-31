@@ -373,6 +373,7 @@ pub fn generate(
     let prefix = if multiplatform { "CommonMain" } else { "Main" };
     let vis = if public { "public" } else { "internal" };
     let dir = format!("composeResources/{package}/");
+    let literal = std::env::var_os("TEST_LITERAL").is_some();
     let mut entries = prepare(src, &dest.join("resources").join(&dir), set)?;
     let common = dest.join("common");
     let header = format!("@file:OptIn(org.jetbrains.compose.resources.InternalResourceApi::class)\npackage {package}\n\nimport org.jetbrains.compose.resources.*\n\n");
@@ -418,6 +419,13 @@ pub fn generate(
                 };
                 code.push_str(&format!("\n@delegate:ResourceContentHash({hash})\n{vis} val {class_name}.{field}.`{name}`: {ty} by lazy {{\n  {ty}(\"{kind}:{name}\", {key}setOf(\n"));
                 for item in ordered {
+                    if literal {
+                        code.push_str(&format!(
+                            "    ResourceItem(setOf({}), \"{dir}{}\", {}, {}),\n",
+                            item.qualifiers, item.path, item.offset, item.size
+                        ));
+                        continue;
+                    }
                     code.push_str(&format!(
                         "    ResourceItem(setOf({}), MD + \"{}\", {}, {}),\n",
                         item.qualifiers, item.path, item.offset, item.size

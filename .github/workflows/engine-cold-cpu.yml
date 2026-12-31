@@ -1,6 +1,6 @@
-name: Cold compiler CPU screen
+name: Generated Compose compilation
 on:
-  push: { branches: [bench/cold-compiler-cpu] }
+  push: { branches: [bench/cold-compose-shards] }
 permissions: { contents: read }
 jobs:
   samples:
@@ -8,7 +8,7 @@ jobs:
     timeout-minutes: 65
     env:
       APP: homesafe
-      CASE: stability
+      CASE: debug
       RUNNER_INDEX: 0
       GRADLE_USER_HOME: /home/runner/gradle-cold
     steps:

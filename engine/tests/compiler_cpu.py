@@ -21,6 +21,7 @@ def outputs(output):
     stability = race.RACE / "stability"
     results = dict(apk=sha256((race.APP / data["apk"]).read_bytes()).hexdigest(),
                    classes=digest([f for f in files if f.suffix == ".class"], root),
+                   lookups=digest([f for f in files if f.name=="names"], root),
                    metadata=digest([f for f in files if f.suffix in (".kotlin_module", ".kotlin_builtins")], root),
                    dex=digest([f for f in files if f.suffix == ".dex"], root),
                    warnings=(len(data["warnings"]), sha256(json.dumps(data["warnings"], sort_keys=True).encode()).hexdigest()),
@@ -45,11 +46,6 @@ def samples(done, threads):
             pass
 
 
-def t3(factor):
-    return " ".join(f"-XX:Tier3{name}Threshold={int(factor*n)}" for name,n in
-                    (("Invocation",200),("MinInvocation",100),("Compile",2000),("BackEdge",60000)))
-
-
 def main():
     race.prepare()
     race.fresh("tandoor")
@@ -59,30 +55,25 @@ def main():
     normal = race.environment
     rows = []
     for trial, opts in [
-        ("main", ""), ("later C1", t3(4)), ("earlier C1", t3(.25)),
-        ("fewer profiles", "-XX:TypeProfileLevel=0"),
-        ("shallow C2", "-XX:MaxInlineLevel=4"),
-        ("lighter C1", "-XX:C1MaxInlineSize=15"),
-        ("lighter profiling", "-XX:-C1ProfileInlinedCalls"),
-        ("shorter C2 queue", "-XX:Tier4LoadFeedback=1"),
-        ("longer C2 queue", "-XX:Tier4LoadFeedback=12"),
-        ("main", "")]:
-        if opts:
-            import subprocess
-            if subprocess.run(["java", *opts.split(), "-version"], capture_output=True).returncode:
-                print("unsupported", trial)
-                continue
-        race.environment = lambda tool: dict(normal(tool), TANDOOR_JAVA_OPTIONS=opts)
+        ("main",""), ("split-2","-Dtest.shards=2"), ("split-3","-Dtest.shards=3"),
+        ("two backend threads","-Dtest.parallel=true"), ("fold paths",""), ("main","")]:
+        race.environment = lambda tool: dict(normal(tool), TANDOOR_JAVA_OPTIONS=opts, **({"TEST_LITERAL":"1"} if trial=="fold paths" else {}))
         print(trial,flush=True)
         done, threads = Event(), {}
         observer = Thread(target=samples, args=(done,threads), daemon=True)
         observer.start()
         try:
             output, stats = race.clean("tandoor")
+        except race.Failed:
+            print("build failed",trial,flush=True)
+            if trial=="main":
+                raise
+            rows.append(dict(trial=trial,diff=["build failed"]))
+            continue
         finally:
             done.set()
             observer.join()
-        race.stop_all()
+            race.stop_all()
         result = outputs(output)
         seen = seen or result
         diff = [k for k in result if result[k]!=seen[k]]
@@ -90,11 +81,13 @@ def main():
         steps = json.loads(output)["steps"]
         totals = {kind: round(sum(s["seconds"] for s in steps if race.kind_of(s['step'])==kind),2) for kind in ("Kotlin","D8")}
         resources = [s['seconds'] for s in steps if s['step']==':resources kotlin']
-        row = dict(trial=trial,cpu=cpu,totals=totals,resources=resources,diff=diff,**stats)
+        probe = [p.read_text() for p in (race.APP/".tandoor").rglob("probe")
+                 if p.is_file() and p.read_text().replace("/","").isdigit()]
+        row = dict(trial=trial,probe=probe,cpu=cpu,totals=totals,resources=resources,diff=diff,**stats)
         rows.append(row)
         print(row,flush=True)
         Path("metrics.json").write_text(json.dumps(dict(cpu=race.cpu_model(),samples=rows),indent=1))
-    if any(r["diff"] for r in rows):
+    if not all(r.get("probe") for r in rows) or any(r["diff"] for r in rows):
         raise race.Failed("outputs differ")
 
 
