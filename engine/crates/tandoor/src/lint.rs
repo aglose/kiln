@@ -195,7 +195,7 @@ fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
 
 /// The reports, and how many of them are from an earlier run.
 fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<serde_json::Value>, usize)> {
-    let sdk = e.sdk_root()?;
+    let sdk = e.sdk_root_without_ndk()?;
     let version = std::env::var_os("TANDOOR_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
     // Features are part of the application even without checkDependencies.

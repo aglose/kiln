@@ -62,7 +62,7 @@ if "--bundle" in sys.argv:
     import zipfile
     (place / "mapping.txt").write_text("a -> b")
     with zipfile.ZipFile(place / "app.aab", "w") as z:
-        z.writestr("base/dex/classes.dex", b"".join(app))
+        z.writestr(zipfile.ZipInfo("base/dex/classes.dex"), b"".join(app))  # without the time, as the real one
     if "--unsigned" not in sys.argv and os.environ.get("KEY_FILE"):
         import subprocess
         java = pathlib.Path(os.environ["JAVA_HOME"]) / "bin/jarsigner"
@@ -427,6 +427,28 @@ class Engine(Runner):
             values = {"steps.pin.outputs.from": "source", "steps.saved.outputs.cache-hit": "", "github.ref": ref, "github.event_name": event,
                       "github.event.repository.default_branch": "main"}
             self.assertEqual(evaluate(condition(save), values), ref != "refs/heads/main" or event in ("push", "workflow_dispatch"), (event, ref))
+
+    def test_only_an_engine_that_knows_of_late_packages_gets_the_ndk_later(self):
+        folder = self.home / "sdk/packages"
+        folder.mkdir(parents=True)
+        folder.with_name("packages.log").write_text("the log\n")
+        (folder / "platforms;android-1").write_text("installed")
+        (folder / "ndk;1").write_text("no space")
+        old, new = self.home / "old", self.home / "new"
+        old.write_text("an engine")
+        new.write_text("an engine with TANDOOR_SDK_ARRIVING")
+
+        def packages(program, later, ok):
+            (self.home / "env").write_text("")
+            self.run_script("actions/engine/engine.py", "packages", ok=ok, PROGRAM=str(program), NDK_LATER=later, TANDOOR_SDK_ARRIVING=str(folder), GITHUB_ENV=str(self.home / "env"))
+            return (self.home / "env").read_text()
+        self.assertEqual(packages(new, "true", True), f"TANDOOR_SDK_ARRIVING={folder}\n")
+        self.assertIn("the log", self.said)
+        for program, later in ((old, "true"), (new, "false"), (new, "yes")):
+            self.assertEqual(packages(program, later, False), "")
+        (folder / "ndk;1").write_text("installed")
+        for program, later in ((old, "true"), (new, "false")):
+            self.assertEqual(packages(program, later, True), "")
 
     def test_the_program_must_start(self):
         self.run_script("actions/engine/engine.py", "ready", PROGRAM=str(self.bin / "tandoor"))
