@@ -180,10 +180,12 @@ The tuning ran in [1](https://github.com/aglose/tandoor/actions/runs/52857965131
   Gradle does by default, and keeps preview tools out of the release. HomeSafe turns that lint check off.
 
 The checks of outputs passed for every pair: classes, resources, manifests, R8's inventory and lint findings of
-HomeSafe. Two clean Tandoor builds always had the same contents. In KotlinConf two differences remain. Lint reports three
-findings with each tool, but one `UnusedResources` and one `UnusedAttribute` at other places, and
-`NotShrinkingResources` only with Gradle, while Tandoor has a second `UnusedResources`. In the optimized APK 181 entries
-besides the manifest and resource table, which agree, have other bytes, such as the baseline profile.
+HomeSafe. Two clean Tandoor builds always had the same contents. In KotlinConf each tool reported three lint findings.
+Only Gradle reported `NotShrinkingResources`, while Tandoor reported a second `UnusedResources`. The race also reported
+different locations for one `UnusedResources` and one `UnusedAttribute`. Those location differences need a fresh comparison.
+The harness added `app/androidApp` twice to SDK lint's checkout-relative paths. It now resolves them from the checkout
+and compares the message and all locations, including columns. In the optimized APK 181 entries besides the manifest
+and resource table, which agree, have other bytes, such as the baseline profile.
 
 ### Where Tandoor's time goes
 
