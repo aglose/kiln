@@ -87,7 +87,10 @@ impl Engine {
                 wait.push(n(x, "kotlin"));
                 // Kotlin publishes the ABI before indexing full classes. Keep
                 // the full dependency barrier for javac, D8 and packaging.
-                if plain && producers.contains(x.as_str()) { full.push(n(x, "javac")); }
+                // Without Java there that step makes nothing, and may itself
+                // wait for classes behind declarations.
+                let ahead = if producers.contains(x.as_str()) { plain } else { !stays && m.tests.is_none() && self.has_no_java(self.module(x)?) };
+                if ahead { full.push(n(x, "javac")); }
                 else { wait.push(n(x, "javac")); }
             }
             let mut generators = vec![];
@@ -136,8 +139,10 @@ impl Engine {
             if declares && self.early(m) {
                 p.add(self, n(a, "declarations"), wait.clone(), 1.0, 450, move || self.declare_early(m));
             }
+            // Side by side both would load and warm up the same compiler. After the first one there are threads to spare.
+            if declares && self.early(m) { wait.push(n(a, "declarations")); }
             p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || {
-                let r = if declares { self.declared_kotlin(m) } else { self.kotlin(m, plain, emit) };
+                let r = self.kotlin(m, plain, emit);
                 if r.is_err() { self.forget_lost(&n(a, "kotlin"), &self.at(a).join("kotlin"))?; }
                 r
             });

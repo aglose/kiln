@@ -816,6 +816,17 @@ impl Engine {
         true
     }
 
+    /// Whether the step `javac` has nothing to do in this module, whatever the steps before it make, and had nothing the last time.
+    pub fn has_no_java(&self, m: &Module) -> bool {
+        let f = &m.features;
+        !(m.is_synthetic() || m.is_feature() || crate::instrument::target(m).is_some() || !m.steps.is_empty()
+            || self.has_ksp(m) || self.has_kapt(m) || self.has_apt(m) || f.hilt.is_some() || f.room.is_some()
+            || f.view_binding.is_some() || self.data_binding(m).is_some() || f.aidl || f.protobuf.is_some()
+            || m.android.as_ref().is_some_and(|a| a.build_config.is_some()) || self.trigger(m).is_some())
+            && self.ver(&format!("{} javac", m.path)).is_none()
+            && !self.written(m).iter().any(|f| f.extension().is_some_and(|e| e == "java"))
+    }
+
     /// Full classes are indexed on the runtime branch of the plan. A failed or
     /// interrupted index leaves the version absent, so a no-op compile retries it.
     pub fn index_kotlin(&self, m: &Module) -> Res {

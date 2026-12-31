@@ -1,16 +1,15 @@
 //! Declarations before code. A module that has nothing but the accessors of its Compose resources gives the modules above it
 //! an `abi.jar`, like a plain Kotlin library. In a clean build that jar comes first, from the same accessors with their values
 //! left out: a small part of the work, and often the start of the longest chain. The real classes follow beside the modules
-//! above, and must give the same jar, byte by byte. If they ever do not, those modules are compiled again against the real one.
+//! above, where threads are idle, and must give the same jar, byte by byte. If they ever do not, those modules are compiled again against the real one.
 //! Java, KSP, dex, tests and packaging always wait for the real classes.
 use crate::{build::Plan, engine::{hash, s, Engine, Rec, Res}, files::{self, remove}, sched::{self, Limits, Ran}, worker::Msg};
 use tandoor_xdl::project::Module;
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex}, time::Instant};
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Mutex}, time::Instant};
 
 /// What one build knows about jars that were there before the classes.
 #[derive(Default)]
 pub struct Early {
-    turns: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     /// Modules whose jar came from the accessors without values.
     used: Mutex<BTreeSet<String>>,
     /// Those of them whose classes gave another one.
@@ -51,13 +50,6 @@ impl Engine {
     pub fn early(&self, m: &Module) -> bool {
         !crate::server::STAYS.load(Relaxed) && !self.early.off.load(Relaxed) && self.threads >= 4 && self.rec(&format!("{} kotlin", m.path)).is_none()
     }
-    fn turn(&self, m: &Module) -> Arc<Mutex<()>> { self.early.turns.lock().unwrap().entry(m.path.clone()).or_default().clone() }
-    /// The usual step, but never twice at once.
-    pub fn declared_kotlin(&self, m: &Module) -> Res {
-        let turn = self.turn(m);
-        let _turn = turn.lock().unwrap();
-        self.kotlin(m, false, false)
-    }
 
     /// `abi.jar` before the classes are there.
     pub fn declare_early(&self, m: &Module) -> Res {
@@ -68,7 +60,7 @@ impl Engine {
             return Ok(());
         }
         // Whatever it was, the classes do not need it. An error in them is reported as always.
-        self.declared_kotlin(m)?;
+        self.kotlin(m, false, false)?;
         self.declare(m)
     }
     fn declare_from_stubs(&self, m: &Module) -> Res<bool> {
@@ -174,7 +166,7 @@ impl Engine {
             // The graph may have stopped before the check, and then nobody knows whether the error is one.
             for m in used.iter().filter(|m| self.rec(&format!("{m} declarations")).is_none()) {
                 self.early.used.lock().unwrap().insert(m.clone());
-                if let Ok(m) = self.module(m) { let _ = self.declared_kotlin(m).and_then(|_| self.declare(m)); }
+                if let Ok(m) = self.module(m) { let _ = self.kotlin(m, false, false).and_then(|_| self.declare(m)); }
             }
             self.early.used.lock().unwrap().clear();
         }
