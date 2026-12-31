@@ -891,6 +891,18 @@ fn cgroup_fallbacks_do_not_inflate_physical_memory_or_leave_the_mount() {
 }
 
 #[test]
+fn a_different_engine_version_discards_the_graph_and_the_record() {
+    let dir = std::env::temp_dir().join(unique());
+    let mut saved = Tracked { state: Saved { version: "old".into(), ..Default::default() }, dirty: true };
+    saved.steps.insert("lib kotlin".into(), Rec { gives: vec!["digest".into()], ..Default::default() });
+    saved.save(&dir, &mut None).unwrap();
+    write(&dir.join("lib/ic/last-build.bin"), b"old").unwrap();
+    let fresh = load(&dir, "new").unwrap();
+    assert_eq!(fresh.version, "new");
+    assert!(fresh.steps.is_empty() && !dir.exists());
+}
+
+#[test]
 fn persist_only_changed_state_and_recover_incomplete_writes() {
     let dir = std::env::temp_dir().join(unique());
     let file = dir.join("state.json");
