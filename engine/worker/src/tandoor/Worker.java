@@ -73,6 +73,8 @@ public final class Worker {
         for (Msg q; (q = read(in)) != null; ) {
             var req = q;
             if (req.one("step").equals("exit")) break;
+            // Nobody reads from standard input meanwhile. The process that is brought back goes on with the pipes that it was started with.
+            if (req.one("step").equals("checkpoint")) { Kotlin.rest(); System.gc(); Class.forName("jdk.crac.Core").getMethod("checkpointRestore").invoke(null); continue; }
             pool.execute(() -> {
                 var out = new Msg(); var log = new Log(); long t = System.nanoTime(); String ok = "true";
                 try { var s = steps.get(req.one("step")); if (s == null) throw new IllegalArgumentException("unknown step " + req.one("step")); s.run(req, out, log); }

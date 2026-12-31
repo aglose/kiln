@@ -20,7 +20,7 @@ jobs:
         with: { name: engine, path: engine/target/release/tandoor, if-no-files-found: error, retention-days: 7 }
   pairs:
     needs: plan
-    strategy: { fail-fast: false, max-parallel: 3, matrix: { include: "${{ fromJSON(needs.plan.outputs.jobs) }}" } }
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { include: "${{ fromJSON(needs.plan.outputs.jobs) }}" } }
     name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.runner }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150

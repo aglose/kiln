@@ -1,0 +1,2 @@
+{"rounds": 1, "jobs": [
+  {"app": "homesafe", "case": "debug", "runner": 0, "train": "kotlinconf", "settings": "today;one C2;warm"}]}

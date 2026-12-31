@@ -1,0 +1,53 @@
+name: Compiler JVM from a snapshot
+on:
+  push: { branches: [bench/clean-kotlin-jit], paths: [engine/tests/jit/warm-plan.json] }
+permissions: { contents: read }
+concurrency: { group: warm-kotlin, cancel-in-progress: true }
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs: { jobs: "${{ steps.p.outputs.jobs }}", rounds: "${{ steps.p.outputs.rounds }}" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - id: p
+        run: |
+          echo "jobs=$(jq -c .jobs engine/tests/jit/warm-plan.json)" | tee -a "$GITHUB_OUTPUT"
+          echo "rounds=$(jq .rounds engine/tests/jit/warm-plan.json)" | tee -a "$GITHUB_OUTPUT"
+      - run: cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: engine, path: engine/target/release/tandoor, if-no-files-found: error, retention-days: 7 }
+  pairs:
+    needs: plan
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { include: "${{ fromJSON(needs.plan.outputs.jobs) }}" } }
+    name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      APP: ${{ matrix.app }}
+      CASE: ${{ matrix.case }}
+      RUNNER_INDEX: ${{ matrix.runner }}
+      TRAIN: ${{ matrix.train }}
+      TRAINING: ${{ matrix.training || '12' }}
+      SETTINGS: ${{ matrix.settings }}
+      ROUNDS: ${{ needs.plan.outputs.rounds }}
+      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { repository: codeAbode87/HomeSafe, ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217, path: homesafe/source, persist-credentials: false }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { repository: JetBrains/kotlinconf-app, ref: 2e543d696f2916d1de652fd6df1772d370f7c65d, path: kotlinconf/source, persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: engine, path: "${{ runner.temp }}/engine" }
+      - run: |
+          chmod +x "$RUNNER_TEMP"/engine/*
+          lscpu | grep 'Model name'
+      - run: python3 -Bu harness/engine/tests/jit/warm.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with: { name: "warm-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.runner }}", path: pairs.json, retention-days: 30 }

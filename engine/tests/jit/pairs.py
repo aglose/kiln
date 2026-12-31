@@ -25,12 +25,18 @@ JVM = {
     "one C2 thread1": "-XX:CICompilerCount=2",
     "one C2 later4 thread1": T4(4) + " -XX:CICompilerCount=2",
 }
+JVM["warm"] = ""      # a snapshot made by warm.py
+EXTRA = {}
 usual, current = race.environment, {"name": "today"}
 
 
 def environment(tool):
     env, options = usual(tool), JVM[current["name"]]
-    if tool == "tandoor" and options is not None:
+    if tool == "tandoor":
+        env.update(EXTRA)
+    if tool == "tandoor" and current["name"] == "warm":
+        env.update(TANDOOR_TRIAL="shared", WARM_IMAGE=os.environ["WARM_IMAGE"])
+    elif tool == "tandoor" and options is not None:
         env.update(TANDOOR_TRIAL="shared", TANDOOR_JAVA_OPTIONS=options)
     return env
 
@@ -58,8 +64,8 @@ def outputs(output):
     return found
 
 
-def main():
-    race.prepare()
+def main(prepare=race.prepare):
+    prepare()
     app, case, *_ = race.config()
     names = [n for n in os.environ["SETTINGS"].split(";") if n]
     flip, first, rows = int(os.environ["RUNNER_INDEX"]) % 2, None, []
