@@ -87,7 +87,7 @@ def outputs(out, cache):
     # Keep APK signatures, graphs and diagnostics. Exclude the engine's bookkeeping.
     skip = {"state.json", "worker.log", "worker.pid", "program.log", "program.pid", "apk-state", "ic", "why.json"}
     places = [out, *(cache / n for n in ("dex", "synthetics", "desugaring", "desugared"))]
-    return {str(f.relative_to(out.parent)): sha256(f) for p in places for f in p.rglob("*")
+    return {str(f.relative_to(out.parent if p == out else cache.parent)): sha256(f) for p in places for f in p.rglob("*")
             if f.is_file() and not skip.intersection(f.relative_to(p).parts)}
 
 
