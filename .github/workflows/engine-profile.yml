@@ -1,12 +1,7 @@
-name: DuckDuckGo incremental profile
+name: DuckDuckGo KSP JIT settings
 on:
-  pull_request:
-    paths:
-      - 'engine/tests/duckduckgo_profile.py'
-      - '.github/workflows/engine-profile.yml'
-  workflow_dispatch:
-  schedule:
-    - cron: '23 6 * * 1'
+  push:
+    branches: [bench/ddg-ksp-controls-90986291]
 permissions: { contents: read }
 concurrency:
   group: engine-profile-${{ github.ref }}
@@ -54,10 +49,12 @@ jobs:
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
           TANDOOR_STORE: ${{ runner.temp }}/ddg-store
-        run: python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json" --check-ksp
+          TANDOOR_CACHE: "off"
+        run: python3 -Bu engine/tests/ddg_ksp_settings.py duckduckgo "$RUNNER_TEMP/ksp.json"
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: duckduckgo-profile
-          path: ${{ runner.temp }}/profile.json
-          if-no-files-found: error
-          retention-days: 30
+          name: ksp-timings
+          path: ${{ runner.temp }}/ksp.json
+          if-no-files-found: warn
+          retention-days: 7
