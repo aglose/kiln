@@ -1127,6 +1127,59 @@ text [was the same](https://github.com/aglose/tandoor/actions/runs/52851154506).
 saw 5% of the time in making `NullPointerException`s. Java's own log of exceptions
 [has none](https://github.com/aglose/tandoor/actions/runs/52834539012), so that was wrong.
 
+### Hot method inlining in SDK lint
+
+With three reports running at once, Java spent about 70 CPU-seconds in
+C2 in the [flight recording experiment](https://github.com/aglose/tandoor/actions/runs/52834539012).
+K2 session creation accounted for just 2.6% of lint worker samples. Jar
+symbol resolution accounted for 5.3%, including 3.2% for properties. We
+[tried caching more symbol lookups](https://github.com/aglose/tandoor/actions/runs/52927878038/job/163863247531),
+including each distinct kind of property access. The only complete pair
+was 169.7 / 167.6 s. A second trial took 168.3 s before the final control
+stalled and we cancelled the job. We dropped this change.
+
+The [inlining screen](https://github.com/aglose/tandoor/actions/runs/52927878038/job/163863247151)
+replayed all 17 reports in opposite orders of settings. The reports, text
+and exit status matched in every replay. The job completed before the
+separate lookup experiment was cancelled.
+
+| Hot method byte limit | SDK lint (s) | CPU (s) | Peak process RSS (MiB) |
+|---|---:|---:|---:|
+| JVM default | 125.1 / 124.1 | 476 / 471 | 4755 |
+| 100 | 109.5 / 109.8 | 402 / 402 | 4714 |
+| 40 | 107.8 / 108.0 | 376 / 376 | 4710 |
+| 70 | 106.4 / 106.4 | 386 / 385 | 4680 |
+
+We chose `-XX:FreqInlineSize=70` for lint processes with at least three
+reports running side by side. An explicit user limit takes priority.
+Two-thread runs and machines with 8 GiB keep their existing settings.
+The change affects only the JVM that runs lint. Repeat the screen with
+`suite=lint-tune` and `plans=["inline"]`.
+
+The [full comparison](https://github.com/aglose/tandoor/commit/e70f4b7)
+ran against `438a8a0` on HomeSafe `5c903fa` with Temurin 21, SDK tools
+24.0 and four CPUs ([0](https://github.com/aglose/tandoor/actions/runs/52931428152),
+[1](https://github.com/aglose/tandoor/actions/runs/52934535479)).
+Each `lint :androidApp --variant debug --once --locked --json --offline`
+started from downloads only with the action cache off. Median wall time
+fell from 233.2 to 215.3 s, with a median paired change of −8.3%.
+The whole JSON including warnings, class files, 17 reports, status files
+and text matched byte for byte within each runner. Baselines and locks
+stayed unchanged.
+
+Each cell gives base / change. The split is the creation of `LintJobs.java`.
+CPU is machine-wide busy time and memory is the largest drop in available
+memory sampled every 250 ms.
+
+| Runner | Pair | First | Wall (s) | Change | Before lint (s) | Lint and finish (s) | CPU (s) | Memory (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | base | 240.9 / 219.9 | -8.7% | 118.4 / 115.6 | 122.5 / 104.4 | 771.4 / 675.8 | 9705 / 9475 |
+| 0 | 2 | change | 235.8 / 218.5 | -7.4% | 114.2 / 114.6 | 121.7 / 103.8 | 759.3 / 673.9 | 9447 / 9479 |
+| 0 | 3 | base | 236.1 / 221.4 | -6.2% | 114.5 / 115.2 | 121.6 / 106.2 | 761.6 / 682.7 | 9529 / 9528 |
+| 1 | 1 | change | 230.6 / 212.2 | -8.0% | 110.8 / 110.5 | 119.8 / 101.6 | 746.4 / 655.2 | 9353 / 8768 |
+| 1 | 2 | base | 225.1 / 203.8 | -9.5% | 108.6 / 107.3 | 116.5 / 96.4 | 730.1 / 631.2 | 9501 / 9330 |
+| 1 | 3 | change | 224.6 / 204.8 | -8.8% | 108.7 / 107.2 | 115.9 / 97.6 | 727.2 / 633.5 | 9225 / 9434 |
+
 ## Lint results from another runner
 
 One hosted job ran HomeSafe's host tests, then `tandoor lint --offline`, and handed over

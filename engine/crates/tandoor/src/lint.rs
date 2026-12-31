@@ -1154,7 +1154,7 @@ impl Engine {
                 // Lint handles this error by leaving out checks. In a process of its own it may have enough.
                 .arg("-XX:+ExitOnOutOfMemoryError")
                 // Checks also fail when no room is left for compiled code.
-                .arg("-XX:ReservedCodeCacheSize=512m").args(lint_tuning(&known)).arg(home_option)
+                .arg("-XX:ReservedCodeCacheSize=512m").args(lint_tuning(&known, at_once)).arg(home_option)
                 .args(options.split_whitespace()).arg("-cp").arg(&jar).arg(&launcher).arg(at_once.to_string()).args(order.iter().map(|&i| &jobs[i]))
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
                     // Closed when lint has ended, or when this process has: then lint ends as well.
@@ -1186,9 +1186,12 @@ fn unread(step: &str) -> bool {
 /// takes them. Without it lint is faster on a few files, but far slower on large modules. And each time a sixth of the room
 /// for compiled code had been filled, Java collected the whole heap, though little of that code is ever done with. Now it
 /// waits until the room gets scarce. `options` are the user's: Java refuses to start with a second collector.
-fn lint_tuning(options: &str) -> Vec<&'static str> {
+fn lint_tuning(options: &str, at_once: usize) -> Vec<&'static str> {
     let mut o = vec!["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
         "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000", "-XX:SweeperThreshold=100"];
+    // With three reports competing for CPU, compiling larger hot methods into
+    // their callers costs more than lint saves. Keep explicit JVM settings.
+    if at_once >= 3 && !options.contains("-XX:FreqInlineSize=") { o.push("-XX:FreqInlineSize=70"); }
     if !options.split_whitespace().any(|x| x.starts_with("-XX:+Use") && x.ends_with("GC")) { o.push("-XX:+UseParallelGC"); }
     o
 }
@@ -1231,8 +1234,20 @@ mod tests {
     }
 
     #[test]
+    fn hot_inlining_limit_is_only_for_parallel_reports_with_room() {
+        let limited = |threads, memory, jobs, options| {
+            super::lint_tuning(options, super::lint_at_once(threads, memory, jobs)).contains(&"-XX:FreqInlineSize=70")
+        };
+        assert!(limited(4, 15 * 1024, 17, ""));
+        assert!(!limited(4, 15 * 1024, 17, "-Xmx4g -XX:FreqInlineSize=200"));
+        assert!(!limited(2, 15 * 1024, 17, ""));
+        assert!(!limited(4, 8 * 1024, 17, ""));
+        assert!(!limited(4, 15 * 1024, 1, ""));
+    }
+
+    #[test]
     fn the_users_garbage_collector_is_the_only_one() {
-        let collector = |options| super::lint_tuning(options).contains(&"-XX:+UseParallelGC");
+        let collector = |options| super::lint_tuning(options, 3).contains(&"-XX:+UseParallelGC");
         assert!(collector("") && collector("-Xmx4g -XX:+UseStringDeduplication"));
         assert!(!collector("-Xmx4g -XX:+UseG1GC") && !collector("-XX:+UseZGC"));
     }
