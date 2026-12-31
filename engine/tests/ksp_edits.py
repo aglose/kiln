@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -416,10 +417,16 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--custom", action="store_true", help="exercise a source-reading project processor")
     parser.add_argument("--check-steps", action="store_true")
+    args = parser.parse_args()
+    if args.custom:
+        # Each delegate fixture owns its output tree and compiler server.
+        env = os.environ.copy()
+        env.pop("TANDOOR_OUT", None)
+        subprocess.run([sys.executable, "-u", Path(__file__).with_name("ksp_delegates.py")], env=env, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         try:
-            run(root, parser.parse_args())
+            run(root, args)
         finally:
             subprocess.run(["tandoor", "stop"], cwd=root, check=True)
