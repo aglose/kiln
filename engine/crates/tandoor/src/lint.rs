@@ -766,7 +766,48 @@ fn versioned(manifest: &str) -> bool {
     })
 }
 
+/// A dependency may look up resources by name. Let SDK lint read the actual
+/// declaration, including any wildcards, just as it does for the app's own XML.
+/// Raw resources can also be arbitrary bytes, even with an XML extension.
+fn keep_declaration(path: &Path) -> Res<bool> {
+    if path.extension().is_none_or(|e| e != "xml") { return Ok(false); }
+    let bytes = fs::read(path).map_err(err(path))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(false) };
+    let Ok(xml) = roxmltree::Document::parse(text) else { return Ok(false) };
+    let root = xml.root_element();
+    Ok(root.has_tag_name("resources") && root.has_attribute(("http://schemas.android.com/tools", "keep")))
+}
+
+/// Android overlays raw resources by name, even when their extensions differ.
+/// Record the strongest definition first. Project files shadow weaker AARs but
+/// already belong to their own descriptors.
+fn raw_layer(owners: &mut BTreeMap<String, Option<PathBuf>>, path: PathBuf, aar: bool) {
+    if path.parent().and_then(Path::file_name).is_none_or(|n| n != "raw") { return; }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    owners.entry(name.split('.').next().unwrap().to_owned()).or_insert_with(|| aar.then_some(path));
+}
+
 impl Engine {
+    fn lint_keeps(&self, app: &Module) -> Res<Vec<PathBuf>> {
+        let mut owners = BTreeMap::new();
+        // Same layers as the resource link, in descending order of precedence.
+        for n in std::iter::once(app.path.as_str()).chain(self.own_libs("manifests", app)) {
+            if n.starts_with(':') {
+                let m = self.module(n)?;
+                if m.android.is_none() || (m.fixtures_of.is_some() && !m.fixtures_android_resources()) { continue; }
+                let inputs = self.rec(&format!("{n} resources")).ok_or_else(|| format!("{n}: missing resource inputs"))?;
+                for path in inputs.files.into_keys() { raw_layer(&mut owners, path.into(), false); }
+            } else if let Some(res) = self.library(n)?.1.as_ref().and_then(|a| a.res.as_ref()) {
+                for path in files::list(&res.join("raw"), &|_| true) { raw_layer(&mut owners, path, true); }
+            }
+        }
+        let mut keeps = vec![];
+        for file in owners.into_values().flatten() {
+            if keep_declaration(&file)? { keeps.push(file); }
+        }
+        Ok(keeps)
+    }
+
     fn lint_inputs(&self, m: &Module) -> Vec<&String> {
         let runtime = self.libs("runtime", m).iter().filter(|n| {
             if n.starts_with("./") { return n.ends_with(".aar"); }
@@ -922,6 +963,9 @@ impl Engine {
                 for f in resources {
                     if !grouped || !values(&f) { item("resource", &f); }
                 }
+            }
+            if m.kind == ModuleKind::AndroidApplication {
+                for f in self.lint_keeps(m)? { item("resource", &f); }
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
@@ -1290,6 +1334,31 @@ mod tests {
         let collector = |options| super::lint_tuning(options, 3).contains(&"-XX:+UseParallelGC");
         assert!(collector("") && collector("-Xmx4g -XX:+UseStringDeduplication"));
         assert!(!collector("-Xmx4g -XX:+UseG1GC") && !collector("-XX:+UseZGC"));
+    }
+
+    #[test]
+    fn only_packaged_library_keep_files_reach_the_app() {
+        use super::{keep_declaration, raw_layer};
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        let keep = dir.join("aar/res/raw/lookup.xml");
+        crate::files::write(&keep, br#"<resources xmlns:t="http://schemas.android.com/tools" t:keep="@string/looked_up"/>"#).unwrap();
+        assert!(keep_declaration(&keep).unwrap());
+        for text in [b"<resources keep='something'/>".as_slice(), b"<resources xmlns:t='other' t:keep='@string/looked_up'/>",
+                     b"<data xmlns:t='http://schemas.android.com/tools' t:keep='something'/>", b"\xff"] {
+            let file = dir.join("aar/res/raw/other.xml");
+            crate::files::write(&file, text).unwrap();
+            assert!(!keep_declaration(&file).unwrap());
+        }
+        for project in [true, false] {
+            let mut owners = std::collections::BTreeMap::new();
+            let stronger = dir.join("strong/res/raw/lookup.json");
+            raw_layer(&mut owners, stronger.clone(), !project);
+            raw_layer(&mut owners, keep.clone(), true);
+            raw_layer(&mut owners, dir.join("aar/res/xml/different.xml"), true);
+            assert_eq!(owners.len(), 1);
+            assert_eq!(owners["lookup"], (!project).then_some(stronger));
+        }
+        crate::files::remove(&dir).unwrap();
     }
 
     #[test]
