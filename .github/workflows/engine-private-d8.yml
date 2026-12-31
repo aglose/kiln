@@ -1,0 +1,33 @@
+name: Refuse old D8 worker and check fresh metadata retries
+on:
+  push: { branches: [bench/d8-worker-refresh], paths: [.github/workflows/engine-private-d8.yml] }
+permissions: { contents: read }
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, ref: 99a8cecfee66b0662d836ea53b824e2107065cd9, path: baseline }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: { distribution: temurin, java-version: 21 }
+      - name: Compile the engine and check the pinned toolchain
+        run: |
+          set -euo pipefail
+          lscpu | grep 'Model name'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/graalvm.tar.gz" https://download.oracle.com/graalvm/25/archive/graalvm-jdk-25.0.4_linux-x64_bin.tar.gz
+          echo "76007c309f821aaf435bce63162ea0395587fc77350801c81643fe7feea37276  $RUNNER_TEMP/graalvm.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/graalvm" "$RUNNER_TEMP/engine"
+          tar -xzf "$RUNNER_TEMP/graalvm.tar.gz" -C "$RUNNER_TEMP/graalvm" --strip-components 1
+          echo "GRAALVM_HOME=$RUNNER_TEMP/graalvm" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/engine" >> "$GITHUB_PATH"
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+      - name: Verify the old and new worker with the same pinned D8
+        run: |
+          python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0'
+          export PREVIOUS_DEX_SOURCE="$PWD/baseline/engine/worker/src/tandoor/Dex.java"
+          if cmp -s "$PREVIOUS_DEX_SOURCE" harness/engine/worker/src/tandoor/Dex.java; then exit 1; fi
+          python3 -Bu harness/engine/tests/native_program.py --metadata
