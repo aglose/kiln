@@ -3,7 +3,6 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import json
-import hashlib
 import os
 from pathlib import Path
 import re
@@ -184,7 +183,7 @@ class Arm:
         env = self.env
         if clean:
             args.append("--once")
-            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision:02d}"))
+            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision}"))
         print(self.tool, revision, case, flush=True)
         stdout, row = run(self.root, env, args)
         if self.tool == "gradle":
@@ -210,9 +209,6 @@ class Arm:
             data = json.loads(stdout)
             if not data["ok"] or (self.root / "tandoor.lock").read_bytes() != self.lock:
                 raise ValueError("unsuccessful build or lock changed")
-            if not test and not clean and case.startswith("middle-"):
-                print([s for s in data["steps"] if s["step"].endswith("shared kotlin")])
-                proof(self, case, data, row)
             if test:
                 if (data["passed"], data["failed"], data["skipped"]) != (1, 0, 0):
                     raise ValueError("wrong test result")
@@ -229,9 +225,7 @@ class Arm:
                 if self.edits.app == "duckduckgo":
                     row["app"] = app_profile(data["steps"])
                 digest = sha256(apk)
-                if self.tool == "main" and (case in local_structure.CASES[3:] or clean):
-                    compare_apk(case, apk, Path(env["TANDOOR_OUT"]), data, same)
-                if not clean and same and digest != self.hashes[same]:
+                if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
                 self.hashes[case] = digest
         if case.endswith("-signature"):
@@ -276,9 +270,6 @@ class Arm:
                 for case in local_structure.CASES:
                     e.structure.change(case, revision)
                     measured[case] = self.build(case, revision, marker=local_structure.marker(case, revision))
-                    if self.tool == "main" and case == local_structure.CASES[-1]:
-                        self.build("verify", local_structure.CASES.index(case) + 1, clean=True, same=case)
-                        self.hashes.pop("verify")
                 return measured
             e.change("app-body", revision)
             rows["app-body"] = self.build("app-body", revision, marker=f"local_app_{revision}_body")
@@ -369,7 +360,7 @@ def prepare_projects(app, temp, structural=False):
                 file.write_text(text.replace(old, "runtimeClasspath [:libs.compose.ui.tooling]"))
         else:
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
-    other = temp / "otherpr"
+    other = temp / "other"
     shutil.copytree(tree, other, symlinks=True)
     extra = {}
     if structural and app in ("kotlinconf", "homesafe"):
@@ -442,162 +433,40 @@ def race():
     if app_only and structural:
         raise ValueError("choose one focused suite")
     arms = prepare_projects(app, temp, structural)
-    assert app == "kotlinconf" and structural
-    local_structure.CASES = local_structure.CASES[:6]
-    arm = arms["main"]
-    # Same signing environment for every Tandoor command, including --once.
-    environment = arm.env.copy()
-    inspect_locations(arm, "initial")
-    arm.warm()
-    inspect_locations(arm, "Tandoor")
-    samples = {"main":arm.session(1,structural=True)}
-    inspect_locations(arm, "before-Gradle")
-    gradle = arms["gradle-ic"]
-    assert all(arm.env.get(k) == gradle.env.get(k) for k in SIGN_ENV)
-    try:
-        gradle.build("prime",0,offline=False)
-    finally:
-        gradle.stop()
-    assert arm.env == environment
-    inspect_locations(arm, "after-Gradle")
-    arm.build("clean", 1, clean=True, same=local_structure.CASES[-1])
-    arm.build("repeat", 2, clean=True, same=local_structure.CASES[-1])
-    inspect_locations(arm, "final")
-    assert arm.env == environment
-    assert arm.hashes["repeat"] == arm.hashes["clean"]
-    Path("metrics.json").write_text(json.dumps(samples, indent=2))
-    print("Signed differences",errors)
-    assert signers["verify"] == signers[local_structure.CASES[-1]]
-    assert signers["repeat"] == signers["clean"]
-    assert signers["verify"][1] == signers["clean"][1]
-    assert not errors or signers["verify"][0] != signers["clean"][0]
-
-
-SIGN_ENV = ("ANDROID_USER_HOME","ANDROID_PREFS_ROOT","ANDROID_SDK_HOME","TEST_TMPDIR","XDG_CONFIG_HOME","HOME")
-last_locations = {}
-def inspect_locations(arm, stage):
-    locations = {key:Path(arm.env[key])/("" if key=="ANDROID_USER_HOME" else ".android") for key in SIGN_ENV if arm.env.get(key)}
-    locations["HOME/.config"] = Path(arm.env["HOME"])/".config/.android"
-    states = {}
-    for key, directory in locations.items():
-        file = directory/"debug.keystore"
-        old = last_locations.get(key)
-        if file.is_file():
-            info = file.stat()
-            current = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-            states[key] = "unchanged" if current == old else ("created" if old is None else "modified")
-            last_locations[key] = current
-        else:
-            states[key] = "absent"
-            last_locations.pop(key,None)
-        if key == "XDG_CONFIG_HOME":
-            states["XDG_AVD_files"] = any(p.is_file() for p in (directory/"avd").rglob("*"))
-            states["XDG_is_HOME_config"] = directory == locations["HOME/.config"]
-    print("Debug keystore locations",stage,states,flush=True)
-
-
-snapshots = {}
-errors = []
-def identity(apk):
-    import struct
-    tool = Path(os.environ["ANDROID_HOME"])/"build-tools/36.0.0/apksigner"
-    verify = subprocess.check_output([tool,"verify","--print-certs",str(apk)],text=True)
-    cert, = re.findall(r"Signer #1 certificate SHA-256 digest: ([a-f0-9]+)",verify)
-    data = bytearray(apk.read_bytes())
-    end = data.rindex(b"PK\x05\x06")
-    directory = struct.unpack_from("<I",data,end+16)[0]
-    assert data[directory-16:directory] == b"APK Sig Block 42"
-    first = directory - 8 - struct.unpack_from("<Q",data,directory-24)[0]
-    assert first >= 0 and struct.unpack_from("<Q",data,first)[0] == directory-first-8
-    struct.pack_into("<I",data,end+16,first)
-    return cert,hashlib.sha256(data[:first]+data[directory:]).hexdigest()
-
-
-signers = {}
-def compare_apk(case, apk, out, data, same):
-    current = identity(apk)
-    if same:
-        print("Signing evidence",case,"same cert",signers[same][0] == current[0],"identical outside signature",signers[same][1] == current[1],flush=True)
-    signers[case] = current
-    with ZipFile(apk) as z:
-        entries = {n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()}
-        order = z.namelist()
-    classes = {str(p.relative_to(out)):sha256(p) for p in out.glob("debug/**/kotlin/**/*") if p.is_file() and "ic" not in p.parts}
-    names = {str(p.relative_to(out)):hashlib.sha256(p.read_bytes().replace(os.fsencode(out), b"#OUT#")).hexdigest()
-             for p in out.glob("debug/**/names") if p.is_file()}
-    dex = {str(p.relative_to(out)):sha256(p) for p in out.glob("debug/**/*.dex") if p.is_file()}
-    warns = [json.dumps(w,sort_keys=True).replace(str(out), "#OUT#") for w in data["warnings"]]
-    print("Checkpoint", case, same, sha256(apk),len(entries),len(classes),len(names),len(dex),len(warns))
-    if not same:
-        snapshots[case] = (sha256(apk), entries, order, classes, names, dex, warns)
-        return
-    digest, previous, seq, oldclasses, oldnames, olddex, oldwarns = snapshots[same]
-    print("Signed equality", same, digest == sha256(apk), "order", seq == order,"warnings",warns == oldwarns)
-    if digest != sha256(apk): errors.append((case,same))
-    for title,old,new in (("zip",previous,entries), ("classes",oldclasses,classes), ("names",oldnames,names),("dex",olddex,dex)):
-        changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-        print("Diff", title, len(changed), changed[:14])
-    if oldwarns != warns:
-        import difflib
-        print("Warning changes",sum(a!=b for a,b in zip(warns, oldwarns)), "of",len(warns),len(oldwarns))
-        for old,new in zip(oldwarns,warns):
-            if old != new:
-                print("First changed warning", [line for line in difflib.ndiff(json.loads(old)["message"].splitlines(),json.loads(new)["message"].splitlines()) if line.startswith(("+ ","- "))][:8])
-                break
-    print("Control steps", [s for s in data["steps"] if s["step"].endswith((" kotlin"," dex"))],flush=True)
-
-
-def parse(path):
-    import struct
-    rows = {}
-    with path.open("rb") as f:
-        while data := f.read(2):
-            n, = struct.unpack(">H", data)
-            name = f.read(n).decode("utf-8")
-            count, = struct.unpack(">i", f.read(4))
-            rows[name] = set(struct.unpack(f">{count}q", f.read(8 * count))) if count > 0 else set()
-    return rows
-
-
-controls = {}
-def proof(arm, case, data, row):
-    out = Path(arm.env["TANDOOR_OUT"])
-    base = out / "debug/app/shared"
-    def tree(folder):
-        return {str(p.relative_to(folder)): sha256(p) for p in folder.rglob("*") if p.is_file()}
-    def normalized(blob):
-        return blob.replace(os.fsencode(out), b"#OUT#").replace(os.fsencode(arm.root), b"#ROOT#")
-    record = dict(names=normalized((base / "names").read_bytes()), classes=tree(base / "kotlin"),
-                  warnings=normalized(json.dumps(data["warnings"]).encode()), apk=sha256(arm.root / data["apk"]))
-    if arm.tool == "main":
-        controls[case] = record
-        return
-    print("Whole results vs control", {k: record[k] == v for k, v in controls[case].items()})
-    if not (base / "proof/names").exists():
-        print("No trial", [p.name for p in base.iterdir()])
-        return
-    before, partial, full = (parse(base / name) for name in ("proof/before", "proof/names", "names"))
-    labels = {int(h): name for line in (base / "dictionary").read_text().splitlines() if " " in line for h, name in [line.split(" ", 1)] if h.lstrip("-").isdigit()}
-    shared = set.intersection(*before.values())
-    print("Empty rows", [Path(p).name for p,v in full.items() if not v])
-    for fragment in ("androidMain","commonMain","nonWebMain"):
-        group = [v for k,v in full.items() if "/"+fragment+"/" in k and v]
-        print("Fragment overlap", fragment, len(group),len(set.intersection(*group)) if group else None)
-    def render(keys):
-        return sorted(str(labels.get(k,k)) for k in keys)[:75]
-    print("Rows", len(full), "empty", sum(not r for r in full.values()), "shared", len(shared), render(shared))
-    for which in ("partial", "full"):
-        tracked = (base / (which + "-tracked")).read_text().splitlines()
-        print(which, len(tracked), "tracked", [Path(t).name for t in tracked[:6]], "global", sorted((base / (which + "-globals")).read_text().splitlines())[:75])
-    for title, earlier in [("partial",partial), ("before",before)]:
-        diff = [k for k in full if earlier.get(k) != full[k]]
-        print(title, "vs whole", len(diff))
-        for k in diff[:8]:
-            print(Path(k).name, "missing", render(full[k] - earlier.get(k,set())), "extra", render(earlier.get(k,set()) - full[k]))
-    classes = tree(base / "proof/kotlin")
-    bad = [k for k in classes.keys() | record["classes"].keys() if classes.get(k) != record["classes"].get(k)]
-    print(len(classes), "trial files, mismatched", len(bad), bad[:8], flush=True)
-    shutil.rmtree(base / "proof")
+    for name in TOOLS:
+        arms[name].warm()
+    trials = tune(arms["gradle"])
+    if arms["gradle"].setting == "project":
+        arms.pop("gradle-project", None)
+    for name in ("gradle-project", "gradle-ic"):
+        if name in arms:
+            # Share only downloaded dependencies. Compiled task outputs
+            # and configuration cache entries stay private to each daemon.
+            for subdir in ("wrapper/dists", "caches/modules-2"):
+                src = Path(arms["gradle"].env["GRADLE_USER_HOME"]) / subdir
+                if src.is_dir():
+                    shutil.copytree(src, Path(arms[name].env["GRADLE_USER_HOME"]) / subdir)
+            arms[name].warm()
+    tools = columns([arms])
+    samples = []
+    reverse = os.getenv("REVERSE") == "true"
+    final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
+    for r in range(1, 6):
+        session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse, tools)}
+        main, candidate = arms["main"], arms["candidate"]
+        for case, digest in main.hashes.items():
+            if candidate.hashes[case] != digest:
+                raise ValueError("candidate differs from main at " + case)
+        main.build("clean", r, clean=True, same=final)
+        shutil.rmtree(temp / f"clean-{r}")
+        samples.append(session)
+        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
+                      main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
+                      tuning=trials, setting=arms["gradle"].setting, samples=samples)
+        Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+        with redirect_stdout(summary):
+            report(samples)
 
 
 if __name__ == "__main__":

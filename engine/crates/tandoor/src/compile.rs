@@ -875,8 +875,7 @@ impl Engine {
             && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
             // A partial compile cannot reconstruct Metro's module-wide
             // lookups. Its own verified path excludes KMP modules.
-            && (m.features.metro.is_none() || std::env::var_os("TANDOOR_KMP_METRO_PROBE").is_some())
-            && !m.features.parcelize && m.kotlin.kapt.is_none()
+            && m.features.metro.is_none() && !m.features.parcelize && m.kotlin.kapt.is_none()
             && !self.kotlin_preload(m, "kotlin").is_empty()
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
     }
@@ -1080,7 +1079,7 @@ impl Engine {
         let can_seed = self.cache_enabled() && !metro && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
-            (!metro || metro_ic || fragments) && (stays || has_ic || can_seed) && (source_ic || !kmp)
+            (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
         } else {
             true
         };
@@ -1190,7 +1189,6 @@ impl Engine {
             }
             Some(o) if metro_edit.is_some()
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
-            Some(o) if metro && fragments && !modified.is_empty() && o.saw == r.saw && o.compiled == r.compiled => Some(o),
             Some(o) if metro => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for module-wide Metro lookups"));
@@ -1346,32 +1344,6 @@ impl Engine {
             // Partial KMP compilation can diagnose legal code, including
             // inherited overrides and constructors (KT-93225, KT-93122,
             // KT-93466). Only publish diagnostics from the whole compiler.
-            } else if fragments && metro && old.is_some() {
-                // Hosted probe only. Never publish a partial result for Metro.
-                self.forget(&step)?;
-                let probe = at.join("proof");
-                remove(&probe)?;
-                fs::create_dir_all(&probe).map_err(err(&probe))?;
-                fs::copy(at.join("names"), probe.join("before")).map_err(err(&probe))?;
-                let mut request = q.clone();
-                let mut witnesses: Vec<_> = r.files.keys().filter(|f| f.contains("/src/commonMain/kotlin/") && !modified.contains(f))
-                    .filter_map(|f| {
-                        let text = fs::read_to_string(f).ok()?;
-                        (!text.contains('@') && !text.contains("expect") && !text.contains("actual")).then_some((text.len(), f))
-                    }).collect();
-                witnesses.sort();
-                for (_, witness) in witnesses.into_iter().take(2) { request = request.with("modified", witness); }
-                let start = Instant::now();
-                let trial = self.worker()?.call(request);
-                why.push_str(&format!(", diagnostic trial {:.2}s, notes {:?}, forced whole retry", start.elapsed().as_secs_f32(), trial.as_ref().ok().map(|a| a.notes.len())));
-                if trial.is_ok() {
-                    for part in ["names", "kotlin"] {
-                        fs::rename(at.join(part), probe.join(part)).map_err(err(&probe))?;
-                    }
-                }
-                for part in ["ic", "kotlin", "names"] { remove(&at.join(part))?; }
-                q.0.retain(|(k, _)| !matches!(k.as_str(), "changes" | "modified" | "removed" | "libs-same"));
-                self.call(q.with("changes", "unknown").with("libs-same", "false"))
             } else if fragments && old.is_some() {
                 self.forget(&step)?;
                 let trial = self.worker()?.call(q.clone());
