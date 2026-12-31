@@ -15,22 +15,22 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
 /// these could inherit from. An interface of a dependency is a class file in a
 /// clean build, too, but its order may change without a change of its ABI.
 /// `Err` in it: the file that is not understood. Only a compile of the whole module is safe then.
-pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Result<BTreeSet<String>, String>> {
+pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Result<Delegation, String>> {
     let unclear = |file: &str| Ok(Err(file.rsplit('/').next().unwrap().to_string()));
     let read = |name: &str, digest: &str| -> Res<Option<String>> {
         let bytes = fs::read(name).map_err(err(Path::new(name)))?;
         Ok(String::from_utf8(bytes).ok().filter(|text| &blake3::hash(text.as_bytes()).to_hex()[..32] == digest))
     };
-    let (mut together, mut names) = (BTreeSet::new(), BTreeSet::new());
+    let (mut found, mut names) = (Delegation::default(), BTreeSet::new());
     for (name, digest) in &current.files {
         if !Path::new(name).starts_with(output) || !name.ends_with(".kt") { continue; }
         let Some(text) = read(name, digest)? else { return unclear(name) };
         if !text.contains("by") { continue; }
         let Some(types) = shape::delegates(&text) else { return unclear(name) };
-        if !types.is_empty() { together.insert(name.clone()); }
+        if !types.is_empty() { found.wrappers.insert(name.clone()); }
         names.extend(types);
     }
-    if names.is_empty() { return Ok(Ok(together)); }
+    if names.is_empty() { return Ok(Ok(found)); }
     let mut texts = Vec::with_capacity(current.files.len());
     for (name, digest) in &current.files {
         let Some(text) = read(name, digest)? else { return unclear(name) };
@@ -46,12 +46,26 @@ pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Result<BTreeSet<St
         for &i in declared.get(name.as_str()).into_iter().flatten() {
             let (file, text) = &texts[i];
             // Kotlin reads Java from its source in every compile.
-            if file.ends_with(".kt") { together.insert(file.to_string()); }
+            if file.ends_with(".kt") { found.interfaces.insert(file.to_string()); }
             let Some(more) = shape::header_names(text, &name) else { return unclear(file) };
             todo.extend(more.into_iter().filter(|n| names.insert(n.to_string())).map(str::to_string));
         }
     }
-    Ok(Ok(together))
+    Ok(Ok(found))
+}
+
+#[derive(Default, Debug)]
+pub struct Delegation {
+    wrappers: BTreeSet<String>,
+    /// What this module declares of their interfaces.
+    interfaces: BTreeSet<String>,
+}
+
+impl Delegation {
+    pub fn is_empty(&self) -> bool { self.wrappers.is_empty() }
+    pub fn sources(&self, interfaces_only: bool) -> impl Iterator<Item = &String> {
+        self.wrappers.iter().filter(move |_| !interfaces_only).chain(self.interfaces.difference(&self.wrappers))
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]

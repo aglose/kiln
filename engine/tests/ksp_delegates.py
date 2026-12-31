@@ -41,13 +41,28 @@ class Provider : SymbolProcessorProvider {
             if (!done) {
                 val name = resolver.getAllFiles().first().packageName.asString()
                 environment.codeGenerator.createNewFile(Dependencies(false), name, "Wrapper").bufferedWriter().use {
-                    it.write("package $name\\n@IMPORT@class Wrapper(x: Api, val helper: Helper) : Api by x\\n")
+                    it.write("package $name\\n@IMPORT@@METRO@class Wrapper(x: @TYPE@, val helper: Helper) : Api by x\\n")
                 }
                 done = true
             }
             return emptyList()
         }
     }
+}
+"""
+
+# Kotlin takes what Metro generates for a file it has to compile for changed.
+CONTRIBUTED = "@dev.zacsweers.metro.ContributesIntoSet(dev.zacsweers.metro.AppScope::class) @dev.zacsweers.metro.Inject "
+REAL = """package edits.lib
+@dev.zacsweers.metro.Inject class Real : @API@ {
+    override fun zebra(): String = ""
+    override val middle: Int = 1
+    override fun apple(x: @X@): Int = 1
+    override var yak: String = ""
+    override val banana: Long = 1
+    override fun walnut(): Int = 1
+    override val cherry: String = ""
+    override fun almond(): Int = 1
 }
 """
 
@@ -83,7 +98,8 @@ def project(root, metro, external):
     write(root / "codegen/src/main/resources/META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider",
           "custom.Provider\n")
     write(root / "codegen/src/main/kotlin/Provider.kt",
-          PROVIDER.replace("@IMPORT@", "import edits.`api`.Api\\n" if external else ""))
+          PROVIDER.replace("@IMPORT@", "import edits.`api`.Api\\n" if external else "")
+          .replace("@METRO@", CONTRIBUTED if metro else "").replace("@TYPE@", "Real" if metro else "Api"))
     src = root / "lib/src/main/kotlin"
     write(src / "Helper.kt", helper())
     write(src / "Other.kt", "package edits.lib\nclass Other { fun text(): String = \"other\" }\n")
@@ -92,8 +108,11 @@ def project(root, metro, external):
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Inject
 @Inject class Greeting
-@DependencyGraph interface AppGraph { val greeting: Greeting }
-""")
+@DependencyGraph(dev.zacsweers.metro.AppScope::class) interface AppGraph { val greeting: Greeting; val all: Set<@API@>
+    @dev.zacsweers.metro.Provides fun helper(): Helper = Helper() }
+""".replace("@API@", "edits.api.Api" if external else "Api"))
+        write(src / "Real.kt", REAL.replace("@API@", "edits.api.Api" if external else "Api")
+              .replace("@X@", "Int" if external else "Helper"))
     if external:
         api = root / "api/src/main/kotlin"
         write(root / "api/tandoor.xdl", "jvmLibrary {}\n")
@@ -119,6 +138,10 @@ def build(root, label):
     return why, files
 
 
+def graph_time(root):
+    return [p.stat().st_mtime_ns for p in root.glob(".tandoor/**/AppGraph.class")]
+
+
 def check(root, metro, external):
     src, api = project(root, metro, external)
     name = ("metro" if metro else "plain") + (" external" if external else " local")
@@ -138,9 +161,12 @@ def check(root, metro, external):
     done = []
     for label, file, text in edits:
         write(file, text)
+        before = graph_time(root)
         why, files = build(root, f"{name}, {label}")
         reason = why.get(":lib kotlin")
         assert reason, why
+        if metro and label.startswith("body"):
+            assert graph_time(root) == before, "a body edit reached the graph"
         if label.startswith("body") or not metro:
             assert "full compilation" not in reason, reason
         done.append((label, {f: f.read_text() for f in root.glob("*/src/main/kotlin/*.kt")}, files))
