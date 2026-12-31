@@ -16,6 +16,14 @@ Choose `kotlinconf`, `duckduckgo`, `homesafe` or `all`. A single runner per
 app screens a change. Use two for a claim and check them independently.
 Use `-f reverse=true` to reverse the starting order on a repeat.
 Use `-f structural=true` for [statements, functions and Compose calls](#structural-edits).
+Use `-f stability=true` for a matched HomeSafe comparison. Both Tandoor
+checkouts use the pinned project's analyzer and declare its report folders
+as compiler outputs. The harness verifies the lock change with HomeSafe's
+own check. After each measured APK build it compares the findings of all
+modules across tools, including any additional Gradle configurations.
+The clean control must reproduce the final APK and findings in a separate
+output directory. Verification runs outside the timer. This option leaves
+the other apps unchanged.
 Use `-f app_only=true` for just the app body, undo and app signature.
 This keeps startup, warm-up and unchanged checks, then changes the
 signature immediately after undo. The final clean build checks that
@@ -39,7 +47,7 @@ shows the execution order and every sample, including losses.
   [DuckDuckGo profiler's strict migration](PROFILING.md), the
   [five-module KotlinConf migration](KOTLINCONF.md) with the clean race's
   Android preview dependency scopes, and the dual-build HomeSafe revision.
-  HomeSafe enables Compose stability analysis only in Gradle here. Use
+  By default HomeSafe enables Compose stability analysis only in Gradle. Use
   the [clean stability case](HOSTED-BENCHMARKS.md#what-is-not-equal)
   to compare builds with the analyzer enabled in both tools.
   DuckDuckGo can restore the public CI job's wrapper, module downloads

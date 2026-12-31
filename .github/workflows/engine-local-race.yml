@@ -8,6 +8,7 @@ on:
       candidate: { type: string, default: 6b3cd42d6786974ab57f8998f2cd504a6d7dcbfb }
       app_only: { description: "Only time app body, undo and app signature", type: boolean, default: false }
       structural: { description: Time statements and functions at all levels plus Compose calls, type: boolean, default: false }
+      stability: { description: Compare HomeSafe stability reports on APK builds, type: boolean, default: false }
       small: { description: Limit the job to two CPUs and 8 GiB, type: boolean, default: false }
       reverse: { description: Start with the candidate on the first runner, type: boolean, default: false }
       runners: { type: choice, options: ['1', '2'], default: '1' }
@@ -52,6 +53,7 @@ jobs:
       APP: ${{ matrix.app }}
       APP_ONLY: ${{ inputs.app_only }}
       STRUCTURAL: ${{ inputs.structural }}
+      STABILITY: ${{ inputs.stability }}
       RUNNER_INDEX: ${{ matrix.runner }}
       SMALL: ${{ inputs.small }}
       REVERSE: ${{ inputs.reverse }}
@@ -106,7 +108,7 @@ jobs:
             sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
               -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 \
               env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" \
-              APP="$APP" APP_ONLY="$APP_ONLY" STRUCTURAL="$STRUCTURAL" RUNNER_INDEX="$RUNNER_INDEX" RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+              APP="$APP" APP_ONLY="$APP_ONLY" STRUCTURAL="$STRUCTURAL" STABILITY="$STABILITY" RUNNER_INDEX="$RUNNER_INDEX" RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
               MAIN_SHA="$MAIN_SHA" CANDIDATE_SHA="$CANDIDATE_SHA" SMALL=true REVERSE="$REVERSE" \
               GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" GRADLE_OPTS=-Dorg.gradle.workers.max=2 \
               "${command[@]}"
