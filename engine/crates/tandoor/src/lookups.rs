@@ -122,15 +122,22 @@ pub fn fanout(
     out: &Path,
 ) -> serde_json::Value {
     let kotlin = |path: &&String| path.ends_with(".kt");
-    // A standalone operation has exactly one source and no IC rounds.
-    if mode == "incremental" && answer.get("isolated-source").is_some_and(|file|
-        modified.first().is_some_and(|s| s == file) && answer.list("compiled").eq([file])) {
-        return serde_json::json!({
-            "mode": "isolated", "sources": files.keys().filter(kotlin).count(),
-            "requested": 1, "added": 0, "compiled": 1, "generated": 0, "additional": 0,
-        });
-    }
+    // A standalone edit gets its own input list. Literal compiles
+    // have no IC round report. Calls must also have the worker's trace.
+    let isolated = mode == "incremental" && answer.get("isolated-source").is_some_and(|file|
+        modified.first().is_some_and(|s| s == file) && answer.list("compiled").any(|p| p == file));
     let mut requested: HashSet<_> = modified.iter().filter(kotlin).map(String::as_str).collect();
+    // With the plugin table isolated, delegated interfaces may have
+    // stayed out of the actual request. Count only confirmed roots.
+    let mut extra = extra;
+    if isolated {
+        requested = answer.list("isolated-root").collect();
+        extra = requested.len().saturating_sub(1);
+    } else if mode == "incremental" && answer.get("isolated-root").is_some() {
+        let before = requested.len();
+        requested.retain(|p| answer.list("isolated-root").any(|root| root == *p));
+        extra = extra.saturating_sub(before - requested.len());
+    }
     // An isolated alias sends an unchanged witness straight to the compiler.
     // Count it once and only on the accepted incremental result.
     let witness = mode == "incremental" && answer.get("alias-witness").is_some_and(|path| {
@@ -138,7 +145,7 @@ pub fn fanout(
             && answer.list("compiled").any(|f| f == path) && requested.insert(path)
     });
     let mut report = serde_json::json!({
-        "mode": mode,
+        "mode": if isolated { "isolated" } else { mode },
         "sources": files.keys().filter(kotlin).count(),
         "requested": requested.len(),
         "added": extra + usize::from(witness),
@@ -147,15 +154,16 @@ pub fn fanout(
     let rounds = answer.list("round-size").map(str::parse::<usize>).collect::<Result<Vec<_>, _>>();
     let Ok(rounds) = rounds else { return report };
     let compiled: HashSet<_> = answer.list("compiled").collect();
-    if rounds.is_empty()
-        || answer.get("rounds").and_then(|n| n.parse().ok()) != Some(rounds.len())
-        || compiled.iter().any(|&p| !files.contains_key(p) || !p.ends_with(".kt"))
-        || rounds.iter().any(|&n| n > compiled.len())
-        || rounds.iter().sum::<usize>() < compiled.len()
-    {
+    if compiled.iter().any(|&p| !files.contains_key(p) || !p.ends_with(".kt"))
+        || isolated && compiled != requested { return report; }
+    if !rounds.is_empty() {
+        if answer.get("rounds").and_then(|n| n.parse().ok()) != Some(rounds.len())
+            || rounds.iter().any(|&n| n > compiled.len())
+            || rounds.iter().sum::<usize>() < compiled.len() { return report; }
+        report["rounds"] = rounds.into();
+    } else if !isolated || compiled.len() != 1 || answer.get("rounds").is_some() {
         return report;
     }
-    report["rounds"] = rounds.into();
     report["compiled"] = compiled.len().into();
     report["generated"] = compiled.iter().filter(|p| Path::new(p).starts_with(out)).count().into();
     if mode == "incremental" {
@@ -201,6 +209,16 @@ mod tests {
             let uncounted = answer.clone().with("alias-witness", path);
             assert_eq!(report(&uncounted, "incremental"), report(&answer, "incremental"));
         }
+        let literal = Msg::default().with("isolated-source", "a.kt")
+            .with("isolated-root", "a.kt").with("compiled", "a.kt");
+        assert_eq!(report(&literal, "incremental"), serde_json::json!({
+            "mode":"isolated", "sources":3, "requested":1, "added":0,
+            "compiled":1, "generated":0, "additional":0
+        }));
+        let call = literal.with("isolated-root", "b.kt").with("compiled", "b.kt");
+        assert!(report(&call, "incremental").get("compiled").is_none());
+        let call = call.with("rounds", "1").with("round-size", "2");
+        assert_eq!(report(&call, "incremental")["rounds"], serde_json::json!([2]));
         let invalid = answer.with("compiled", "/private/foreign.kt");
         assert!(report(&invalid, "incremental").get("compiled").is_none());
     }

@@ -305,6 +305,97 @@ class Adapter {{
         _, _, clean = build(root, "clean " + label, *flags, diagnostics=True)
         assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
 
+    # An annotated source uses a disposable compiler cache. Check both
+    # the diagnostic and a subsequent edit after restarting the server.
+    conversion = src / "Conversion.kt"
+    source = """package demo.app
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.ContributesIntoSet
+@ContributesIntoSet(AppScope::class) @Inject class RealConversion : Runnable {
+    fun convert(title: String?): String { return title?.lowercase() ?: "" }
+    override fun run() = Unit
+}
+"""
+    write(conversion, source)
+    build(root, "conversion base", *flags)
+    write(conversion, source.replace("lowercase()", "toString()"))
+    _, _, warning = build(root, "isolated call", *flags, diagnostics=True)
+    steps = json.loads((root / ".tandoor/why.json").read_text())["modules"][":app"]
+    step = next(s for s in steps if s["step"] == ":app kotlin")
+    assert step["fanout"]["mode"] == "isolated" and step["fanout"]["rounds"] == [2], step
+    assert any(w["file"].endswith("Conversion.kt") for w in warning["warnings"])
+    subprocess.run(["tandoor", "stop"], cwd=root, check=True)
+    write(adapter, imported("OtherDivider"))
+    _, _, after = build(root, "refresh call", *flags, diagnostics=True)
+    for alias, outputs in [("LineDivider", warning), ("OtherDivider", after)]:
+        write(adapter, imported(alias))
+        shutil.rmtree(root / ".tandoor/debug")
+        _, _, clean = build(root, "clean " + alias, *flags, diagnostics=True)
+        assert outputs == clean, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10]
+
+    # Only the dependency changes. Kotlin should find the plain downstream
+    # reader independently, alongside one unchanged lookup witness.
+    middle = root / "feature0/src/main/kotlin/Message.kt"
+    def message(typ):
+        return f'package demo.middle\nfun message(option: {typ}? = null): String = option.toString()\n'
+    write(middle, message("Int"))
+    write(src / "Message.kt", "package demo.app\nfun message(): String = demo.middle.message()\n")
+    build(root, "dependency base", *flags)
+    for typ in ("Long", "Float", "Short"):
+        if typ == "Short":
+            write(src / "Entry1.kt", original.replace("Entry0", "Entry1")
+                  .replace('println("entry")', 'println(demo.middle.message())'))
+            build(root, "add annotated reader", *flags)
+        before = table()
+        write(middle, message(typ))
+        _, _, outputs = build(root, "dependency " + typ, *flags, diagnostics=True)
+        steps = json.loads((root / ".tandoor/why.json").read_text())["modules"][":app"]
+        step = next(s for s in steps if s["step"] == ":app kotlin")
+        if typ == "Short":
+            assert "reused unchanged contributions" not in step["why"], step
+        else:
+            assert "reused unchanged contributions" in step["why"] and table() == before, step
+            assert step["fanout"]["rounds"] == [2] and step["fanout"]["additional"] == 1, step
+        shutil.rmtree(root / ".tandoor/debug")
+        _, _, clean = build(root, "clean dependency " + typ, *flags, diagnostics=True)
+        assert outputs == clean, (typ, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
+
+
+def delegate_witness(root):
+    """Recompiling an unchanged delegate against binary interfaces can reorder methods."""
+    project(root, 4, compose=True)
+    src = root / "app/src/main/kotlin"
+    edit(root, """package demo.app
+import dev.zacsweers.metro.*
+@DependencyGraph(AppScope::class) interface AppGraph { val entries: Set<Runnable> }
+""", 0, 0, "Int", "Clock", 0)
+    (src / "Title.kt").unlink()
+    write(src / "Api.kt", """package demo.app
+import dev.zacsweers.metro.*
+interface Api { fun zebra(): String; val middle: Int; fun apple(): Int }
+@Inject class Real : Api {
+    override fun zebra() = ""
+    override val middle = 1
+    override fun apple() = 2
+}
+@ContributesIntoSet(AppScope::class) @Inject class Entry : Runnable { override fun run() = Unit }
+""")
+    # The only other source without annotations would look like a witness.
+    write(src / "Direct.kt", "package demo.app\nclass Direct(x: Real) : Api by x\n")
+    adapter = src / "Adapter.kt"
+    text = """package demo.app
+import demo.feature0.Service0
+fun make(repo: demo.core.Repository): Any { return Service0(repo) }
+"""
+    write(adapter, text)
+    build(root, "delegate baseline")
+    write(adapter, text.replace("Service0\n", "Service0 as First\n").replace("Service0(repo)", "First(repo)"))
+    _, _, outputs = build(root, "alias beside delegate", "--locked", "--offline")
+    shutil.rmtree(root / ".tandoor/debug")
+    _, _, clean = build(root, "clean delegate", "--locked", "--offline")
+    assert outputs == clean, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)]
+
 
 @contextmanager
 def workspace():
@@ -330,3 +421,5 @@ if __name__ == "__main__":
         os.environ["TANDOOR_KOTLIN_FANOUT"] = "1"
         with workspace() as root:
             contributions(root)
+        with workspace() as root:
+            delegate_witness(root)

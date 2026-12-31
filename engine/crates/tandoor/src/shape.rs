@@ -117,6 +117,9 @@ pub fn delegates(text: &str) -> Option<Vec<String>> {
     for (i, &token) in tokens.iter().enumerate() {
         if token != "by" { continue; }
         let before = &tokens[..i];
+        // A directly preceding val/var declaration is an inferred
+        // delegated property, never a delegated supertype.
+        if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
         if tokens.get(i + 1) == Some(&"lazy") {
             if let Some(start) = before.iter().rposition(|&s| s == ":") {
                 if let [.., "val" | "var", name] = &before[..start] {
@@ -655,7 +658,7 @@ fn body_string_edit(old: &str, new: &str) -> Option<(String, String)> {
 /// invokedynamic concatenation, with U+0001 placeholders for operands.
 /// All indices, instructions, annotations and debug data must match.
 pub fn only_string_changed(old: &[u8], new: &[u8], before: &str, after: &str) -> bool {
-    let Some((a, b)) = changed_constant(old, new) else { return false; };
+    let Some((a, b, _)) = changed_constant(old, new) else { return false; };
     let left = a.len() - a.trim_start_matches('\x01').len();
     let right = a.len() - a.trim_end_matches('\x01').len();
     a.trim_matches('\x01') == before && b.trim_matches('\x01') == after
@@ -668,24 +671,26 @@ pub fn only_string_changed(old: &[u8], new: &[u8], before: &str, after: &str) ->
 // digest and both body checks. An annotation on the class is fine. An edit
 // to its arguments or to any other declaration must fail.
 pub fn metro_string_edit(current: &str, previous_digest: &str, old_class: &[u8], new_class: &[u8]) -> bool {
-    let Some((before, after)) = changed_constant(old_class, new_class) else { return false; };
+    let Some((before, after, string)) = changed_constant(old_class, new_class) else { return false; };
     // The keyword is not a prefix test: an @Inject constructor is common.
     if current.as_bytes().split(|&b| !is_word(b)).any(|w| w == b"const") { return false; }
     let quoted = format!("\"{after}\"");
     let mut matches = current.match_indices(&quoted);
     let Some((at, _)) = matches.next() else { return false; };
-    if matches.next().is_some() || !current[..at].ends_with("(): String = ")
+    let Some((prefix, method)) = current[..at].strip_suffix("(): String = ").and_then(|s| s.rsplit_once("fun ")) else { return false };
+    if matches.next().is_some() || !identifier(method) || prefix.as_bytes().last().is_some_and(|&b| is_word(b))
         || !current[at + quoted.len()..].split('\n').next().unwrap().trim().is_empty() { return false; }
     let mut old = current.to_owned();
     old.replace_range(at + 1..at + 1 + after.len(), before);
     if &blake3::hash(old.as_bytes()).to_hex()[..32] != previous_digest { return false; }
     let Some((a, b)) = body_string_edit(&old, current) else { return false; };
     a == before && b == after && metro_bodies(old.as_bytes()).is_some_and(|key| metro_bodies(current.as_bytes()) == Some(key))
+        && single_string_load(old_class, string, method.as_bytes()).is_some()
 }
 
 // The first differing pool entry must be a Utf8 followed by its String.
 // All other bytes (including the instructions using this entry) must match.
-fn changed_constant<'a, 'b>(old: &'a [u8], new: &'b [u8]) -> Option<(&'a str, &'b str)> {
+fn changed_constant<'a, 'b>(old: &'a [u8], new: &'b [u8]) -> Option<(&'a str, &'b str, u16)> {
     let mut r = R { b: old, i: 8 };
     let n = usize::from(r.u2().ok()?);
     let mut i = 1;
@@ -703,7 +708,7 @@ fn changed_constant<'a, 'b>(old: &'a [u8], new: &'b [u8]) -> Option<(&'a str, &'
                 if old[r.i..] != new[next.i..] || r.u1().ok()? != 8 || usize::from(r.u2().ok()?) != i {
                     return None;
                 }
-                return Some((std::str::from_utf8(text).ok()?, std::str::from_utf8(candidate).ok()?));
+                return Some((std::str::from_utf8(text).ok()?, std::str::from_utf8(candidate).ok()?, (i + 1) as u16));
             }
             3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4).ok()?; }
             5 | 6 => { r.take(8).ok()?; i += 1; }
@@ -716,15 +721,85 @@ fn changed_constant<'a, 'b>(old: &'a [u8], new: &'b [u8]) -> Option<(&'a str, &'
     None
 }
 
-/// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
-pub fn class(b: &[u8]) -> Result<Option<Hash>, String> {
-    let mut r = R { b, i: 8 };
+// The byte comparison fixes every index and instruction in both classes.
+// A shared constant could still change two methods at once. Require the
+// named method to load it and return immediately, and rule out other uses.
+fn single_string_load(b: &[u8], string: u16, method: &[u8]) -> Option<()> {
+    let mut r = R { b, i: 0 };
+    if r.u4().ok()? != 0xcafebabe { return None; }
+    r.take(4).ok()?;
+    let (utf, pool) = class_pool(&mut r).ok()?;
+    let text = (string - 1).to_be_bytes();
+    // Only the verified String may reference this Utf8 in the pool.
+    for (i, &(tag, p)) in pool.iter().enumerate() {
+        if i == usize::from(string) { continue; }
+        if matches!(tag, 7 | 8 | 12 | 16 | 19 | 20) && b[p..p + 2] == text
+            || tag == 12 && b[p + 2..p + 4] == text { return None; }
+    }
+    let name = |i: u16| utf.get(usize::from(i)).copied().filter(|s| !s.is_empty() && i != string - 1);
+    let [hi, lo] = string.to_be_bytes();
+    let narrow = [0x12, lo];
+    let wide = [0x13, hi, lo];
+    // Attribute references (including ConstantValue and bootstrap arguments)
+    // are u2. False matches in opaque data or instruction operands decline.
+    let other = |data: &[u8]| data.windows(2).any(|w| w == text || w == [hi, lo]);
+    r.take(6).ok()?; // access, this, super
+    let interfaces = r.u2().ok()?;
+    r.take(2 * usize::from(interfaces)).ok()?;
+    let mut found = false;
+    for part in ["field", "method", "class"] {
+        let count = if part == "class" { 1 } else { r.u2().ok()? };
+        for _ in 0..count {
+            let target = if part == "class" { false } else {
+                r.u2().ok()?;
+                let member = name(r.u2().ok()?)?;
+                let desc = name(r.u2().ok()?)?;
+                part == "method" && member == method && desc == b"()Ljava/lang/String;"
+            };
+            for _ in 0..r.u2().ok()? {
+                let (attr, data) = r.attribute().ok()?;
+                if name(attr)? != b"Code" {
+                    if other(data) { return None; }
+                    continue;
+                }
+                if part != "method" { return None; }
+                let mut code = R { b: data, i: 4 }; // max_stack, max_locals
+                let size = code.u4().ok()? as usize;
+                let insns = code.take(size).ok()?;
+                if target {
+                    if found || !((hi == 0 && insns == [0x12, lo, 0xb0]) || insns == [0x13, hi, lo, 0xb0]) { return None; }
+                    found = true;
+                } else if hi == 0 && insns.windows(2).any(|w| w == narrow) || insns.windows(3).any(|w| w == wide) {
+                    return None;
+                }
+                let handlers = code.u2().ok()?;
+                if target && handlers != 0 { return None; }
+                code.take(8 * usize::from(handlers)).ok()?;
+                for _ in 0..code.u2().ok()? {
+                    let (attr, data) = code.attribute().ok()?;
+                    if !matches!(name(attr)?, b"LineNumberTable" | b"StackMapTable") && other(data) { return None; }
+                }
+                if code.i != data.len() { return None; }
+            }
+        }
+    }
+    (found && r.i == b.len()).then_some(())
+}
+
+fn class_pool<'a>(r: &mut R<'a>) -> Result<(Vec<&'a [u8]>, Vec<(u8, usize)>), String> {
     let n = r.u2()? as usize; let mut utf: Vec<&[u8]> = vec![&[]; n]; let mut at = vec![(0u8, 0usize); n]; let mut k = 1;
     while k < n {
         let t = r.u1()?; at[k] = (t, r.i);
         match t { 1 => { let l = r.u2()? as usize; utf[k] = r.take(l)?; } 3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4)?; } 5 | 6 => { r.take(8)?; k += 1; } 7 | 8 | 16 | 19 | 20 => { r.take(2)?; } 15 => { r.take(3)?; } _ => return Err(format!("unknown constant {t}")) }
         k += 1;
     }
+    Ok((utf, at))
+}
+
+/// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
+pub fn class(b: &[u8]) -> Result<Option<Hash>, String> {
+    let mut r = R { b, i: 8 };
+    let (utf, at) = class_pool(&mut r)?;
     let u = |i: u16| utf.get(i as usize).copied().unwrap_or(&[]);
     // A constant by what it says, not by its number, which moves with every edit.
     let konst = |h: &mut Hasher, i: u16| { let (t, p) = at.get(i as usize).copied().unwrap_or((0, 0)); h.update(&[t]); match t { 1 => { h.update(utf[i as usize]); } 7 | 8 => { h.update(u(u16::from_be_bytes([b[p], b[p + 1]]))); } 3 | 4 => { h.update(&b[p..p + 4]); } 5 | 6 => { h.update(&b[p..p + 8]); } _ => {} } h.update(&[0]); };
@@ -832,6 +907,11 @@ fn el_refs(r: &mut R, out: &mut Vec<u16>) -> Result<(), String> {
 struct R<'a> { b: &'a [u8], i: usize }
 impl<'a> R<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> { let s = self.b.get(self.i..self.i + n).ok_or("the class file ends too early")?; self.i += n; Ok(s) }
+    fn attribute(&mut self) -> Result<(u16, &'a [u8]), String> {
+        let name = self.u2()?;
+        let len = self.u4()? as usize;
+        Ok((name, self.take(len)?))
+    }
     fn u1(&mut self) -> Result<u8, String> { Ok(self.take(1)?[0]) }
     fn u2(&mut self) -> Result<u16, String> { let s = self.take(2)?; Ok(u16::from_be_bytes([s[0], s[1]])) }
     fn u4(&mut self) -> Result<u32, String> { let s = self.take(4)?; Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) }
@@ -910,15 +990,56 @@ mod tests {
         }
     }
 
+    // A minimal class with one or two methods returning the same pool entry.
+    fn literal_class(s: &str, wide: bool, shared: bool, descriptor: &str) -> Vec<u8> {
+        let mut b = b"\xca\xfe\xba\xbe\0\0\0=".to_vec();
+        let string = if wide { 256u16 } else { 11 };
+        b.extend((string + 1).to_be_bytes());
+        let utf = |b: &mut Vec<u8>, text: &str| {
+            b.push(1);
+            b.extend((text.len() as u16).to_be_bytes());
+            b.extend(text.as_bytes());
+        };
+        for name in ["C", "java/lang/Object", "Code", "toString", "stable", descriptor, "unused"] {
+            utf(&mut b, name);
+        }
+        b.extend([7, 0, 1, 7, 0, 2]); // #8 C, #9 Object
+        for _ in 11..string { b.extend([3, 0, 0, 0, 0]); }
+        utf(&mut b, s);
+        b.push(8);
+        b.extend((string - 1).to_be_bytes());
+        b.extend([0, 33, 0, 8, 0, 9, 0, 0, 0, 0, 0, 1 + u8::from(shared)]);
+        let len = if wide { 4 } else { 3 };
+        for name in 4..=4 + u8::from(shared) {
+            b.extend([0, 1, 0, name, 0, 6, 0, 1, 0, 3, 0, 0, 0, 12 + len]);
+            b.extend([0, 1, 0, 1, 0, 0, 0, len]);
+            if wide { b.extend([0x13, 1, 0]); } else { b.extend([0x12, 11]); }
+            b.extend([0xb0, 0, 0, 0, 0]);
+        }
+        b.extend([0, 0]);
+        b
+    }
+
+    #[test]
+    fn metro_literal_requires_one_load_in_the_named_string_method() {
+        let old = "class C { override fun toString(): String = \"old\"\nfun stable(): String = Flags.VALUE\n}";
+        let valid = |src: &str, wide, shared, desc: &str| {
+            let digest = blake3::hash(src.as_bytes()).to_hex();
+            super::metro_string_edit(&src.replace("old", "edited"), &digest[..32],
+                &literal_class("old", wide, shared, desc), &literal_class("edited", wide, shared, desc))
+        };
+        for wide in [false, true] {
+            let desc = "()Ljava/lang/String;";
+            assert!(valid(old, wide, false, desc));
+            assert!(!valid(old, wide, true, desc));
+            assert!(!valid(&old.replace("toString", "other"), wide, false, desc));
+            assert!(!valid(old, wide, false, "()Ljava/lang/Object;"));
+        }
+    }
+
     #[test]
     fn metro_literal_must_recover_the_whole_source_and_leave_declarations_alone() {
-        let class = |s: &str| {
-            let mut b = b"\xca\xfe\xba\xbe\0\0\0=\0\x03\x01".to_vec();
-            b.extend((s.len() as u16).to_be_bytes());
-            b.extend(s.as_bytes());
-            b.extend([8, 0, 1, 0]);
-            b
-        };
+        let class = |s: &str| literal_class(s, false, false, "()Ljava/lang/String;");
         let valid = |old: &str, new: &str, a: &[u8], b: &[u8]| {
             let digest = blake3::hash(old.as_bytes()).to_hex();
             super::metro_string_edit(new, &digest[..32], a, b)
@@ -979,6 +1100,8 @@ mod tests {
         let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
             val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
         assert_eq!(delegates(generated), api);
+        assert_eq!(delegates("val repo by lazy { Repo() }"), Some(vec![]));
+        assert_eq!(delegates("class W(val x: Api) : Api by x { val n by lazy { 1 } }"), api);
         assert_eq!(delegates("class Wrapper(x: Api): Api by x"), api);
         assert_eq!(delegates("class W(x: Api) : Api by lazy { x }"), api);
         // KotlinPoet still quotes words that were keywords once.

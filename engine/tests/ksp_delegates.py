@@ -78,7 +78,7 @@ def helper(value=1, more="", type="Int"):
     return f"package edits.lib\nclass Helper {{\n    fun value(): {type} {{ return {value} }}\n{more}}}\n"
 
 
-def project(root, metro, external, contributed=True):
+def project(root, metro, external, contributed=True, *, upstream=False):
     write(root / "tandoor.xdl", """project {
   name "delegates"
   tools { kotlin "2.4.21", ksp "2.3.12" }
@@ -86,7 +86,8 @@ def project(root, metro, external, contributed=True):
 }
 """)
     plugin = '  metro { version "1.6.0" }\n' if metro else ""
-    implementation = "    implementation [:projects.api]\n" if external else ""
+    dependency = "low" if upstream else "api" if external else None
+    implementation = f"    implementation [:projects.{dependency}]\n" if dependency else ""
     write(root / "lib/tandoor.xdl", f"""jvmLibrary {{
 {plugin}  dependencies {{
 {implementation}    ksp [:projects.codegen]
@@ -145,6 +146,20 @@ import dev.zacsweers.metro.Inject
         return src, api / "Api.kt"
     write(src / "Api.kt", API)
     write(src / "Parent.kt", PARENT)
+    if metro and contributed:
+        # Independent of the generated wrapper's interface closure.
+        # When Direct changes, adding Manual.kt also adds a second delegate.
+        write(src / "Manual.kt", API.replace("Api", "Manual").replace("Parent", "ManualParent")
+              + "class Nested(x: Secondary) : Secondary by x\n")
+        write(src / "Secondary.kt", PARENT.replace("Parent", "Secondary"))
+        write(src / "ManualParent.kt", PARENT.replace("Parent", "ManualParent"))
+        write(src / "Counter.kt", "package edits.lib\nclass Counter { fun value(): Int = 1 }\n")
+        write(src / "Direct.kt", """package edits.lib
+class Direct(x: Manual) : Manual by x {
+    fun score(): Int { return 1 }
+    fun read(counter: Counter): Int = counter.value().toInt()
+}
+""")
     return src, src / "Api.kt"
 
 
@@ -155,11 +170,12 @@ def build(root, label):
     why = {s["step"]: s["why"] for s in json.loads(result.stdout)["steps"]}
     print(f"{label:28} {why.get(':lib kotlin', 'not compiled')}", flush=True)
     out = root / ".tandoor"
-    files = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest()
-             for p in out.rglob("*.class") if "/lib/kotlin/" in str(p)}
+    files = {}
+    for module in (("lib", "low") if (root / "low").exists() else ("lib",)):
+        folder, = out.glob(f"*/{module}")
+        for p in [folder / "names", *(folder / "kotlin").rglob("*.class")]:
+            files[str(p.relative_to(out))] = hashlib.sha256(p.read_bytes()).hexdigest()
     assert any(p.endswith("/Wrapper.class") for p in files), sorted(files)
-    names, = out.glob("*/lib/names")
-    files["names"] = hashlib.sha256(names.read_bytes()).hexdigest()
     return why, files
 
 
@@ -169,6 +185,23 @@ def graph_time(root):
 
 def check(root, metro, external, contributed=True):
     src, api = project(root, metro, external, contributed)
+    if metro and contributed and not external:
+        # The star adds an extension with a more specific receiver only Shadow uses.
+        write(src / "Ui.kt", "package edits.ui\nfun String.roundCorners() = Unit\nfun String?.isNullOrBlank() = false\n")
+        sheet = "package edits.lib\nimport edits.ui.roundCorners\nfun String.show() { run { roundCorners() } }\n"
+        shadow = sheet.replace("show()", "shadow()").replace("roundCorners()", "roundCorners(); isNullOrBlank()")
+        write(src / "Sheet.kt", sheet)
+        write(src / "Shadow.kt", shadow)
+        # Only one of these public functions has a generated caller.
+        message = src / "Message.kt"
+        source = """package edits.lib
+fun message(option: Int? = null): String = option.toString()
+fun used(option: Int? = null): String = option.toString()
+"""
+        write(message, source)
+        provider = root / "codegen/src/main/kotlin/Provider.kt"
+        write(provider, provider.read_text().replace(".first()", '.first { it.fileName == "Helper.kt" }')
+              .replace("fun v(): Int", "fun read(): String = used(); fun v(): Int"))
     name = ("metro" if metro else "plain") + (" external" if external else " local") + ("" if contributed else " injected")
     build(root, name)
     reordered = api.read_text().replace("    fun zebra(): String\n", "").replace(
@@ -177,10 +210,19 @@ def check(root, metro, external, contributed=True):
              ("body again", src / "Helper.kt", helper(3))]
     if metro and contributed and not external:
         other = src / "Other.kt"
+        edited = source.replace("message(option: Int", "message(option: Long")
         edits[1:1] = [
+            ("wildcard", src / "Sheet.kt", sheet.replace("edits.ui.roundCorners", "edits.ui.*")),
+            ("shadowed extension", src / "Shadow.kt", shadow.replace("edits.ui.roundCorners", "edits.ui.*")),
+            ("independent signature", message, edited),
+            ("generated caller", message, edited.replace("used(option: Int", "used(option: Long")),
             ("nested literal", other, other.read_text().replace('"nested"', '"changed"')),
             ("literal after restart", other, other.read_text().replace('"nested"', '"again"')),
         ]
+        direct = src / "Direct.kt"
+        edits.append(("body of handwritten delegate", direct, direct.read_text().replace("return 1", "return 2")))
+        counter = src / "Counter.kt"
+        edits.append(("implicit handwritten delegate", counter, counter.read_text().replace(": Int", ": Long")))
     # The wrapper mentions this class, so Kotlin compiles it again.
     edits.append(("signature", src / "Helper.kt", helper(3, "    fun more(): Int { return 1 }\n")))
     # Kotlin finds out that the wrapper is affected after a first round without it.
@@ -216,6 +258,17 @@ def check(root, metro, external, contributed=True):
         why, files = build(root, f"{name}, {label}")
         reason = why.get(":lib kotlin")
         assert reason, why
+        if label == "implicit handwritten delegate":
+            assert "full compilation after Kotlin delegation check" in reason, reason
+        if label in ("wildcard", "shadowed extension", "independent signature", "generated caller"):
+            report = json.loads((root / ".tandoor/why.json").read_text())
+            fanout = next(s["fanout"] for s in report["modules"][":lib"] if s["step"] == ":lib kotlin")
+            if label in ("wildcard", "independent signature"):
+                assert "reused unchanged contributions" in reason, reason
+                assert fanout["rounds"] == [2] and fanout["generated"] == 0, fanout
+                assert fanout["requested"] == 2 and fanout["added"] == 1, fanout
+            else:
+                assert fanout["mode"] == "retry", fanout
         if metro and contributed and not external and label in ("nested literal", "literal after restart", "body again"):
             report = json.loads((root / ".tandoor/why.json").read_text())
             fanout = next(s["fanout"] for s in report["modules"][":lib"] if s["step"] == ":lib kotlin")
@@ -253,12 +306,56 @@ def check(root, metro, external, contributed=True):
         assert not different, (name, label, different)
 
 
+def downstream(root):
+    # A single changed package member reaches one plain caller in a library
+    # with a generated delegated wrapper and two local interface sources.
+    src, _ = project(root, True, False, upstream=True)
+    write(src / "Downstream.kt", "package edits.lib\nfun read(): String = edits.low.message()\n")
+    write(root / "low/tandoor.xdl", 'jvmLibrary { metro { version "1.6.0" } }\n')
+    low = root / "low/src/main/kotlin"
+    write(low / "Entry.kt", f"package edits.low\n{CONTRIBUTED}class Entry : Runnable {{ override fun run() = Unit }}\n")
+    write(low / "Graph.kt", """package edits.low
+import dev.zacsweers.metro.*
+@DependencyGraph(AppScope::class) interface Graph { val all: Set<Runnable> }
+""")
+    write(low / "Empty.kt", "")
+    write(low / "Reader.kt", "package edits.low\nfun reader(): String = message()\n")
+    message = low / "Message.kt"
+    original = "package edits.low\nfun message(option: Int? = null): String = option.toString()\n"
+    write(message, original)
+    _, before = build(root, "upstream baseline")
+    write(message, original.replace("Int?", "Long?"))
+    why, files = build(root, "upstream signature")
+    report = json.loads((root / ".tandoor/why.json").read_text())
+    for module in (":low", ":lib"):
+        step = module + " kotlin"
+        fanout = next(s["fanout"] for s in report["modules"][module] if s["step"] == step)
+        assert "reused unchanged contributions" in why[step], (why[step], fanout)
+        assert fanout["mode"] == "incremental" and fanout["generated"] == 0, fanout
+        if module == ":low":
+            assert fanout["rounds"] == [2, 3], fanout
+        else:
+            assert fanout["rounds"] in ([2], [3]) and fanout["additional"] == 1, fanout
+    reader, = [p for p in files if p.endswith("/DownstreamKt.class")]
+    assert before[reader] != files[reader], "the caller must use the new default argument descriptor"
+    shutil.rmtree(root / ".tandoor")
+    _, clean = build(root, "clean upstream signature")
+    different = sorted(p for p in files.keys() | clean.keys() if files.get(p) != clean.get(p))
+    assert not different, different
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keep", type=Path, help="use this new folder and leave it in place")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         base = args.keep or Path(temp)
+        root = base / "downstream"
+        root.mkdir(parents=True)
+        try:
+            downstream(root)
+        finally:
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)
         for case in ((False, False), (False, True), (True, False), (True, True), (True, False, False)):
             root = base / "".join(str(int(x)) for x in case)
             root.mkdir(parents=True)

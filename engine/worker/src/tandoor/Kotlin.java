@@ -158,7 +158,24 @@ final class Kotlin {
             if (in.on("verify-readers") && !names.of.keySet().equals(new HashSet<>(out.all("compiled"))))
                 return;
             boolean merge = in.m.containsKey("ic") && in.one("changes").equals("known");
-            if (names.save(Path.of(in.one("names")), merge, new HashSet<>(in.all("source"))))
+            if (merge) {
+                // Resolving a delegated supertype records a lookup in its
+                // source. Check implicit inputs before accepting this compile.
+                // With a silent tracker no source can be ruled out.
+                var explicit = new HashSet<>(in.all("modified"));
+                explicit.addAll(in.all("alias-witness"));
+                for (String file : in.all("source")) {
+                    if (file.endsWith(".kt") && !explicit.contains(file)
+                            && (names.of.isEmpty() || names.of.containsKey(file)))
+                        out.put("implicit-source", file);
+                }
+            }
+            // A disposable two-source run checks its lookups against a
+            // copy of the complete previous module. Never truncate it.
+            var ledger = in.all("ledger-source");
+            if (!ledger.isEmpty() && (!in.on("verify-metro") || merge || out.all("compiled").size() != 2)) return;
+            if (names.save(Path.of(in.one("names")), merge || !ledger.isEmpty(),
+                    new HashSet<>(ledger.isEmpty() ? in.all("source") : ledger)))
                 out.put("metro-verified", "true");
         }
     }
@@ -172,6 +189,14 @@ final class Kotlin {
             var loader = new URLClassLoader(new java.net.URL[] { location }, compiler);
             return (UnaryOperator<byte[]>) loader.loadClass("tandoor.Abi").getConstructor().newInstance();
         } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+    }
+
+    @SuppressWarnings("unchecked")
+    static void methodEdit(Msg in, Msg out, Log log) throws Exception {
+        var writer = ABI.computeIfAbsent(anyChain(in).getClass().getClassLoader(), Kotlin::abiWriter);
+        var check = (java.util.function.BiPredicate<byte[], byte[]>) writer;
+        if (check.test(Files.readAllBytes(Path.of(in.one("before"))), Files.readAllBytes(Path.of(in.one("after")))))
+            out.put("one-method", "true");
     }
 
     /** Read the complete output, including unchanged files left by IC. Only

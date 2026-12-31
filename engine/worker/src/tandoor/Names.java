@@ -66,11 +66,13 @@ final class Names implements CompilerLookupTracker {
     private final Map<String, Edits> edits = new HashMap<>();
     private Set<String> modified = Set.of();
     private final boolean verify;
+    private final boolean isolatedCall;
     private List<String> witnesses = List.of();
 
-    Names() { verify = false; }
+    Names() { verify = isolatedCall = false; }
     Names(Msg in) {
         verify = in.on("verify-metro");
+        isolatedCall = !in.all("ledger-source").isEmpty();
         if (verify) modified = Set.copyOf(in.all("modified"));
         witnesses = in.all("witness");
         var files = in.all("rename-file");
@@ -120,11 +122,12 @@ final class Names implements CompilerLookupTracker {
 
     // Compare against the original row throughout. A swap, fan-out or
     // repeated use must not depend on the order of the substitutions.
-    private static boolean explain(Change change, Edits edit, long[] old, Set<Long> allowed) {
+    private boolean explain(Change change, Edits edit, long[] old, Set<Long> allowed) {
         var scopes = edit.scopes.get(change.target());
         if (scopes.isEmpty() || scopes.stream().anyMatch(Names::plugin)) return false;
         String from = change.from(), to = change.to();
         int a = from.lastIndexOf('.'), b = to.lastIndexOf('.');
+        if (isolatedCall && (a >= 0 || b >= 0 || edit.probes != null)) return false;
         if (change.alias() && a >= 0) {
             String owner = from.substring(0, a);
             long declaration = hash(owner, change.target());
@@ -178,6 +181,7 @@ final class Names implements CompilerLookupTracker {
         // change package probes as well as the CharSequence receiver read.
         boolean string = scopes.contains("kotlin.String")
             && Arrays.binarySearch(old, hash("kotlin.String", from)) >= 0;
+        if (isolatedCall && !string) return false;
         // For a simultaneous rename and star change the old spelling
         // may no longer occur in any lookup. Verify the non-star scopes
         // normally and account for the retired probes independently.

@@ -607,7 +607,7 @@ impl Engine {
                 self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
             }
         }
-        self.finish_ksp(&at, dirs, &mut r, known, local)?;
+        self.finish_ksp(&at, dirs, &mut r, valid, known, local)?;
         self.done(&step, r);
         if restored { self.worked(&step, t, "restored previous KSP outputs"); }
         else if cached { self.worked(&step, t, crate::cache::RESTORED); }
@@ -1109,7 +1109,7 @@ impl Engine {
         // bounded history as the application.
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
         let together = if old.is_some() || delegated_library || can_seed {
-            self.delegation_index.delegated_sources(&at.join("ksp"), &r)?
+            self.delegation_index.delegated_sources(&at.join("ksp"), &r, &modified)?
         } else { Ok(ksp::Delegation::default()) };
         let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
         if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
@@ -1196,6 +1196,10 @@ impl Engine {
                         let total_changed = seed_mod.len() + seed_rem.len();
                         if total_changed > 0 && total_changed * 4 <= r.files.len()
                             && together.is_ok()
+                            // The initial delegation scan predates the seed diff.
+                            // Never restore a seed missing manually edited wrapper roots.
+                            && seed_mod.iter().all(|p| !p.ends_with(".kt") || fs::read_to_string(p)
+                                .is_ok_and(|s| !s.contains("by") || crate::shape::delegates(&s).is_some_and(|v| v.is_empty())))
                             && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"], &tree)
                         {
                             modified = seed_mod;
@@ -1252,6 +1256,7 @@ impl Engine {
             edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
         }
         let mut compile_tools = None;
+        let mut package_before = None;
         let mut valid_ic = true;
         if restored {
             why = "restored previous Kotlin outputs".into();
@@ -1287,17 +1292,28 @@ impl Engine {
                     snapshot = checked;
                     answer
                 })
+            } else if old.is_some() && incremental {
+                self.unpublished(q.clone()).and_then(|answer| {
+                    if ksp::late_delegation(&at, &answer.msg) {
+                        self.forget(&step)?;
+                        why.push_str(", full compilation after Kotlin delegation check");
+                        return self.retry_kotlin(&at, q);
+                    }
+                    self.publish_warnings(&answer);
+                    Ok(answer)
+                })
             } else { self.call(q) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if trace {
-                let mode = if why.contains("full compilation after Metro lookup check") || why.contains("isolated string check declined") { "retry" }
+                let mode = if why.contains("full compilation after Kotlin delegation check") || why.contains("full compilation after Metro lookup check") || why.contains("isolated body check declined") { "retry" }
                     else if incremental && old.is_some() { "incremental" } else { "full" };
                 let report = crate::lookups::fanout(&a.msg, &r.files, &modified, extra, mode, &self.dir);
                 self.fanout.lock().unwrap().insert(step.clone(), report);
             }
             // A failed diagnostic cache write must not invalidate a good build
             // or leave stale warnings eligible for IC or exact undo.
+            package_before = a.msg.get("package-before").map(str::to_owned);
             if reuse_contributions { valid_ic = crate::metro::Local::save(&at, &r, &a); }
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
@@ -1313,6 +1329,12 @@ impl Engine {
             self.look_abi(&abi_id, &abi, &out, &tools, snapshot)?;
         } else {
             self.index(&step, &out, &tools, snapshot, restored_classes)?;
+        }
+        let id = if emit { &abi_id } else { &step };
+        if let Some(before) = package_before {
+            if let Some(after) = self.ver(id) {
+                self.package_edits.lock().unwrap().insert(id.clone(), (before, after.all));
+            }
         }
         // Nobody knows what a third-party plugin writes, in its folders or into the classes.
         let foreign: Vec<&str> = reports.then_some("compose").into_iter()

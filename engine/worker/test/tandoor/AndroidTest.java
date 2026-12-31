@@ -196,6 +196,19 @@ public final class AndroidTest {
         extension.save(saved, false, sources);
         check("keep receiver and add package probe", Arrays.equals(accepted, Files.readAllBytes(saved)));
 
+        for (String scope : List.of("kotlin.String", "demo.Title")) {
+            var previous = new Names();
+            previous.recordLookup("Screen.kt", scope, null, "lowercase");
+            previous.recordLookup("Graph.kt", "demo", null, "graph");
+            previous.save(saved, false, sources);
+            var call = new Names(new Msg().put("verify-metro", "true").put("modified", "Screen.kt")
+                .put("ledger-source", "Screen.kt").put("ledger-source", "Graph.kt")
+                .put("rename-file", "Screen.kt").put("rename-package", "demo")
+                .put("rename-from", "lowercase").put("rename-to", "toString"));
+            call.recordLookup("Screen.kt", scope, null, "toString");
+            check("isolated call on " + scope, call.save(saved, true, sources) == scope.equals("kotlin.String"));
+        }
+
         // A partial compile can omit graph reads even in files it recompiles
         // unchanged. An edited second file cannot establish that omission.
         var files = Set.of("Screen.kt", "Other.kt", "Graph.kt");
