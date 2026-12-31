@@ -77,5 +77,20 @@ def ready():
         print(Path(program).parent, file=out)
 
 
+def packages():
+    """Waits for the SDK packages. A program that does not know of late ones would build without them, so it gets them all now."""
+    if env("NDK_LATER") not in ("true", "false"):
+        sys.exit("ndk-later is true or false")
+    later = env("NDK_LATER") == "true"
+    if later and b"TANDOOR_SDK_ARRIVING" not in Path(env("PROGRAM")).read_bytes():
+        print("This engine cannot wait for the NDK, so this step does")
+        later = False
+    subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve().parents[2] / "engine/sdk_packages.py"), "--finish",
+                    *(["--later", "ndk;"] if later else [])], check=True)
+    if later:
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+            print(f"TANDOOR_SDK_ARRIVING={env('TANDOOR_SDK_ARRIVING')}", file=out)
+
+
 if __name__ == "__main__":
-    {"pin": pin, "compile": compile_, "ready": ready}[sys.argv[1]]()
+    {"pin": pin, "compile": compile_, "ready": ready, "packages": packages}[sys.argv[1]]()

@@ -346,7 +346,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let sdk_root = self.sdk_root()?;
+        let sdk_root = self.sdk_root_without_ndk()?;
         let aidl_bin = android(tandoor_android::aidl::find_binary(&sdk_root, self.p.android_build_tools.as_deref(), a.compile_sdk))?;
         let framework = self.sdk(a)?.boot.parent().map(|d| d.join("framework.aidl")).filter(|f| f.is_file());
         // Include roots ordered highest precedence first: own strongest-to-weakest, then compile deps.
