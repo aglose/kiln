@@ -57,7 +57,7 @@ build from source. This flow is separate from the versioned archives below.
 
 A new JVM spends most of a clean build on compiling D8 and R8 to machine code. For known versions Tandoor therefore runs them
 as a program that was compiled ahead of time from the same jar. The build asks for nothing and says nothing: it downloads the
-program in the background (about 100 MB) and keeps it in the store. Until it is there, the JVM does the work.
+program in the background (about 140 MB) and keeps it in the store. Until it is there, the JVM does the work.
 
 The program is used only if all of this is true:
 
