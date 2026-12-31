@@ -10,14 +10,16 @@ final class Trace {
         this.in = in; out = in.one("out");
         on = "known".equals(in.opt("changes", null));
         if (!on) return;
-        var target = Thread.currentThread();
         sampler = new Thread(() -> {
             while (!end) {
-                var stack = target.getStackTrace(); samples++;
-                var once = new LinkedHashSet<String>();
-                for (var f : stack) once.add(f.getClassName().replace("org.jetbrains.kotlin.", "") + "." + f.getMethodName());
-                for (var f : once) seen.merge(f, 1, Integer::sum);
-                if (stack.length > 0) own.merge(stack[0].getClassName() + "." + stack[0].getMethodName(), 1, Integer::sum);
+                samples++;
+                for (var stack : Thread.getAllStackTraces().values()) {
+                    var once = new LinkedHashSet<String>(); boolean kotlin = false, outer = false;
+                    for (var f : stack) { var n = f.getClassName(); kotlin |= n.startsWith("org.jetbrains.kotlin.") || n.startsWith("dev.zacsweers."); outer |= n.startsWith("tandoor."); once.add(n.replace("org.jetbrains.kotlin.", "") + "." + f.getMethodName()); }
+                    if (!kotlin || outer) continue;
+                    for (var f : once) seen.merge(f, 1, Integer::sum);
+                    own.merge(stack[0].getClassName() + "." + stack[0].getMethodName(), 1, Integer::sum);
+                }
                 try { Thread.sleep(50); } catch (InterruptedException e) { return; }
             }
         });
