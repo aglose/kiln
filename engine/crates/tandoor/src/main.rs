@@ -12,6 +12,7 @@ mod compose;
 mod compose_resources;
 mod databinding;
 mod device;
+mod dex_warnings;
 mod instrument;
 mod edit;
 mod engine;
