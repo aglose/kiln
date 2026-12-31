@@ -16,10 +16,15 @@ fn socket(root: &Path) -> Option<PathBuf> {
     let f = dir.join(format!("{}.sock", &hash([root.to_string_lossy(), crate::engine::out_dir(root).to_string_lossy()].map(|x| x.into_owned()))[..16])); (f.as_os_str().len() < 100).then_some(f)
 }
 /// The program and what of the environment has a say in a build.
-fn identity() -> String {
-    let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+fn identity() -> Option<String> {
+    // An upgrade can preserve mtime. Include the file identity and change
+    // time without reading the binary on every command.
+    use std::os::unix::fs::MetadataExt;
+    let exe = fs::metadata(std::env::current_exe().ok()?).ok()?;
+    let file = format!("{}:{}:{}:{}:{}:{}:{}", exe.dev(), exe.ino(), exe.size(),
+        exe.mtime(), exe.mtime_nsec(), exe.ctime(), exe.ctime_nsec());
     let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("TANDOOR_") || ["JAVA_HOME", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVACMD", "KONAN_DATA_DIR", "DEVELOPER_DIR", "SDKROOT", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort(); env.extend(crate::cache::secrets().map(|(k, v)| format!("{k}={}", v.to_string_lossy())));
-    hash([exe.to_string(), env.join("\n")])
+    Some(hash([file, env.join("\n")]))
 }
 fn user() -> u32 { fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).or_else(|_| fs::metadata(std::env::var_os("HOME").unwrap_or_default()).map(|m| std::os::unix::fs::MetadataExt::uid(&m))).unwrap_or(0) }
 
@@ -28,6 +33,12 @@ pub static STAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Sends a command to the server and shows its answer. `None`: there is no server and none could be started.
 pub fn ask(root: &Path, args: &[String], start: bool) -> Res<Option<u8>> {
+    // Without metadata, run this command in the client. Stop does not
+    // require a matching identity and still has to reach the old process.
+    let me = if start {
+        let Some(me) = identity() else { return Ok(None) };
+        me
+    } else { "stop".into() };
     let Some(at) = socket(root) else { return Ok(None) }; let mut s = match UnixStream::connect(&at) {
         Ok(s) => s, Err(_) if !start => return Ok(None),
         Err(_) => {
@@ -40,13 +51,14 @@ pub fn ask(root: &Path, args: &[String], start: bool) -> Res<Option<u8>> {
     if args.iter().any(|a| a.contains('\n')) { return Err("an argument with a line break".into()); }
     // The build files may ask for values of the environment, and that is the one of this command.
     let env: std::collections::HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
-    s.write_all(format!("{}\n{}\n{}\n\n", identity(), serde_json::to_string(&env).map_err(|e| e.to_string())?, args.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(format!("{}\n{}\n{}\n\n", me, serde_json::to_string(&env).map_err(|e| e.to_string())?, args.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
     for l in BufReader::new(s).lines() { let l = l.map_err(|e| e.to_string())?; match l.split_at_checked(1) { Some(("o", t)) => println!("{t}"), Some(("e", t)) => eprintln!("{t}"), Some(("x", t)) => return Ok(Some(t.parse().unwrap_or(1))), Some(("n", _)) => return ask(root, args, start), _ => {} } }
     Err("Tandoor's server ended in the middle of the work; .tandoor/server.log may say why".into())
 }
 pub type Out = Arc<dyn Fn(char, &str) + Send + Sync>;
 /// Answers commands until it is told to stop or nobody has asked for a long time. One command at a time; only `stop` does not wait.
 pub fn serve(root: &Path, run: impl Fn(&[String], &mut Option<Engine>, &Out) -> u8) -> Res {
+    let me = identity().ok_or("cannot identify the server executable")?;
     STAYS.store(true, std::sync::atomic::Ordering::Relaxed);
     let at = socket(root).ok_or("there is no private folder for the socket")?; if UnixStream::connect(&at).is_ok() { return Ok(()); } let _ = fs::remove_file(&at); let l = UnixListener::bind(&at).map_err(|e| format!("{}: {e}", at.display()))?;
     // Since when nothing is asked, and how many commands are waiting or at work.
@@ -58,7 +70,7 @@ pub fn serve(root: &Path, run: impl Fn(&[String], &mut Option<Engine>, &Out) -> 
         if args[2] == "stop" { let _ = fs::remove_file(&at); let _ = s.write_all(b"x0\n"); std::process::exit(0); }
         let mut g = last.lock().unwrap(); if g.1 > 0 { let _ = s.write_all(b"ewaiting for the build that is running (`tandoor stop` ends it)\n"); } g.1 += 1; drop(g); if tx.send((s, args)).is_err() { return; }
     }); }
-    let mut e: Option<Engine> = None; let me = identity();
+    let mut e: Option<Engine> = None;
     for (mut s, mut args) in rx {
         let who = args.remove(0); let env = args.remove(0); if who != me { let _ = fs::remove_file(&at); drop(e); let _ = s.write_all(b"n\n"); return Ok(()); }
         tandoor_xdl::outside::use_environment(serde_json::from_str(&env).ok());
