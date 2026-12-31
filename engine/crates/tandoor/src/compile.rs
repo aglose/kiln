@@ -1007,6 +1007,11 @@ impl Engine {
                 && !out.to_string_lossy().contains([',', ':']) => Some(file.clone()),
             _ => None,
         };
+        // Only the local debug server can carry an isolated edit reference
+        // across sessions. The rest of the eligibility checks are unchanged.
+        let edit_reference = old.as_ref().filter(|_| edited.is_some() && m.features.compose.is_some() && self.cache_enabled()
+            && self.v.build_type == "debug" && self.p.module(&self.app).is_some_and(|app| self.debuggable(app)))
+            .map(|o| o.gives.clone());
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
@@ -1131,7 +1136,7 @@ impl Engine {
         let mut cache_notes = None;
         let mut edit_tools = None;
         if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
-            edit_tools = self.kotlin_string_edit(&at, &q, input)?;
+            edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
         }
         let mut compile_tools = None;
         if restored {
@@ -1139,6 +1144,8 @@ impl Engine {
         } else if cached {
             why = crate::cache::RESTORED.into();
         } else if edit_tools.is_some() {
+            // Keep pointing at the original whole compile, never this trial.
+            r.gives = edit_reference.unwrap_or_default();
             why = "KMP string edit, compiled one file".into();
             source = None;
         } else {
@@ -1158,6 +1165,9 @@ impl Engine {
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if !a.notes.is_empty() { source = None; }
+            if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
+                r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();
+            }
             cache_notes = Some(a.notes);
         }
         self.new_names(&m.path);

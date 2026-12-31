@@ -274,6 +274,22 @@ libraries with two source sets and known bundled plugins. The source must
 be an existing `commonMain/kotlin` file of at most 64 KiB. The remaining
 sources, compiler inputs and dependencies must match the saved build.
 
+For debuggable Android applications using the debug build type, a local
+server with its action cache enabled keeps one reference per eligible
+Compose module in its output directory under `.kmp-edit`. This allows the
+next edit to use the same checks after a server restart. The directory
+is private to the current user. It contains the last edited source file
+(up to 64 KiB) and the corresponding whole compilation's classes and
+lookups (up to 64 MiB). Keep it local. Tandoor excludes it from actions
+and the application. Removing the directory discards the reference.
+An input change outside that file, a damaged copy or a missing lookup
+record prevents using it. An isolated compile never replaces the whole
+reference. One-shot builds and release builds do not use this directory.
+
+In [five hosted KotlinConf sessions](benchmarks/kotlinconf/restart.md),
+the median time for a header preview edit fell from 10.36 to 2.36 s
+including packaging. The first edit still took 10.01 s.
+
 Exactly one emitted class may change, and only in the expected runtime
 string. Every other emitted class, including nested classes, must match
 the whole build byte for byte. Tandoor keeps the complete module metadata and

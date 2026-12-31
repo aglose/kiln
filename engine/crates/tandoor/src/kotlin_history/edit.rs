@@ -43,6 +43,65 @@ impl Source {
     }
 }
 
+// Local to this module's output tree. No source or reference goes in the
+// action store. The state record checks both the original input and
+// the complete classes and lookup tree. An interrupted write is a miss.
+const REFERENCE: &str = ".kmp-edit";
+const PARTS: &[&str] = &["kotlin", "names"];
+
+impl Source {
+    pub fn save_reference(&self, at: &Path, session: &str, threads: usize) -> Option<Vec<String>> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = at.join(REFERENCE);
+        remove(&dir).ok()?;
+        // Bound the extra disk space by the same limit as an in-memory result.
+        let mut left = super::LIMIT;
+        for part in PARTS {
+            super::visit(at, Path::new(part), &mut |_, meta| {
+                left = left
+                    .checked_sub(meta.len() + 128)
+                    .ok_or_else(|| std::io::Error::other("large Kotlin reference"))?;
+                Ok(())
+            })
+            .ok()?;
+        }
+        fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+        let tree = crate::cache::copy_seed(at, &dir, PARTS, threads).ok()?;
+        put(&dir.join("input"), self.text.as_bytes()).ok()?;
+        Some(vec![
+            self.context.clone(),
+            session.into(),
+            hash([&self.text]),
+            tree,
+        ])
+    }
+
+    fn reference(&self, at: &Path, record: &[String]) -> Option<(String, String, String)> {
+        let [context, session, digest, _] = record else {
+            return None;
+        };
+        if context != &self.context {
+            return None;
+        }
+        let dir = at.join(REFERENCE);
+        let input = dir.join("input");
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let meta = input.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > 64 << 10 {
+            return None;
+        }
+        let text = fs::read_to_string(input).ok()?;
+        if hash([&text]) != *digest {
+            return None;
+        }
+        let (before, after) = shape::string_edit(&text, &self.text)?;
+        Some((session.clone(), before, after))
+    }
+}
+
 impl History {
     /// Materialize the trusted class path and the original name lookups.
     /// A previous isolated result can be undone, but never seeds a new edit.
@@ -74,11 +133,29 @@ impl Engine {
     /// Try in a fresh destination. A diagnostic, an unexpected file or an
     /// unrecognized class difference means we need the full compiler and
     /// its diagnostics. Never publish the partial .kotlin_module or lookups.
-    pub fn kotlin_string_edit(&self, at: &Path, q: &Msg, source: &Source) -> Res<Option<Msg>> {
-        let Some((session, before, after)) =
-            self.kotlin_history.lock().unwrap().prepare(at, source)?
-        else {
-            return Ok(None);
+    pub fn kotlin_string_edit(
+        &self,
+        at: &Path,
+        q: &Msg,
+        source: &Source,
+        record: Option<&[String]>,
+    ) -> Res<Option<Msg>> {
+        let from_memory = self.kotlin_history.lock().unwrap().prepare(at, source)?;
+        let (session, before, after) = match from_memory {
+            Some(edit) => edit,
+            None => {
+                let Some(record) = record else {
+                    return Ok(None);
+                };
+                let Some(edit) = source.reference(at, record) else {
+                    return Ok(None);
+                };
+                if !self.restore_seed(&at.join(REFERENCE), at, PARTS, &record[3]) {
+                    // As with an unsuccessful trial, the full compiler clears both outputs.
+                    return Ok(None);
+                }
+                edit
+            }
         };
         let classes = at.join("kotlin");
         let worker = self.worker()?;
@@ -172,6 +249,39 @@ fn checked_class(
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn restart_requires_the_original_source_context_and_complete_tree() {
+        let at = std::env::temp_dir().join(unique());
+        let seed = at.join(REFERENCE);
+        let source = |value: &str| Source {
+            path: "Screen.kt".into(),
+            text: format!(r#"fun show(): String = "{value}""#),
+            context: "inputs".into(),
+        };
+        put(&at.join("kotlin/Screen.class"), b"whole").unwrap();
+        put(&at.join("names"), b"lookups").unwrap();
+        let record = source("old").save_reference(&at, "session", 1).unwrap();
+        let mut next = source("new");
+        assert_eq!(
+            next.reference(&at, &record),
+            Some(("session".into(), "old".into(), "new".into()))
+        );
+        assert!(source("old").reference(&at, &record).is_none());
+        assert!(next.reference(&at, &record[..3]).is_none());
+        next.context.push('!');
+        assert!(next.reference(&at, &record).is_none());
+        next.context.pop();
+        let tree = || crate::cache::copy_seed(&seed, &at.join("trial"), PARTS, 1);
+        assert_eq!(tree().unwrap(), record[3]);
+        put(&seed.join("kotlin/Screen.class"), b"other").unwrap();
+        assert_ne!(tree().unwrap(), record[3]);
+        put(&seed.join("input"), source("corrupt").text.as_bytes()).unwrap();
+        assert!(next.reference(&at, &record).is_none());
+        remove(&seed.join("names")).unwrap();
+        assert!(tree().is_err());
+        remove(&at).unwrap();
+    }
 
     #[test]
     fn a_string_edit_requires_every_other_output_to_match() {
