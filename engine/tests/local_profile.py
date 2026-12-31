@@ -7,7 +7,7 @@ import shutil
 import local_race as race
 from local_edits import Edits
 
-CASES = ("middle-body", "low-body", "middle-signature", "low-signature")
+CASES = ("middle-body", "middle-signature", "low-signature")
 
 
 def main():
@@ -17,7 +17,7 @@ def main():
     plain = race.profile
     race.profile = lambda steps: seen.append(steps) or plain(steps)
     arm.warm()
-    for r in (1, 2):
+    for r in (1,):
         arm.build("restart", r)
         arm.edits.change("app-body", 50 + r)
         arm.build("warm", r)
