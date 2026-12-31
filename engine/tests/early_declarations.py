@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from kmp import TANDOOR, write
 
 EARLY = "declarations before code"
+RESTORED = "restored from the action cache"
 STRINGS = "".join(f'<string name="s{i}">Text {i}</string>' for i in range(230))
 
 
@@ -62,10 +63,12 @@ fun every() = Res.allStringResources.size + Res.allDrawableResources.size + Res.
     write(root, "app/src/main/kotlin/Use.kt", "package sample.app\nimport sample.res.*\nfun use() = sample.ui.every() + Res.string.s2.hashCode()\n")
 
 
-def build(root, *flags, threads="4", test="", ok=True, clean=True):
+def build(root, *flags, threads="4", test="", ok=True, clean=True, cache=None):
     if clean:
         shutil.rmtree(root / ".tandoor", ignore_errors=True)
     env = dict(os.environ, TANDOOR_THREADS=threads, TANDOOR_TEST_DECLARATIONS=test)
+    if cache:
+        env.update(TANDOOR_CACHE="on", TANDOOR_STORE=cache)
     proc = subprocess.run([TANDOOR, "build", ":app", "--locked", "--json", *flags], cwd=root, env=env, text=True, capture_output=True)
     data = json.loads(proc.stdout)
     failed = [(f["step"], [e["message"][:600] for e in f["errors"][:2]]) for f in data.get("failed", ())]
@@ -90,6 +93,17 @@ def main(root):
     steps, *again = build(root, "--once", "--offline", clean=False)
     assert again[:2] == usual[:2] and not steps, steps
     print("  same bytes with declarations first, and nothing to do after")
+
+    # Classes from a build without this step come back before anything is compiled.
+    downloads = Path(os.environ.get("TANDOOR_STORE", Path.home() / ".cache/tandoor")) / "files"
+    for first in ("1", "4"):
+        with TemporaryDirectory(prefix="tandoor-early-store-") as store:
+            os.symlink(downloads.resolve(), Path(store) / "files")
+            build(root, "--once", "--offline", threads=first, cache=store)
+            steps, *cached = build(root, "--once", "--offline", cache=store)
+            assert cached == usual, "restored"
+            assert steps[":res kotlin"] == RESTORED and steps[":res declarations"] != EARLY, steps
+    print("  no declarations first where the classes can be restored")
 
     for test in ("extra", "missing", "broken"):
         _, *repaired = build(root, "--once", "--offline", test=test)

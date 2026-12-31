@@ -755,6 +755,10 @@ impl Engine {
         k.add(name, all);
         Some(())
     }
+    /// Whether [`Engine::recall`] would find this.
+    pub fn remembers(&self, step: &str, a: Option<&Action>) -> bool {
+        a.is_some_and(|a| self.actions.find(step, a, &|n| self.note(n)).is_some())
+    }
 
     /// Puts what an earlier execution wrote into `outs` below `at`. None: the step has to run. Without `outs` the folder
     /// `at` is new and belongs to the step alone, whatever its files are called.

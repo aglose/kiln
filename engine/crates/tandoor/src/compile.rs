@@ -113,7 +113,7 @@ impl Engine {
         collect_sources(java, common, self.folders_in(m, "kotlin", sets.collect()))
     }
     fn hashed(&self, f: &[PathBuf], of: impl Fn(&Path) -> Res<String>) -> Res<BTreeMap<String, String>> { f.iter().map(|p| Ok((s(p), of(p)?))).collect() }
-    fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
+    pub fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
 
     /// A jar on the compiler's class path is warm for later calls. Only the
     /// module's separate "plugin" list turns into -Xplugin arguments.

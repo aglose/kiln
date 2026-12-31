@@ -108,6 +108,8 @@ impl Engine {
             self.look_abi(&id, &abi, &abi, &Msg::default(), Some(snapshot))?;
             self.worked(&step, t, crate::cache::RESTORED);
         } else {
+            // Bringing the real classes back takes less time than this.
+            if self.remembers_classes(m, &c)? { remove(&at.join("early"))?; return Ok(false); }
             for f in &src { q = q.with("source", s(f)); }
             for j in &c.jars { q = q.with("lib", s(j)); }
             let tools = Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin"));
@@ -119,6 +121,18 @@ impl Engine {
         }
         remove(&at.join("early"))?;
         Ok(true)
+    }
+
+    /// Whether the step `kotlin` of `m` will find its classes in the action cache.
+    fn remembers_classes(&self, m: &Module, c: &crate::compile::Path_) -> Res<bool> {
+        if !self.cache_enabled() { return Ok(false); }
+        let step = format!("{} kotlin", m.path);
+        let (src, common) = self.before_kapt(m);
+        let (q, _) = self.kotlin_args(m, &self.at(&m.path), "kotlin", &src, common)?;
+        let contents = src.iter().map(|f| Ok((s(f), self.content(f)?))).collect::<Res<_>>()?;
+        let r = Rec { files: contents, saw: c.saw.clone(), ..Default::default() };
+        let (action, _) = self.kotlin_action(m, &q, c, &src, &r, false)?;
+        Ok(self.remembers(&step, action.as_ref()))
     }
 
     /// `abi.jar` from the classes, and whether the one that others may have used already is the same.
