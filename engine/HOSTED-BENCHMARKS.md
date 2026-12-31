@@ -1518,6 +1518,26 @@ that uses the script saves the same, except for the start before the NDK is ther
 
 What is left is GitHub's attestation of the engine, 3 to 5 s of waiting for the network. The download itself takes 0.3 s.
 
+### With a cache
+
+Three arms on one runner, three rounds in changing order, with `actions/cache` restoring downloads and converted libraries
+([run](https://github.com/aglose/tandoor/actions/runs/52940540503)). A: engine, `sdkmanager`, cache, one after the other. B: the action as
+above, then the cache. C: `step: start`, the cache, `step: finish`. All three have the same engine and made the same files.
+
+| Case | Runner | A, s | B, s | C, s | C against A, each round | C against B |
+|---|---|---:|---:|---:|---|---|
+| HomeSafe debug | Intel(R) Xeon(R) 6975P-C | 142.3 | 129.4 | 127.7 | -12.4%, -9.3%, -9.4% | -1.4%, -1.7%, -1.3% |
+| HomeSafe debug | AMD EPYC 7763 64-Core | 214.1 | 200.2 | 198.4 | -6.9%, -7.9%, -6.5% | -0.2%, -1.3%, -1.3% |
+| KotlinConf debug | Intel(R) Xeon(R) 6973P-C | 35.4 | 33.1 | 31.2 | -8.2%, -8.8%, -13.0% | -1.5%, -5.2%, -7.2% |
+| KotlinConf debug | AMD EPYC 7763 64-Core | 49.4 | 44.8 | 44.2 | +2.7%, -10.5%, -17.5% | -2.0%, +0.0%, -8.5% |
+| KotlinConf optimized | AMD EPYC 9V74 80-Core | 108.7 | 116.9 | 101.3 | -7.6%, -6.8%, -7.1% | -14.5%, -14.3%, -0.6% |
+| KotlinConf optimized | AMD EPYC 9V45 96-Core | 82.5 | 78.3 | 76.9 | -6.8%, -5.1%, -7.5% | -1.8%, -3.2%, +1.4% |
+
+C beat A in 17 of 18 rounds (median -7.7%) and B in 16 of 18 (median -1.6%).
+What comes before the build took 21 to 26 s in HomeSafe's A and 5 to 8 s in C, and 8 to 15 s and 5 to 8 s in KotlinConf's.
+On the EPYC 9V74, the build itself took 104 s instead of 94 s in two of B's rounds, with 10% more processor time. C runs the same build and did
+not show it, so it is probably noise, but the cause was not found.
+
 **Not worth it: downloading libraries faster, or compiling before all are there.** With an empty store, HomeSafe's 329 files (335 MB) arrive
 and are checked in 0.7 to 0.8 s, and KotlinConf's 262 (178 MB) in 0.6 to 0.9 s ([run](https://github.com/aglose/tandoor/actions/runs/52931465478)).
 Restoring them from GitHub's cache takes longer than that.
