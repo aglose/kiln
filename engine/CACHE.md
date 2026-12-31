@@ -50,6 +50,20 @@ keys. A cache hit restores the snapshot under its content hash in the new
 workspace, so a library can avoid starting the JVM entirely. If the snapshot
 is absent, Tandoor asks Kotlin to compute it from the restored classes.
 
+In an unminified, debuggable `debug` build, a Kotlin module can also reuse
+a result after another module changes. A `latest` entry records the ordered
+snapshot names for a previous compile with the same sources, module order,
+libraries, compiler and options. Tandoor rebuilds the exact key from these
+names and compares the old and current snapshots with Kotlin. It restores
+the result only if the module looked up none of the changed names. This
+can skip callers after adding an unused function while still recompiling
+callers of a changed inline function or constant.
+
+The old snapshots have their own cache entries. Missing or damaged entries,
+incomplete lookup records and comparison failures cause a normal compile.
+Modules with custom compiler plugins and release builds still require an
+exact action key.
+
 `tandoor build --steps` shows `restored from the action cache` for a restored step, and `restored verified generator outputs` for a declared generator. Restored Kotlin classes come without the compiler's own incremental state, so the first edit in such a module compiles the whole module.
 
 ### Lint
