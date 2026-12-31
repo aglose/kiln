@@ -72,6 +72,15 @@ class LocalRace(unittest.TestCase):
         self.assertEqual(table[0][3]["candidate"], [11, 12, 999, 14, 10])
         self.assertEqual(table[-1][0], -4)
 
+    def test_rank_against_the_fastest_gradle_median_per_edit(self):
+        from local_race import columns
+        samples = [{"gradle": {"edit": {"seconds": 10}}, "gradle-ic": {"edit": {"seconds": 4}},
+                    "gradle-project": {"edit": {"seconds": 8}}, "candidate": {"edit": {"seconds": 3}},
+                    "main": {"edit": {"seconds": 9}}}]
+        tools = columns(samples)
+        self.assertEqual(order(1, 0, tools), ("candidate", "main", "gradle-ic", "gradle", "gradle-project"))
+        self.assertEqual(ranking(samples)[0][0], 1)
+
     def test_structural_edits_accumulate_one_change_and_markers_in_all_fixtures(self):
         import local_structure as edits
         from local_race import label

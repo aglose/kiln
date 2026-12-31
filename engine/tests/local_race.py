@@ -33,8 +33,8 @@ SETTINGS = {
 }
 
 
-def order(index, runner):
-    return TOOLS[::1 if (index + runner) % 2 == 0 else -1]
+def order(index, runner, tools=TOOLS):
+    return tools[::1 if (index + runner) % 2 == 0 else -1]
 
 
 def command(p, tool, setting, test, offline, *, common_ic=False):
@@ -154,6 +154,7 @@ class Arm:
         self.edits = edits
         self.project = self.edits.project
         self.setting = "project"
+        self.common_ic = False
         self.env = dict(os.environ, TANDOOR_CACHE="on", TANDOOR_STORE=str(temp / (tool + "-store")),
                         XDG_RUNTIME_DIR=str(temp / tool), TANDOOR_STRICT_IMPORT="1")
         self.env.pop("CI", None)
@@ -178,8 +179,7 @@ class Arm:
     def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None):
         test = case == "test"
         p = self.project
-        common_ic = hasattr(self.edits, "structure") and self.edits.app in ("kotlinconf", "homesafe")
-        args = command(p, self.tool, self.setting, test, offline, common_ic=common_ic)
+        args = command(p, self.tool, self.setting, test, offline, common_ic=self.common_ic)
         env = self.env
         if clean:
             args.append("--once")
@@ -362,6 +362,17 @@ def prepare_projects(app, temp, structural=False):
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
     other = temp / "other"
     shutil.copytree(tree, other, symlinks=True)
+    extra = {}
+    if structural and app in ("kotlinconf", "homesafe"):
+        for name in ("gradle-project", "gradle-ic"):
+            copy = temp / name
+            shutil.copytree(gradle, copy, symlinks=True)
+            edits = Edits(copy, app)
+            edits.structure = local_structure.StructuralEdits(edits)
+            arm = Arm("gradle", edits, temp)
+            arm.common_ic = name == "gradle-ic"
+            arm.env["GRADLE_USER_HOME"] = str(temp / (name + "-home"))
+            extra[name] = arm
     fixtures = [Edits(path, app) for path in (gradle, tree, other)]
     if structural:
         for edits in fixtures:
@@ -371,15 +382,20 @@ def prepare_projects(app, temp, structural=False):
         # discovers the test classpath from sources present at lock time.
         run(tree, os.environ, ["tandoor", "lock", PROJECTS[app].module, "--variant", "debug"])
         shutil.copyfile(tree / "tandoor.lock", other / "tandoor.lock")
-    return {key: Arm(key, edits, temp) for key, edits in zip(TOOLS, fixtures)}
+    return {key: Arm(key, edits, temp) for key, edits in zip(TOOLS, fixtures)} | extra
+
+
+def columns(samples):
+    return tuple(t for t in ("gradle-project", "gradle", "gradle-ic", "main", "candidate") if t in samples[0])
 
 
 def ranking(samples):
     table = []
     for case in samples[0]["gradle"]:
-        values = {tool: [s[tool][case]["seconds"] for s in samples] for tool in TOOLS}
+        values = {tool: [s[tool][case]["seconds"] for s in samples] for tool in columns(samples)}
         mid = {tool: median(v) for tool, v in values.items()}
-        table.append((mid["candidate"] - mid["gradle"] / 2, case, mid, values))
+        fastest = min(t for k, t in mid.items() if k.startswith("gradle"))
+        table.append((mid["candidate"] - fastest / 2, case, mid, values))
     return sorted(table, reverse=True)
 
 
@@ -391,15 +407,16 @@ def label(case):
 
 
 def report(samples):
-    print("| Case | Gradle s | Main s | Candidate s | Seconds over half | Candidate vs main |")
-    print("|---|---:|---:|---:|---:|---:|")
+    tools = columns(samples)
+    print("| Case | " + " | ".join(t + " s" for t in tools) + " | Seconds over half | Candidate vs main |")
+    print("|---|" + "---:|" * (len(tools) + 2))
     for gap, case, mid, values in ranking(samples):
         delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
-        cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in TOOLS)
+        cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in tools)
         print(f"| {label(case)} | {cells} | {gap:+.3f} | {delta:+.1f}% |")
     print("\nAll pairs in execution order, seconds. Each cell gives wall time and sampled peak MiB.\n")
-    print("| Round | Case | First | Second | Third |")
-    print("|---|---|---|---|---|")
+    print("| Round | Case | " + " | ".join(f"Run {n+1}" for n in range(len(tools))) + " |")
+    print("|---|---|" + "---|" * len(tools))
     for i, session in enumerate(samples, 1):
         for case in session["gradle"]:
             cells = [f'{tool} {rows[case]["seconds"]:.3f} / {rows[case]["peak_mib"]}' for tool, rows in session.items()]
@@ -416,14 +433,26 @@ def race():
     if app_only and structural:
         raise ValueError("choose one focused suite")
     arms = prepare_projects(app, temp, structural)
-    for arm in arms.values():
-        arm.warm()
+    for name in TOOLS:
+        arms[name].warm()
     trials = tune(arms["gradle"])
+    if arms["gradle"].setting == "project":
+        arms.pop("gradle-project", None)
+    for name in ("gradle-project", "gradle-ic"):
+        if name in arms:
+            # Share only downloaded dependencies. Compiled task outputs
+            # and configuration cache entries stay private to each daemon.
+            for subdir in ("wrapper/dists", "caches/modules-2"):
+                src = Path(arms["gradle"].env["GRADLE_USER_HOME"]) / subdir
+                if src.is_dir():
+                    shutil.copytree(src, Path(arms[name].env["GRADLE_USER_HOME"]) / subdir)
+            arms[name].warm()
+    tools = columns([arms])
     samples = []
     reverse = os.getenv("REVERSE") == "true"
     final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
     for r in range(1, 6):
-        session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse)}
+        session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse, tools)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
