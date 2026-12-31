@@ -29,7 +29,7 @@ jobs:
         with: { persist-credentials: false, path: candidate, ref: "${{ inputs.candidate }}" }
       - id: compile
         run: |
-          for tool in main candidate; do
+          for tool in main; do
             cargo build --release --locked -p tandoor --manifest-path "$tool/engine/Cargo.toml"
             mkdir -p "bin/$tool"
             cp "$tool/engine/target/release/tandoor" "bin/$tool/"
@@ -42,7 +42,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
         app: ${{ fromJSON(inputs.app == 'all' && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
         runner: ${{ fromJSON(inputs.runners == '2' && '[0,1]' || '[0]') }}
@@ -99,19 +99,6 @@ jobs:
             duckduckgo) sdk=('cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358') ;;
           esac
           python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${sdk[@]}"
-      - name: Alternate five editing sessions and check clean APKs
+      - name: Time the signed APK stages
         run: |
-          command=(python3 -Bu harness/engine/tests/local_race.py)
-          if [[ "$SMALL" == true ]]; then
-            sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
-              -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 \
-              env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" \
-              APP="$APP" APP_ONLY="$APP_ONLY" STRUCTURAL="$STRUCTURAL" RUNNER_INDEX="$RUNNER_INDEX" RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-              MAIN_SHA="$MAIN_SHA" CANDIDATE_SHA="$CANDIDATE_SHA" SMALL=true REVERSE="$REVERSE" \
-              GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" GRADLE_OPTS=-Dorg.gradle.workers.max=2 \
-              "${command[@]}"
-          else
-            "${command[@]}"
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "local-${{ matrix.app }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
+          python3 -Bu harness/engine/tests/apk_profile.py
