@@ -1453,12 +1453,14 @@ name = "tandoor"
 version = "0.0.1"
 dependencies = [
  "blake3",
+ "flate2",
  "memchr",
  "roxmltree 0.21.3",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "simd_cesu8",
  "tandoor-android",
  "tandoor-resolve",
  "tandoor-xdl",

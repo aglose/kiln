@@ -113,6 +113,7 @@ pub struct VariantState {
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
+    pub predictions: Mutex<BTreeMap<String, serde_json::Value>>,
     /// Steps that really ran in this build, with the reason.
     pub skipped: Mutex<BTreeMap<String, String>>,
     pub ran: Mutex<BTreeMap<String, String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<String, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
@@ -141,7 +142,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Tandoor that runs in Java, as source, so that Tandoor is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/tandoor/", $n, ".java")))),*] } } java!("Abi" "BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PaparazziVisitor" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/tandoor/", $n, ".java")))),*] } } java!("Abi" "BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "KspReads" "Manifest" "Names" "PaparazziVisitor" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/tandoor/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/tandoor/run/Platform.java");
@@ -169,7 +170,7 @@ impl Engine {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = settings::given_threads().unwrap_or_else(|| settings::Machine::here().threads());
         compiler.dirs.lock().unwrap().insert(dir.clone());
-        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), predictions: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
@@ -195,7 +196,7 @@ impl Engine {
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock != self.lock { *self.kotlin_history.lock().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
-        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
+        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.predictions.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
         if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.lock().unwrap() = Default::default(); *self.kotlin_history.lock().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
@@ -345,7 +346,7 @@ impl Engine {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
             // Kotlin 2.4 has builders where there were operations to change.
             let mut builders = false; for f in self.tool("kotlin")? { builders |= android(tandoor_android::zip::Archive::open(&f))?.find("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class").is_some(); }
-            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "PaparazziVisitor" => has("app.cash.paparazzi:paparazzi-gradle-plugin:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), "DataBinding" => has("androidx.databinding:databinding-compiler-common:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" | "KspReads" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "PaparazziVisitor" => has("app.cash.paparazzi:paparazzi-gradle-plugin:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), "DataBinding" => has("androidx.databinding:databinding-compiler-common:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Tandoor that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
@@ -394,8 +395,12 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if shrink { self.finish_compiler_plan(); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
+        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(flag) = worker_jit(stays, shrink, self.shared_kotlin()) {
             o.push(flag.into());
+        }
+        if shrink && !stays && delay_r8_c2(settings::Machine::here(), self.threads, self.step_memory()) {
+            o.extend(R8_THRESHOLDS.map(String::from));
         }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
@@ -405,16 +410,19 @@ impl Engine {
         Ok(w)
     }
     pub fn native_d8(&self) -> &crate::native::Program { &self.compiler.native }
+    pub(crate) fn publish_warnings(&self, a: &Answer) {
+        self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
+    }
     pub fn call(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         if !stays {
             if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
-                self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
+                self.publish_warnings(&a);
                 return Ok(a);
             }
         }
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
-            Ok(a) => { self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone())); Ok(a) }
+            Ok(a) => { self.publish_warnings(&a); Ok(a) }
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
     }
@@ -504,7 +512,7 @@ impl Engine {
         Ok(())
     }
 
-    fn snapshot(&self, path: &Path, kotlin: &Msg) -> Res<String> {
+    pub(crate) fn snapshot(&self, path: &Path, kotlin: &Msg) -> Res<String> {
         let mut m = Msg::step("snapshot");
         m.0.extend(kotlin.0.iter().cloned());
         let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
@@ -544,7 +552,18 @@ impl Engine {
         });
         Ok(cell)
     }
-    pub fn names(&self, module: &str) -> Arc<Names> { self.names.lock().unwrap().entry(module.into()).or_insert_with(|| Arc::new(fs::read(self.at(module).join("names")).ok().and_then(|b| Names::read(&b).ok()).unwrap_or_else(Names::unknown))).clone() }
+    pub fn names(&self, module: &str) -> Arc<Names> {
+        self.names.lock().unwrap().entry(module.into()).or_insert_with(|| {
+            let Ok(bytes) = fs::read(self.at(module).join("names")) else { return Arc::new(Names::unknown()); };
+            let mut names = Names::read(&bytes).unwrap_or_else(|_| Names::unknown());
+            // Share the index's lifetime with the exact lookup history it describes.
+            if crate::lookups::enabled() {
+                names.index = crate::lookups::rows(&bytes, &out_dir(&self.p.root)).ok()
+                    .map(|rows| crate::lookups::Index::new(rows, &self.p.root));
+            }
+            Arc::new(names)
+        }).clone()
+    }
     pub fn new_names(&self, module: &str) { self.names.lock().unwrap().remove(module); }
 
     /// Removes descriptions that nothing refers to any more.
@@ -719,6 +738,33 @@ fn worker_jit(stays: bool, shrink: bool, long: bool) -> Option<&'static str> {
     if stays { return None; }
     if shrink { return Some("-XX:FreqInlineSize=100"); }
     Some(if long { "-XX:FreqInlineSize=40" } else { "-XX:TieredStopAtLevel=1" })
+}
+
+// A one-shot R8 JVM exits before much of C2's work pays off. Raise only
+// HotSpot's tier 4 thresholds to 16 times their JDK 21 defaults.
+const R8_THRESHOLDS: [&str; 4] = [
+    "-XX:Tier4InvocationThreshold=80000",
+    "-XX:Tier4MinInvocationThreshold=9600",
+    "-XX:Tier4CompileThreshold=240000",
+    "-XX:Tier4BackEdgeThreshold=640000",
+];
+
+fn delay_r8_c2(machine: settings::Machine, threads: usize, step_memory: u32) -> bool {
+    // Check the container as well as the configured budget: explicit
+    // thread and heap overrides cannot make a small runner larger.
+    !machine.shared && machine.cpus >= 4 && machine.memory >= 15 * 1024 && threads >= 4 && step_memory >= 5200
+}
+
+#[test]
+fn r8_thresholds_require_both_machine_and_build_capacity() {
+    let runner = settings::Machine { cpus: 4, memory: 15 * 1024, free: None, shared: false };
+    let budget = step_memory("6g", "");
+    assert!(delay_r8_c2(runner, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { cpus: 2, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { memory: 8192, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { shared: true, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(runner, 2, budget));
+    assert!(!delay_r8_c2(runner, 4, step_memory("6g", "-Xmx3g")));
 }
 
 #[test]

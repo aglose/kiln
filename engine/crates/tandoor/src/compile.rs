@@ -468,7 +468,26 @@ impl Engine {
         for f in &c.jars { q = q.with("lib", s(f)); }
         for f in &processors { q = q.with("processor", s(f)); }
         q = q.with("processor-mark", hash(&sums));
-        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain([c.key.clone(), self.tool_sum("worker")]));
+        // A policy change must invalidate previous trust, including undo
+        // history. Keep it out of the processor's own options.
+        let declared = &m.features.ksp_declaration_providers;
+        if declared.is_empty() {
+            q = q.with("detect-declarations", "true");
+            // Match framework classes by their actual origin in the resolved
+            // processor path. A project class with the same name is not enough.
+            for id in self.libs("processors", m) {
+                let kind = match id.rsplit_once(':').map(|p| p.0) {
+                    Some("androidx.room:room-compiler") => "room-jar",
+                    Some("com.squareup:kotlinpoet" | "com.squareup:kotlinpoet-jvm" | "com.squareup:kotlinpoet-ksp") => "kotlinpoet-jar",
+                    _ => continue,
+                };
+                for file in self.lock.files(id, &self.store)? {
+                    q = q.with(kind, s(&file));
+                }
+            }
+        }
+        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()])
+            .chain([c.key.clone(), self.tool_sum("worker"), hash(declared)]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
         let dirs: &[&str] = if schemas.is_some() { &["ksp", "schemas"] } else { &["ksp"] };
         let last = self.rec(&step);
@@ -476,12 +495,12 @@ impl Engine {
         if let Some(old) = last.as_ref().filter(|o| o.key == r.key) {
             if self.ksp_intact(&at, dirs, old)? {
                 let state = old.ksp.as_ref().unwrap();
-                if old.saw == r.saw { valid = Some(old); }
-                if state.same_sources(old, &r)? && (valid.is_some() || (state.known() && !self.ksp_reached(m, old, &r)?)) {
-                    if valid.is_none() || old.files != r.files {
-                        let mut state = state.clone();
-                        if valid.is_none() { state.forget_previous(); }
-                        r.ksp = Some(state);
+                valid = Some(old);
+                if state.same_sources(old, &r)? && (old.saw == r.saw
+                    || state.unchanged_binaries(old, &r, |a, b| self.same_ksp_classes(a, b))
+                    || (state.known() && !self.ksp_reached(m, old, &r)?)) {
+                    if old.saw != r.saw || old.files != r.files {
+                        r.ksp = Some(state.clone());
                         self.done(&step, r);
                     }
                     return Ok(());
@@ -535,10 +554,11 @@ impl Engine {
         };
         let mut cached = false;
         let known;
+        let mut local = false;
         let mut notes = None;
         let mut decl_action = None;
         if restored {
-            known = valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known);
+            (known, local) = valid.and_then(|o| o.ksp.as_ref()).unwrap().previous_sources();
         } else if self.recall(&step, exact_action.as_ref(), &at, dirs)?.is_some() {
             cached = true;
             // An exact hit does not establish which KSP providers ran.
@@ -556,6 +576,14 @@ impl Engine {
                 fs::create_dir_all(&out).map_err(err(&out))?;
                 let providers = answer.msg.list("provider").collect::<Vec<_>>();
                 known = external_only && ksp::known(&providers);
+                let detected = answer.msg.get("binary-declarations") == Some("true");
+                // Neither an explicit binary contract nor a cache hit says
+                // whether a processor can observe local function bodies.
+                local = declared.is_empty() && detected && !providers.is_empty()
+                    && answer.msg.get("local-declarations") == Some("true") && answer.notes.is_empty();
+                if ksp::binary_declarations(declared, &providers, detected) {
+                    r.ksp.get_or_insert_with(Default::default).trust_binary_declarations();
+                }
                 let processor_sum = |id: &str| {
                     if !self.libs("processors", m).iter().any(|n| n == id) { return ""; }
                     match self.lock.libraries.get(id).map(|files| files.as_slice()) {
@@ -579,7 +607,7 @@ impl Engine {
                 self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
             }
         }
-        self.finish_ksp(&at, dirs, &mut r, known)?;
+        self.finish_ksp(&at, dirs, &mut r, known, local)?;
         self.done(&step, r);
         if restored { self.worked(&step, t, "restored previous KSP outputs"); }
         else if cached { self.worked(&step, t, crate::cache::RESTORED); }
@@ -872,7 +900,7 @@ impl Engine {
 
     /// A partial compile leaves unrelated classes and lookups in place. Check
     /// these along with the IC graph before trusting a previous compilation.
-    fn kmp_ic_digest(&self, at: &Path) -> Option<String> {
+    fn kotlin_ic_digest(&self, at: &Path) -> Option<String> {
         let ic = at.join("ic");
         if !ic.join("last-build.bin").is_file() || !ic.join("caches-jvm").is_dir() { return None; }
         let tree = |dir: &Path| {
@@ -938,10 +966,20 @@ impl Engine {
                 }
                 let d = self.changed_names(&o.saw, &r.saw, &self.kotlin_tools()?)?; let ns = d.get().unwrap().as_ref().map_err(String::clone)?;
                 let names = self.names(&m.path);
+                if crate::lookups::enabled() {
+                    let prediction = names.index.as_ref().map(|index| index.prediction(ns))
+                        .unwrap_or_else(|| serde_json::json!({"unavailable": true}));
+                    self.predictions.lock().unwrap().insert(step.clone(), prediction);
+                }
                 let evidence = crate::why::kotlin(o, &r, &names, ns);
                 if !names.any(ns) {
                     self.skipped.lock().unwrap().insert(step.clone(), evidence);
-                    r.compiled = o.compiled.clone(); self.done(&step, r); return Ok(());
+                    // The compiler didn't run. Preserve the source fingerprints
+                    // and cache digest alongside the last compiled snapshots.
+                    // A later edit still has to match those exact snapshots.
+                    r.compiled = o.compiled.clone();
+                    r.gives = o.gives.clone();
+                    self.done(&step, r); return Ok(());
                 }
                 reason = Some(evidence);
             }
@@ -954,10 +992,29 @@ impl Engine {
         // LOOKUP_TRACKER under IC, so keep IC on for them (restored modules
         // still skip library snapshots entirely).
         let has_ic = old.is_some() && at.join("ic").is_dir();
-        let can_seed = self.cache_enabled() && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
+        // Fir2IrPluginContext.recordLookupsWithoutSpecificFile attributes plugin
+        // reads to every source in this invocation. A partial Metro compile omits
+        // reads triggered by unchanged graph files, and cannot retire old reads
+        // on untouched files when the graph changes. Require intact IC state
+        // and check any reference substitution against fresh compiler scopes.
+        let metro = m.features.metro.is_some();
+        // Compose metrics and reports describe a complete module. An IC
+        // invocation would overwrite them with just the recompiled sources.
+        let reports = q.list("plugin-option").any(writes_reports);
+        let metro_ic = metro && m.kotlin.kmp.is_none() && !m.is_synthetic()
+            // DuckDuckGo's Javax interop changes the annotations Metro recognizes.
+            // Their declarations and the plugin options remain part of the keys.
+            && m.features.metro.as_ref().is_some_and(|x| x.options.is_empty()
+                || (self.p.kotlin_version == "2.4.21" && x.version == "1.6.0"
+                    && matches!(x.options.as_slice(), [(key, value)] if key == "interop-include-javax-annotations" && value == "true")))
+            && !reports && m.features.compose.as_ref().is_none_or(|c| c.stability_files.is_empty())
+            && !m.features.kotlin_serialization && !m.features.parcelize
+            && m.features.compiler_plugins.is_empty() && m.kotlin.arguments.is_empty()
+            && !self.kotlin_preload(m, "kotlin").is_empty();
+        let can_seed = self.cache_enabled() && !metro && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
-            (stays || has_ic || can_seed) && (source_ic || !kmp)
+            (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
         } else {
             true
         };
@@ -1022,7 +1079,7 @@ impl Engine {
             if let (Some((expected, kind)), [sources, cache]) = (&fixed, o.gives.as_slice()) {
                 if expected == sources && !modified.is_empty()
                     && o.files.keys().eq(r.files.keys()) && o.saw == r.saw && o.compiled == r.compiled
-                    && self.kmp_ic_digest(&at).as_ref() == Some(cache) {
+                    && self.kotlin_ic_digest(&at).as_ref() == Some(cache) {
                     reason = Some(format!("{why}, KMP {kind} changes"));
                     return true;
                 }
@@ -1032,15 +1089,32 @@ impl Engine {
         });
         // The action cache brings the classes without Kotlin's own incremental caches.
         let old = old.filter(|o| {
-            if at.join("ic").is_dir() { return true; }
+            if metro || at.join("ic").is_dir() { return true; }
             let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
             reason = Some(format!("{why}, full compilation after a restore from the action cache"));
             false
         });
+        let metro_inputs = if metro_ic && incremental {
+            crate::metro::inputs(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref())
+        } else { None };
+        let metro_edit = old.as_ref().zip(metro_inputs.as_ref())
+            .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
+        // Local delegates still require a whole compile. Keep an exact result
+        // for undo in the same bounded history as the application.
+        let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
+        let delegation = (old.is_some() || delegated_library)
+            && ksp::may_delegate(&at.join("ksp"), old.as_ref().unwrap_or(&r), &r, &c.jars)?;
         let old = match old {
-            Some(o) if ksp::may_delegate(&at.join("ksp"), &o, &r, &c.jars)? => {
+            Some(o) if delegation => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
+                None
+            }
+            Some(o) if metro_edit.is_some()
+                && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
+            Some(o) if metro => {
+                let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
+                reason = Some(format!("{why}, full compilation for module-wide Metro lookups"));
                 None
             }
             other => other,
@@ -1050,7 +1124,7 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
+        let (action, latest, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, None, String::new()) };
         let seed_key = (can_seed && incremental && action.is_some()).then(|| {
             hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });
@@ -1060,11 +1134,13 @@ impl Engine {
         let mut seeded = false;
         // Compose reports and metrics lie outside the class folder. They are part of the result, so a restore brings
         // exactly those of this compile, and a full compile starts without those of an earlier one.
-        let reports = q.list("plugin-option").any(writes_reports);
         let kept: Vec<&str> = ["kotlin", "names"].into_iter().chain(reports.then_some("compose")).chain(emit.then_some("abi.jar"))
             .chain((!self.plugin_folders(m, &folders).is_empty()).then_some(plugin_folder("kotlin"))).collect();
         if old.is_none() && reports { remove(&at.join("compose"))?; }
         let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &kept)? } else { None };
+        if let (None, Some(latest)) = (&hit, &latest) {
+            hit = self.recall_latest(&step, latest, &r.saw, &src, &at, &kept)?;
+        }
         // A result names no folder that stayed empty.
         if hit.is_some() {
             let own = self.plugin_folders(m, &folders);
@@ -1108,9 +1184,7 @@ impl Engine {
         // other files. A test-only plugin is absent from a production request.
         let app = m.path == self.app && m.kind == ModuleKind::AndroidApplication
             && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty();
-        let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
-            && (app || kmp)
-            && !reports;
+        let remember = stays && (app || kmp || (delegated_library && delegation)) && !reports;
         let mut source = None;
         let key = if remember {
             let request = crate::kotlin_history::key(&r, &q);
@@ -1124,12 +1198,16 @@ impl Engine {
         } else { None };
         let restored = if hit.is_none() && !seeded {
             if let Some(key) = key.as_ref().filter(|_| can_restore) {
-                self.kotlin_history.lock().unwrap().restore(&at, key)?
+                let warnings = self.kotlin_history.lock().unwrap().restore(&at, key)?;
+                if let Some(warnings) = warnings {
+                    self.notes.lock().unwrap().extend(warnings);
+                    true
+                } else { false }
             } else { false }
         } else { false };
         if old.is_none() && !restored && hit.is_none() { remove(&at.join("ic"))?; }
         let cached = hit.is_some();
-        let (snapshot, restored_classes) = match hit.take() {
+        let (mut snapshot, restored_classes) = match hit.take() {
             Some(h) => (h.snapshot, h.classes),
             None => (None, None),
         };
@@ -1161,14 +1239,23 @@ impl Engine {
                 separate_plugins(&mut q);
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
-            let e = self.call(q);
+            let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
+                // A rejected partial result can be replaced by a fresh compile.
+                // Neither attempt may leave a reusable step on failure.
+                self.forget(&step)?;
+                let version = if emit { &abi_id } else { &step };
+                self.metro_compile(&at, q, edit, &mut why, version).map(|(answer, checked)| {
+                    snapshot = checked;
+                    answer
+                })
+            } else { self.call(q) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();
             }
-            cache_notes = Some(a.notes);
+            cache_notes = Some(a.notes.into_iter().map(|n| n.text).collect::<Vec<_>>());
         }
         self.new_names(&m.path);
         let tools = match edit_tools.or(compile_tools) { Some(tools) => tools, None => self.kotlin_tools()? };
@@ -1183,13 +1270,18 @@ impl Engine {
         let foreign: Vec<&str> = reports.then_some("compose").into_iter()
             .chain(active_plugins(m).next().map(|_| ["kotlin", plugin_folder("kotlin")]).into_iter().flatten()).collect();
         let portable = |_: &&crate::cache::Action| !seeded && !(!foreign.is_empty() && self.names_this_machine(&at, &foreign));
-        if let (Some(action), Some(notes)) = (action.as_ref().filter(portable), cache_notes) {
+        if let (Some(action), Some(notes)) = (action.as_ref().filter(portable), cache_notes.as_ref()) {
             // Save the original classes and their authoritative member snapshot
             // together, including when an ABI jar is published for consumers.
             let version = self.ver(if emit { &abi_id } else { &step });
             let named: Vec<PathBuf> = active_plugins(m).flat_map(|p| &p.options).flat_map(|o| named_files(o).0).collect();
             self.keep(&step, Some(action), &at, &kept, version.as_ref(),
-                src.iter().chain(&c.jars).chain(&named).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
+                src.iter().chain(&c.jars).chain(&named).map(PathBuf::as_path), notes.iter().cloned());
+        }
+        if !cached && !restored && !seeded {
+            if let (Some(base), Some(action)) = (&latest, &action) {
+                self.keep_latest(&step, base, action, &r.saw);
+            }
         }
         if old.is_none() && !restored && !cached && !seeded && incremental && at.join("ic").is_dir() {
             if let Some(sk) = &seed_key {
@@ -1200,32 +1292,37 @@ impl Engine {
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
         if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
-            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source);
+            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
+        }
+        // Action-cache hits do not carry the IC state for these classes.
+        if let Some(mut inputs) = metro_inputs.filter(|_| !cached) {
+            if let Some(cache) = self.kotlin_ic_digest(&at) { inputs.push(cache); r.gives = inputs; }
         }
         if let Some((sources, _)) = fixed {
-            if let Some(cache) = self.kmp_ic_digest(&at) { r.gives = vec![sources, cache]; }
+            if let Some(cache) = self.kotlin_ic_digest(&at) { r.gives = vec![sources, cache]; }
         }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
-    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, String)> {
+    /// Then the same without what the other modules look like, and last only the compiler and its options.
+    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, Option<crate::cache::Key>, String)> {
         // A third-party plugin may write and read what it likes, unless its declaration says where it writes.
         let mut custom = vec![];
         for p in active_plugins(m) {
-            if p.outputs.is_none() { return Ok((None, String::new())); }
+            if p.outputs.is_none() { return Ok((None, None, String::new())); }
             custom.push(p.id.clone());
             custom.push(match &p.dep { Some(d) => self.tool_sum(&crate::lock::compiler_plugin(d)), None => self.lock.list(&crate::lock::local_plugin(m, &p.id)).concat() });
             for option in &p.options {
                 let (files, all) = named_files(option);
-                if !all { return Ok((None, String::new())); }
+                if !all { return Ok((None, None, String::new())); }
                 for f in files { custom.push(self.content(&f)?); }
             }
             custom.push(String::new());
         }
-        if !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
+        if !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, None, String::new())); }
         let mut stability = vec![];
         for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
-        let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, String::new())) };
+        let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, None, String::new())) };
         k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
         // The place of a plugin says nothing, and the checksums above stand for its content.
         k.add("plugins", q.list("plugin").map(|p| p.rsplit('/').next().unwrap()));
@@ -1234,28 +1331,38 @@ impl Engine {
         // Its result has the jar for the modules above, too, so that a restore needs no JVM to make it.
         if emit { k.add("abi", [self.tool_sum("worker")]); }
         for part in ["arg", "plugin-option"] {
-            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok((None, String::new())) };
+            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok((None, None, String::new())) };
             k.add(part, l);
         }
         let config = k.clone().done().key;
-        Ok((self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()), config))
+        // Keep every input, including module order, in the prefix. A hint supplies
+        // only the old snapshot names, never the key of a different compilation.
+        let Some(base) = self.sources_and_libraries(k, c, src, r, |_| String::new()) else { return Ok((None, None, config)) };
+        let action = base.clone().with_snapshots(r.saw.iter().map(|(_, v)| v.snap.rsplit('/').next().unwrap()));
+        // A third-party plugin may inspect classes without recording a lookup.
+        // Check the requested variant too, including for its JVM dependencies.
+        let reuse = !r.saw.is_empty() && active_plugins(m).next().is_none()
+            && self.v.build_type == "debug"
+            && self.p.module(&self.app).is_some_and(|app| self.debuggable(app) && self.minified(app) == Ok(false))
+            && (m.android.is_none() || self.debuggable(m) && self.variant(m).build_type == "debug");
+        Ok((Some(action), reuse.then_some(base), config))
     }
     fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
         let mut k = self.jvm_action("javac")?;
         // The classpath snapshot bundled with javac output is Kotlin's.
         k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
         k.add("arg", args.iter().map(|a| self.portable(a)).collect::<Option<Vec<_>>>()?);
-        self.sources_and_libraries(k, c, src, r, |v| v.classes.clone())
+        self.sources_and_libraries(k, c, src, r, |v| v.classes.clone()).map(crate::cache::Key::done)
     }
     /// `sees`: what of a class folder the compiler can see. It is the same test that decides whether a step has to run at all.
-    fn sources_and_libraries(&self, mut k: crate::cache::Key, c: &Path_, src: &[PathBuf], r: &Rec, sees: impl Fn(&Ver) -> String) -> Option<crate::cache::Action> {
+    fn sources_and_libraries(&self, mut k: crate::cache::Key, c: &Path_, src: &[PathBuf], r: &Rec, sees: impl Fn(&Ver) -> String) -> Option<crate::cache::Key> {
         k.add("libraries", [&c.key]);
         // The key above goes by the name of this one, because a project has only one version of it.
         for f in c.libs.iter().filter(|f| f.ends_with("core-lambda-stubs.jar")) { k.add("stubs", [self.content(f).ok()?]); }
         k.add("modules", r.saw.iter().flat_map(|(id, v)| [id.clone(), sees(v)]));
         let paths: Vec<String> = src.iter().map(|p| s(p)).collect();
         self.add_files(&mut k, "sources", paths.iter().map(|p| (p.as_str(), r.files[p].as_str())))?;
-        Some(k.done())
+        Some(k)
     }
     fn at_of(&self, id: &str) -> PathBuf { let (m, p) = id.split_once(' ').unwrap(); self.at(m).join(p) }
 
