@@ -32,6 +32,9 @@ fn apk_cost() {
     for i in 1..=3 {
         fs::write(dir.join(format!("app-{i}")),vec![i as u8; (3<<20)+if i==3 {1024} else {0}]).unwrap();
     }
+    for file in fs::read_dir(&dir).unwrap() {
+        fs::OpenOptions::new().write(true).open(file.unwrap().path()).unwrap().sync_all().unwrap();
+    }
     std::thread::sleep(std::time::Duration::from_millis(100));
     let round=std::env::var("ROUND").unwrap();
     for (case,res,n,_delta) in [
@@ -45,6 +48,10 @@ fn apk_cost() {
         let start=Instant::now();
         let report=apk::write(&out,entries,&opts).unwrap();
         let elapsed=start.elapsed().as_micros();
+        // Do not charge this build's pending async writes to the next build.
+        for p in [&out, &state] {
+            fs::OpenOptions::new().write(true).open(p).unwrap().sync_all().unwrap();
+        }
         let mut sha=Sha256::new();
         use std::io::Read;
         let mut input=fs::File::open(&out).unwrap();
