@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         include:
           - { app: homesafe, case: debug, runner: 0, first: old, second: new }
