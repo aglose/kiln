@@ -1,0 +1,2 @@
+# D8 and R8 compiled ahead of time for Linux x64, made by .github/workflows/engine-native.yml.
+# Key (see native.rs), SHA-256 of the packed program, address.

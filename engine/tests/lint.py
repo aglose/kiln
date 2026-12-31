@@ -97,8 +97,16 @@ with TemporaryDirectory() as directory:
     xml, sarif = map(Path, report["files"])
     assert any(i.get("id") == "HardcodedText" for i in ET.parse(xml).findall("issue")), report
     assert json.loads(sarif.read_text())["runs"], report
-    assert "HardcodedText" in str(run("build", "--variant", "release", success=False))
-    assert not list((root / ".tandoor/release/app").glob("*.apk"))
+    # A fresh check and one with a previous report must both stop packaging,
+    # even when the minifier runs at the same time. Compare with standalone lint.
+    expected = xml.read_bytes()
+    xml.unlink()
+    for flags in ([], ["--bundle"]):
+        failure = run("build", "--variant", "release", *flags, success=False)
+        assert "HardcodedText" in str(failure), failure
+        assert xml.read_bytes() == expected
+        for pattern in ("*.apk", "*.aab"):
+            assert not list((root / ".tandoor/release/app").glob(pattern))
     build.write_text(build.read_text().replace("xmlReport true", 'disable ["HardcodedText"], xmlReport true'))
     run("lint", "--variant", "release", "--vital")
     build.write_text(build.read_text().replace("xmlReport true", 'baseline "missing.xml", xmlReport true'))

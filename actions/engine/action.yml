@@ -8,6 +8,7 @@ inputs:
   pin-file: { description: "A file with COMMIT:SHA256 in place of both, so that every workflow of a project reads one pin. Relative to the workspace", required: false, default: "" }
   source: { description: "true: where there is no published binary for this pin or machine, compile the commit. Never set it in a release job", required: false, default: "false" }
   sdk-packages: { description: "Android SDK packages to install as well, one per line", required: false, default: "" }
+  ndk-later: { description: "true: do not wait for the NDK. tandoor waits for it where it needs it, usually at the very end of a build. Only for jobs in which nothing else uses the NDK", required: false, default: "false" }
   token: { description: "Reads the attestation. The job's own token is enough", required: false, default: "${{ github.token }}" }
 outputs:
   path: { description: "Full path of the program", value: "${{ steps.pin.outputs.path }}" }
@@ -16,6 +17,17 @@ outputs:
 runs:
   using: composite
   steps:
+    # The packages come beside the steps below.
+    - id: sdk
+      if: inputs.sdk-packages != ''
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.sdk-packages }}
+      run: |
+        mapfile -t packages < <(sed 's/^ *//; s/ *$//; /^$/d' <<< "$PACKAGES")
+        export TANDOOR_SDK_ARRIVING="$(mktemp -d "$RUNNER_TEMP/tandoor-sdk-XXXXXX")/packages"
+        echo "arriving=$TANDOOR_SDK_ARRIVING" >> "$GITHUB_OUTPUT"
+        python3 -I -B "$GITHUB_ACTION_PATH/../../engine/sdk_packages.py" --start "${packages[@]}"
     - id: pin
       shell: bash
       env:
@@ -64,7 +76,7 @@ runs:
     - if: inputs.sdk-packages != ''
       shell: bash
       env:
-        PACKAGES: ${{ inputs.sdk-packages }}
-      run: |
-        mapfile -t packages < <(sed 's/^ *//; s/ *$//; /^$/d' <<< "$PACKAGES")
-        python3 -I -B "$GITHUB_ACTION_PATH/../../engine/tests/install_sdk.py" "${packages[@]}"
+        PROGRAM: ${{ steps.pin.outputs.path }}
+        NDK_LATER: ${{ inputs.ndk-later }}
+        TANDOOR_SDK_ARRIVING: ${{ steps.sdk.outputs.arriving }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" packages

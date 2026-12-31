@@ -70,7 +70,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
     e.notes.lock().unwrap().extend(notes);
     let app = e.module(&name)?;
-    let (reports, reused) = analyze(&e, app, vital, how.offline)?;
+    let (reports, reused) = prepare(&e, app, vital, how.offline)?.run(&e)?;
     e.finish_actions();
     let ok = reports.iter().all(|r| r["ok"] == true);
     let notes = e.notes.lock().unwrap();
@@ -83,15 +83,51 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     if ok { Ok(()) } else { Err(String::new()) }
 }
 
-pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
-    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(()); }
-    let mut errors = vec![];
-    for r in analyze(e, app, true, offline)?.0 {
-        let text = r["text"].as_str().unwrap().trim();
-        if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
-        else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
+struct Prepared { tool: PathBuf, sdk: PathBuf, commands: Vec<Invocation> }
+
+impl Prepared {
+    fn run(&self, e: &Engine) -> Res<(Vec<serde_json::Value>, usize)> {
+        e.run_lint(&self.tool, &self.sdk, &self.commands)
     }
-    if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
+}
+
+/// Holds one invocation's result until the release command has reported it.
+/// A failure elsewhere in the plan can stop the scheduler before lint starts.
+pub struct Vital {
+    job: Prepared,
+    result: std::sync::OnceLock<Res>,
+}
+
+impl Vital {
+    pub fn check(&self, e: &Engine) -> Res {
+        self.result.get_or_init(|| {
+            let mut errors = vec![];
+            for r in self.job.run(e)?.0 {
+                let text = r["text"].as_str().unwrap().trim();
+                if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
+                else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
+            }
+            if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
+        }).clone()
+    }
+}
+
+// One lint command has a separate 2 GiB JVM. Keep the serial path on
+// smaller machines and when lint can start several analyses together.
+fn beside_shrink(threads: usize, memory_mb: u32, commands: usize) -> bool {
+    threads >= 4 && memory_mb >= 15 * 1024 && commands == 1
+}
+
+pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res<Option<Vital>> {
+    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(None); }
+    let check = Vital { job: prepare(e, app, true, offline)?, result: Default::default() };
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if beside_shrink(e.threads.min(cpus), crate::engine::machine_memory(), check.job.commands.len())
+        && e.minified(app).unwrap_or(false) {
+        return Ok(Some(check));
+    }
+    check.check(e)?;
+    Ok(None)
 }
 
 enum Report { Module, Combined, Test }
@@ -193,9 +229,9 @@ fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
     Ok(tool)
 }
 
-/// The reports, and how many of them are from an earlier run.
-fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<serde_json::Value>, usize)> {
-    let sdk = e.sdk_root()?;
+/// Build all classes and manifests that lint needs before scheduling its checks.
+fn prepare(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Prepared> {
+    let sdk = e.sdk_root_without_ndk()?;
     let version = std::env::var_os("TANDOOR_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
     // Features are part of the application even without checkDependencies.
@@ -265,7 +301,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<ser
     crate::solve::fetch(&e.p, &e.lock, lint_inputs, &e.store, offline)?;
     roots.extend(&features);
     roots.extend(used);
-    e.prepare_lint(app, &roots)?;
+    e.prepare_lint(app, &roots, vital)?;
     let mut checks = BTreeMap::new();
     for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
     // Lint loads each registry once in an aggregate app analysis. An
@@ -358,7 +394,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<ser
         }
     }
     if combined { invocations.insert(0, e.lint_invocation(app, &production, Report::Combined, None, &sdk, vital, offline)?); }
-    e.run_lint(&tool, &sdk, &invocations)
+    Ok(Prepared { tool, sdk, commands: invocations })
 }
 
 fn escape(s: &str) -> String {
@@ -740,14 +776,17 @@ impl Engine {
     }
 
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
-    fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
+    fn prepare_lint(&self, app: &Module, roots: &[&Module], vital: bool) -> Res {
         let all = self.needed(roots)?;
         let manifests: BTreeSet<_> = self.parts(app)?.0.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str()).collect();
         let mut plan = Plan::default();
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
             0.5, 50, || self.manifest(app));
+        // Vital lint can run inside a release build that still needs this worker.
+        if !vital { self.plan_compiler(&plan); }
         let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
+        if !vital { self.finish_compiler_plan(); }
         let moved = self.drop_moved();
         self.save()?;
         if !moved.is_empty() { return Err("sources changed during compilation. Run lint again".into()); }
@@ -1118,7 +1157,7 @@ impl Engine {
                 // Lint handles this error by leaving out checks. In a process of its own it may have enough.
                 .arg("-XX:+ExitOnOutOfMemoryError")
                 // Checks also fail when no room is left for compiled code.
-                .arg("-XX:ReservedCodeCacheSize=512m").args(lint_tuning(&known)).arg(home_option)
+                .arg("-XX:ReservedCodeCacheSize=512m").args(lint_tuning(&known, at_once)).arg(home_option)
                 .args(options.split_whitespace()).arg("-cp").arg(&jar).arg(&launcher).arg(at_once.to_string()).args(order.iter().map(|&i| &jobs[i]))
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
                     // Closed when lint has ended, or when this process has: then lint ends as well.
@@ -1150,9 +1189,12 @@ fn unread(step: &str) -> bool {
 /// takes them. Without it lint is faster on a few files, but far slower on large modules. And each time a sixth of the room
 /// for compiled code had been filled, Java collected the whole heap, though little of that code is ever done with. Now it
 /// waits until the room gets scarce. `options` are the user's: Java refuses to start with a second collector.
-fn lint_tuning(options: &str) -> Vec<&'static str> {
+fn lint_tuning(options: &str, at_once: usize) -> Vec<&'static str> {
     let mut o = vec!["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
         "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000", "-XX:SweeperThreshold=100"];
+    // With three reports competing for CPU, compiling larger hot methods into
+    // their callers costs more than lint saves. Keep explicit JVM settings.
+    if at_once >= 3 && !options.contains("-XX:FreqInlineSize=") { o.push("-XX:FreqInlineSize=70"); }
     if !options.split_whitespace().any(|x| x.starts_with("-XX:+Use") && x.ends_with("GC")) { o.push("-XX:+UseParallelGC"); }
     o
 }
@@ -1178,6 +1220,15 @@ mod tests {
     use super::versioned;
 
     #[test]
+    fn one_fatal_report_can_share_a_large_runner_with_r8() {
+        use super::beside_shrink;
+        assert!(beside_shrink(4, 15_701, 1));
+        assert!(!beside_shrink(2, 15_701, 1));
+        assert!(!beside_shrink(4, 8192, 1));
+        assert!(!beside_shrink(4, 15_701, 2));
+    }
+
+    #[test]
     fn only_native_code_and_assets_are_left_out() {
         for step in [":a native", ":a:b prefab", ":a assets"] { assert!(super::unread(step), "{step}"); }
         for step in [":a kotlin", ":a javac", ":a generate", ":a manifest", ":native kotlin", ":a step assets", ":a step native"] {
@@ -1186,8 +1237,20 @@ mod tests {
     }
 
     #[test]
+    fn hot_inlining_limit_is_only_for_parallel_reports_with_room() {
+        let limited = |threads, memory, jobs, options| {
+            super::lint_tuning(options, super::lint_at_once(threads, memory, jobs)).contains(&"-XX:FreqInlineSize=70")
+        };
+        assert!(limited(4, 15 * 1024, 17, ""));
+        assert!(!limited(4, 15 * 1024, 17, "-Xmx4g -XX:FreqInlineSize=200"));
+        assert!(!limited(2, 15 * 1024, 17, ""));
+        assert!(!limited(4, 8 * 1024, 17, ""));
+        assert!(!limited(4, 15 * 1024, 1, ""));
+    }
+
+    #[test]
     fn the_users_garbage_collector_is_the_only_one() {
-        let collector = |options| super::lint_tuning(options).contains(&"-XX:+UseParallelGC");
+        let collector = |options| super::lint_tuning(options, 3).contains(&"-XX:+UseParallelGC");
         assert!(collector("") && collector("-Xmx4g -XX:+UseStringDeduplication"));
         assert!(!collector("-Xmx4g -XX:+UseG1GC") && !collector("-XX:+UseZGC"));
     }
