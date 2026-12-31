@@ -49,7 +49,10 @@ fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
         if let Some(end) = skip(bytes, i) {
             if bytes[i] != b'/' {
                 let literal = text.get(i..end)?;
-                if literal.contains("${") && literal.contains("by") { return None; }
+                // An interface delegate inside a template requires a class
+                // or object declaration inside the same literal.
+                if literal.contains("${") && literal.contains("by")
+                    && (!properties || literal.contains("object") || literal.contains("class")) { return None; }
                 tokens.push(literal);
             }
             i = end;
@@ -65,6 +68,9 @@ fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
         if token != "by" { continue; }
         let before = &tokens[..i];
         if properties {
+            // The soft keyword can name a parameter or a local. A
+            // supertype delegate has none of these adjacent tokens.
+            if before.last() == Some(&"=") || matches!(tokens.get(i + 1), Some(&"=" | &":")) { continue; }
             if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
             if matches!(before, [.., "val" | "var", name, ":", ty, "?"] | [.., "val" | "var", name, ":", ty]
                 if identifier(name) && identifier(ty)) { continue; }
@@ -489,6 +495,14 @@ mod tests {
         assert_eq!(delegated_types(generated).unwrap(), ["other/Api"]);
         assert!(!super::only_property_delegates(generated));
         for src in ["val x by remember { state() }", "var x: String? by mutableStateOf(null)", "var x: Int by d"] {
+            assert!(super::only_property_delegates(src), "{src}");
+            assert!(delegated_types(src).is_none());
+        }
+        for src in [
+            r#"val text = "sorted by ${key.name}""#,
+            "val by = 3; val ok = by == 3",
+            "fun read(by: Data) = by.name",
+        ] {
             assert!(super::only_property_delegates(src), "{src}");
             assert!(delegated_types(src).is_none());
         }
