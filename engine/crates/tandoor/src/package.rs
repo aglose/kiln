@@ -784,13 +784,13 @@ impl Engine {
         let key = hash([&self.sum(l), &all.1]); let own = if l.starts_with("./") { &lib.0[..] } else { &[] };
         self.shared_action(&format!("{l} dex"), "dex", &key, || self.library_action(app, "librarydex", &key, app.features.firebase_performance), own, |d| {
             let mut q = all.0.clone(); if app.features.firebase_performance { let (_, libs) = self.parts(app)?; for x in &libs { for j in &self.library(x)?.0 { q = q.with("classpath", s(j)); } } } let big = lib.0.iter().filter_map(|j| fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() > 2_000_000;
-            for j in &lib.0 { q = q.with("in", s(j)); } self.call(q.with("out", s(d)).with("globals", self.globals(app, d)).with("threads", if big && crate::sched::aside(self.threads) == self.threads { self.threads.to_string() } else { "1".into() }))?; Ok(())
+            for j in &lib.0 { q = q.with("in", s(j)); } self.call(q.with("out", s(d)).with("globals", self.globals(app, d)).with("threads", if big && crate::sched::aside(self.threads) == self.threads { self.threads.to_string() } else { "1".into() }))
         }).map(Some)
     }
     /// The parts of dex that depend only on versions: classes shared by all, and the library that replaces parts of `java.*`.
     pub fn fixed_dex(&self, app: &Module) -> Res<Vec<PathBuf>> {
-        let a = self.a(app)?; let sdk = self.sdk(a)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_action(&format!("{} fixed dex", app.path), "synthetics", &k, || self.library_action(app, "synthetics", &k, false), &[], |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
-        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared_action(&format!("{} fixed dex", app.path), "desugaring", &k, || self.library_action(app, "desugaring", &k, true), &[], |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
+        let a = self.a(app)?; let sdk = self.sdk(a)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_action(&format!("{} fixed dex", app.path), "synthetics", &k, || self.library_action(app, "synthetics", &k, false), &[], |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))))?];
+        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared_action(&format!("{} fixed dex", app.path), "desugaring", &k, || self.library_action(app, "desugaring", &k, true), &[], |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))) })?); }
         Ok(v)
     }
     /// The project's own classes to dex: only those that changed, then joined to one file per module. `below`: the modules this one uses, directly or not.

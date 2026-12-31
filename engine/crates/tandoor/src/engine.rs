@@ -268,22 +268,54 @@ impl Engine {
             Ok(())
         })
     }
-    /// The same for a step of the compilers whose result other machines can use as well: a store without it asks the
-    /// action cache first. `inputs`: files of the project among those that `make` reads.
-    pub fn shared_action(&self, step: &str, kind: &str, key: &str, action: impl FnOnce() -> Option<crate::cache::Action>, inputs: &[PathBuf], make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
-        self.shared(kind, key, |d| {
+    /// A shared compiler result includes its diagnostics, even when there were none.
+    /// Keep them beside the output directory so they travel with both kinds of cache
+    /// but can never reach the dex merger or the APK.
+    pub fn shared_action(&self, step: &str, kind: &str, key: &str, action: impl FnOnce() -> Option<crate::cache::Action>, inputs: &[PathBuf], make: impl FnOnce(&Path) -> Res<Answer>) -> Res<PathBuf> {
+        // Older store entries have no record of whether D8 reported warnings.
+        let key = hash(["shared with diagnostics", key]);
+        let replay = |d: &Path| {
+            if !d.join("files").is_dir() { return false; }
+            let Ok(bytes) = fs::read(d.join("warnings.json")) else { return false };
+            let Ok(notes) = serde_json::from_slice::<Vec<String>>(&bytes) else { return false };
+            if !notes.is_empty() {
+                self.notes.lock().unwrap().extend(notes.into_iter().map(|n| self.local(n)));
+            }
+            true
+        };
+        self.shared_checked(kind, &key, replay, |d| {
             let t = Instant::now(); let action = action();
-            let restored = self.recall(step, action.as_ref(), d, &[])?.is_some();
-            if !restored { make(d)?; self.keep(step, action.as_ref(), d, &[], None, inputs.iter().map(PathBuf::as_path), []); }
-            self.worked(step, t, if restored { crate::cache::RESTORED } else { "not yet on this machine" });
+            let outs = ["files", "warnings.json"];
+            if self.recall(step, action.as_ref(), d, &outs)?.is_some() {
+                if replay(d) {
+                    self.worked(step, t, crate::cache::RESTORED);
+                    return Ok(());
+                }
+                for o in outs { remove(&d.join(o))?; }
+            }
+            let files = d.join("files");
+            fs::create_dir(&files).map_err(err(&files))?;
+            // call() already published this request's warnings. Other requests
+            // may have published theirs concurrently, so use only this answer.
+            let answer = make(&files)?;
+            let notes: BTreeSet<_> = answer.notes.into_iter().filter(|n| !n.error).map(|n| self.anywhere(&n.text)).collect();
+            write(&d.join("warnings.json"), &serde_json::to_vec(&notes).map_err(|e| e.to_string())?)?;
+            self.keep(step, action.as_ref(), d, &outs, None, inputs.iter().map(PathBuf::as_path), []);
+            self.worked(step, t, "not yet on this machine");
             Ok(())
-        })
+        }).map(|d| d.join("files"))
     }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
+        self.shared_checked(kind, key, |_| true, make)
+    }
+    fn shared_checked(&self, kind: &str, key: &str, reuse: impl FnOnce(&Path) -> bool, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
         let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
         cell.get_or_init(|| {
-            if to.is_dir() { return Ok(to.clone()); }
+            if to.is_dir() {
+                if reuse(&to) { return Ok(to.clone()); }
+                remove(&to)?;
+            }
             let new = self.store.dir.join("new"); let tmp = new.join(unique()); fs::create_dir_all(&new).map_err(err(&new))?; fs::create_dir(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
             if let Err(e) = make(&tmp) { let _ = remove(&tmp); return Err(e); }
             // Another process may have been faster; its result is as good.
