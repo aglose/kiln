@@ -94,13 +94,22 @@ export TANDOOR_NATIVE="$HOME/private-d8"
 The `nativeD8` field reports completed requests, warning retries and whether
 the native worker failed. D8 can include runtime-specific details when it
 warns about Kotlin metadata. A request that warns is discarded and repeated
-on the JVM so both its warnings and files come from the same invocation. There is no field if the build never tried the program. A changed
+on the JVM so both its warnings and files come from the same invocation.
+There is no field if the build never tried the program. A changed
 D8 class path, worker source or recipe needs a new program and pin.
 The 6 GiB JVM runs alongside a D8 heap of at most 3 GiB. Smaller settings,
 custom Java options, unsupported machines, a missing pin or a failed check
 leave the work to Java. Strict metadata checks stop a program on a missing
 reflection registration. On failure Tandoor discards that step's partial
 outputs and retries on the JVM. Unset both variables to switch off the feature.
+
+See the [hosted comparisons](benchmarks/native-d8.md) for setup costs,
+warning retries and the number of clean builds needed to recover the cost.
+To exercise an earlier source pin and fresh warning retries from a trusted
+engine checkout, run `python3 engine/tests/native_program.py --metadata` with
+`tandoor` on PATH and the same toolchain. Set `PREVIOUS_WORKER_DIR` to a previous
+`worker/src/tandoor` with different `Dex.java`, `Tools.java` and `D8Tool.java` to
+check each source change independently.
 
 ## Release downloads
 

@@ -61,7 +61,7 @@ done
 
 
 def metadata(tmp):
-    """A changed Dex.java invalidates a checked pin even with identical D8 jars."""
+    """A changed worker source invalidates a checked pin even with identical D8 jars."""
     project = tmp / "metadata"
     src = project / "app/src/main"
     (src / "kotlin").mkdir(parents=True)
@@ -94,15 +94,18 @@ def metadata(tmp):
     script = old / "d8"
     script.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 1\n")
     script.chmod(0o700)
-    source = tmp / "Dex.java"
-    if "PREVIOUS_DEX_SOURCE" in os.environ:
-        shutil.copyfile(os.environ["PREVIOUS_DEX_SOURCE"], source)
-    else:
-        source.write_text("// simulate an earlier binding\n" + (native.WORKER / "src/tandoor/Dex.java").read_text())
-    with patch.object(native, "SOURCES", [source if f.name == "Dex.java" else f for f in native.SOURCES]):
-        old_pin = native.manifest(project, old)
-    retried, stats = native.build(project, here, args, old, old_pin)
-    assert retried == baseline and stats["fallback"] and not marker.exists()
+    for name in ("Dex.java", "Tools.java", "D8Tool.java"):
+        current = native.WORKER / "src/tandoor" / name
+        if "PREVIOUS_WORKER_DIR" in os.environ:
+            source = Path(os.environ["PREVIOUS_WORKER_DIR"]) / name
+        else:
+            source = tmp / name
+            source.write_text("// simulate an earlier binding\n" + current.read_text())
+        assert source.read_bytes() != current.read_bytes(), name
+        with patch.object(native, "SOURCES", [source if f == current else f for f in native.SOURCES]):
+            old_pin = native.manifest(project, old)
+        retried, stats = native.build(project, here, args, old, old_pin)
+        assert retried == baseline and stats["fallback"] and not marker.exists(), name
     print("Previous worker pin refused before launch. Fresh D8 matched JVM files and metadata warnings.")
 
 
