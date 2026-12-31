@@ -363,12 +363,20 @@ def lint_findings(app, tool, report):
         if tool == "tandoor" and len(files) != 17:
             raise Failed("expected 17 lint reports")
         return findings(APP, files)
+    # AGP writes module-relative paths. SDK lint's project descriptor names
+    # the checkout as its root, so relative paths already include app/androidApp.
+    base = module if tool == "gradle" else APP
     found = Counter()
     for file in files:
-        for issue in ElementTree.parse(file).getroot().iter("issue"):
-            location = issue.find("location")
-            place = ("",) if location is None else ((module / location.get("file")).resolve().relative_to(APP).as_posix(), location.get("line"))
-            found[issue.get("id"), issue.get("severity"), *place] += 1
+        xml = ElementTree.parse(file).getroot()
+        if xml.tag != "issues" or xml.get("type") == "baseline":
+            raise Failed("expected lint results")
+        for issue in xml.findall("issue"):
+            locations = []
+            for location in issue.findall("location"):
+                path = (base / location.attrib["file"]).resolve().relative_to(APP.resolve())
+                locations.append(tuple(sorted(dict(location.attrib, file=path.as_posix()).items())))
+            found[issue.attrib["id"], issue.attrib["severity"], issue.attrib["message"], tuple(locations)] += 1
     return found
 
 
