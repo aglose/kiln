@@ -304,7 +304,10 @@ impl Engine {
         let (p, _) = self.apk_plan(app, bundle)?;
         let app = self.module(app)?;
         self.plan_compiler(&p);
-        let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
+        let mut limits = Limits::new(self.threads, self.step_memory());
+        // Try another library when the compiler graph leaves two idle slots.
+        if self.debuggable(app) && limits.at_once == 4 && limits.beside == 1 { limits.beside = 2; }
+        let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
         self.finish_compiler_plan(); // Also on failure or when shrink was restored.
         let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
