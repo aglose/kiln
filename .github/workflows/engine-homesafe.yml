@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, optimized-edits, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, device, defaults, unsigned, all]
+        options: [debug, optimized, optimized-edits, clean-optimized, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, device, plugin, clean, defaults, unsigned, all]
         default: debug
       plans:
         description: Plans of lint-tune, as a JSON list
@@ -40,7 +40,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && !contains(fromJSON('["tune","r8","device","defaults","unsigned","lint-tune","lint-reuse"]'), inputs.suite)) || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && !contains(fromJSON('["tune","r8","device","plugin","clean-optimized","clean","defaults","unsigned","lint-tune","lint-reuse"]'), inputs.suite)) || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -141,12 +141,12 @@ jobs:
 
   # Which thread, heap and JIT settings suit a hosted runner. Shards rotate the order and run side by side.
   tune:
-    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["tune","r8","device","defaults","unsigned"]'), inputs.suite)
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["tune","r8","device","plugin","clean-optimized","defaults","unsigned"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(contains(fromJSON('["device","unsigned"]'), inputs.suite) && format('["{0}"]', inputs.suite) || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
-        shard: ${{ fromJSON(inputs.suite == 'unsigned' && '[0]' || '[0, 1, 2, 3]') }}
+        variant: ${{ fromJSON(inputs.suite == 'clean-optimized' && '["benchmarkRelease","release"]' || contains(fromJSON('["device","plugin","unsigned"]'), inputs.suite) && format('["{0}"]', inputs.suite) || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
+        shard: ${{ fromJSON(inputs.suite == 'clean-optimized' && '[0,1]' || inputs.suite == 'unsigned' && '[0]' || '[0, 1, 2, 3]') }}
     name: Tune ${{ matrix.variant }} (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -165,9 +165,9 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: inputs.suite == 'r8' || inputs.suite == 'device'
+        if: inputs.suite == 'r8' || inputs.suite == 'device' || inputs.suite == 'plugin' || inputs.suite == 'clean-optimized'
         with:
-          ref: ${{ inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
+          ref: ${{ inputs.suite == 'clean-optimized' && '8d0652d1aa4c96b3a25df3d63b78837b2cbaa91e' || inputs.suite == 'plugin' && 'b1a2e6a843e297f1d992a16a3eb1e12fd8179092' || inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
           path: baseline
           persist-credentials: false
       - name: Prepare tools outside measurements
@@ -184,9 +184,15 @@ jobs:
             cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
             rm -rf "$dir/engine/target"
           done
+      - name: Compare clean optimized APKs and release bundles
+        if: inputs.suite == 'clean-optimized'
+        run: python3 -Bu harness/engine/tests/homesafe_cold.py ${{ matrix.variant }} ${{ matrix.shard }}
       - name: Measure device APK assembly
         if: matrix.variant == 'device'
         run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ matrix.shard }}
+      - name: Restore what a third-party compiler plugin made
+        if: inputs.suite == 'plugin'
+        run: python3 -Bu harness/engine/tests/homesafe_plugin.py ${{ matrix.shard }}
       - name: Build with every setting and compare the APKs
         if: inputs.suite == 'tune' || inputs.suite == 'r8'
         env: { SUITE: "${{ inputs.suite }}" }
@@ -328,6 +334,55 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: lint-reuse-${{ matrix.mode }}
+          path: metrics.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # Clean debug builds of this branch and of the engine before it, on two or four threads.
+  clean:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'clean'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    name: Clean debug (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      TANDOOR_CMDLINE_TOOLS: '24.0'
+      TANDOOR_STORE: ${{ github.workspace }}/store
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@v6
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 915a19c197659afcdc3ea7a8fa997384a8fb5baa
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: aa5f23c6926e4ce707104cc086ae4f7f057dece7
+          path: baseline
+          persist-credentials: false
+      - name: Prepare tools outside measurements
+        run: |
+          set -euo pipefail
+          python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.0' \
+            'build-tools;36.0.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358'
+          for dir in harness baseline; do
+            cargo build --release --locked -p tandoor --manifest-path "$dir/engine/Cargo.toml"
+            cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
+            rm -rf "$dir/engine/target"
+          done
+      - name: Build and compare the APKs
+        run: python3 -Bu harness/engine/tests/homesafe_clean.py ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clean-${{ matrix.shard }}
           path: metrics.json
           if-no-files-found: error
           retention-days: 30

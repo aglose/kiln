@@ -1157,14 +1157,17 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     if !m.features.compiler_plugins.is_empty() {
         check("Kotlin compiler plugin options", kt["pluginOptions"].as_array().is_none_or(|a| a.iter().any(|o| !o.is_string())));
     }
+    // Gradle has its own folder for an output, so only its name counts.
+    let mut folders: Vec<_> = m.features.compiler_plugins.iter().flat_map(|p| p.outputs.iter().flatten().map(|o| format!("{}:{o}=", p.id))).collect();
     for option in words(&kt["pluginOptions"]) {
+        if let Some(i) = folders.iter().position(|f| option.starts_with(f.as_str())) { folders.remove(i); continue; }
         if let Some(o) = option.strip_prefix("androidx.compose.compiler.plugins.kotlin:") {
             check("Compose compiler options", !matches!(o, "sourceInformation=true" | "traceMarkersEnabled=true") && !o.starts_with("stabilityConfigurationPath="));
         } else if !option.starts_with("dev.zacsweers.metro.compiler:") {
             check("Kotlin compiler plugin options", expected.next().as_deref() != Some(option));
         }
     }
-    check("Kotlin compiler plugin options", expected.next().is_some());
+    check("Kotlin compiler plugin options", expected.next().is_some() || !folders.is_empty());
     check("Kotlin compiler plugins", !jars.matches(kt, m, &p.kotlin_version, x["kaptOptions"].is_object()));
     check("Kotlin compiler plugins", words(&kt["free"]).iter().any(|arg|
         *arg == "-Xplugin" || arg.starts_with("-Xplugin=") || *arg == "-Xcompiler-plugin" || arg.starts_with("-Xcompiler-plugin=")));

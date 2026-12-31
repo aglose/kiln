@@ -32,8 +32,31 @@ cannot verify this scope.
 
 Only use trusted plugins. They execute with the build's permissions. Run `tandoor lock` and review the JAR checksums in `tandoor.lock`. Commit the lock and any local JARs. In CI, run `tandoor build --locked`. A changed local JAR requires a new lock. Changing an option invalidates compilation without requiring dependency resolution.
 
-Tandoor uses these plugins for the module's Kotlin sources, tests and kapt stubs. A plugin may inspect classes or other source files without telling Kotlin which symbols it used. Tandoor therefore recompiles the module's Kotlin sources together on source or classpath changes. An unchanged compile can still be skipped. Use plugins whose outputs depend only on the compilation inputs and the supplied option values. Tandoor does not track files named inside option strings, environment variables read by a plugin or files it writes outside the compiler output.
+Tandoor uses these plugins for the module's Kotlin sources, tests and kapt stubs. A plugin may inspect classes or other source files without telling Kotlin which symbols it used. Tandoor therefore recompiles the module's Kotlin sources together on source or classpath changes. An unchanged compile can still be skipped. Use plugins whose outputs depend only on the compilation inputs and the supplied option values. A changed file that an option names, alone or in a list, runs the plugin again. Tandoor does not track environment variables read by a plugin or files it writes anywhere but in the compiler output and in the folders below.
+
+## Declare what a plugin writes
+
+Some plugins write more than classes, such as a report for each module. Name the options that take a folder in `outputs`, and leave them out of `options`:
+
+```
+compilerPlugins [{
+  id "com.example.report"
+  jar "tools/report.jar"
+  options ["enabled=true"]
+  outputs ["reportDir"]
+}]
+```
+
+Tandoor adds `reportDir=<folder>` after the options. The folder is `.tandoor/<variant>/<module>/plugins/<plugin ID>/reportDir`. It is empty before every compile that runs, exists even if the plugin writes nothing, and is made again if somebody deletes it. Stubs for kapt have theirs in `plugins-kapt`, and Kotlin/Native has them next to its library.
+
+`outputs` is also a promise: the plugin writes only classes and into these folders, and reads only the compiler's inputs and files that its options name. Say `outputs []` for a plugin that writes only classes. With this promise the [action cache](CACHE.md) may keep the module's Kotlin compilation and restore classes and folders byte for byte. The key has the plugin's JARs, its options and the content of the files that they name.
+
+Tandoor never keeps the compilation if
+
+- any active plugin of the module has no `outputs`,
+- an option names a folder, a file that does not exist or an address, because the plugin could read something there that the key does not have, or
+- a class or a file that the plugin wrote contains the path of the project, its output, the store, Gradle's home or the JDK.
 
 ## Import from Gradle
 
-`tandoor import` recognizes standard AllOpen and NoArg wrappers. It checks the selected compiler JARs against the locked bytes, including support libraries, and compares plugin IDs and ordered options. An unknown Gradle wrapper can do more than configure the compiler and may still cause an import gap. Check those extra tasks or transformations separately. With `TANDOOR_STRICT_IMPORT=1`, changing options or relocking different plugin bytes requires a new successful import.
+`tandoor import` recognizes standard AllOpen and NoArg wrappers. It checks the selected compiler JARs against the locked bytes, including support libraries, and compares plugin IDs and ordered options. Gradle has its own folder for an option in `outputs`, so only its name has to be there. An unknown Gradle wrapper can do more than configure the compiler and may still cause an import gap. Check those extra tasks or transformations separately. With `TANDOOR_STRICT_IMPORT=1`, changing options or relocking different plugin bytes requires a new successful import.

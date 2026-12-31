@@ -756,7 +756,8 @@ impl Engine {
         Some(())
     }
 
-    /// Puts what an earlier execution wrote into `outs` below `at`. None: the step has to run.
+    /// Puts what an earlier execution wrote into `outs` below `at`. None: the step has to run. Without `outs` the folder
+    /// `at` is new and belongs to the step alone, whatever its files are called.
     pub fn recall(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str]) -> Res<Option<Restored>> {
         let Some(a) = a else { return Ok(None) };
         let Some(mut out) = self.actions.find(step, a, &|n| self.note(n)) else { return Ok(None) };
@@ -765,7 +766,7 @@ impl Engine {
             let cls = out.files.iter().position(|(name, _)| name == CLASSES).map(|i| out.files.swap_remove(i).1);
             (snap, cls)
         } else { (None, None) };
-        let mine = |p: &str| outs.iter().any(|o| p.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('/')));
+        let mine = |p: &str| outs.is_empty() || outs.iter().any(|o| p.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('/')));
         if !out.files.iter().map(|f| &f.0).chain(&out.dirs).all(|p| mine(p)) {
             return Ok(None);
         }
@@ -806,6 +807,10 @@ impl Engine {
             for o in outs {
                 remove(&at.join(o))?;
             }
+            if outs.is_empty() {
+                remove(at)?;
+                fs::create_dir_all(at).map_err(err(at))?;
+            }
             return Ok(None);
         }
         self.notes.lock().unwrap().extend(out.notes.into_iter().map(|n| self.local(n)));
@@ -833,16 +838,18 @@ impl Engine {
         Ok(Some(Restored { snapshot, classes }))
     }
     /// Keeps what a complete, successful execution left. `inputs`: files that somebody may have changed meanwhile, in
-    /// which case the result may belong to neither the old nor the new content.
+    /// which case the result may belong to neither the old nor the new content. Without `outs`: everything below `at`.
     pub fn keep<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], version: Option<&crate::engine::Ver>, inputs: impl IntoIterator<Item = &'a Path>, notes: impl IntoIterator<Item = String>) {
         let Some(a) = a else { return };
         let read = || -> Option<Output> {
             let mut out = Output::default();
-            for o in outs {
-                let p = at.join(o);
+            for o in if outs.is_empty() { &[""][..] } else { outs } {
+                let p = if o.is_empty() { at.to_path_buf() } else { at.join(o) };
                 let Ok(m) = fs::symlink_metadata(&p) else { continue };
                 let list = if m.is_dir() {
-                    out.dirs.push(o.to_string());
+                    if !o.is_empty() {
+                        out.dirs.push(o.to_string());
+                    }
                     files::list_all(&p)
                 } else {
                     vec![p]
@@ -1124,6 +1131,46 @@ mod tests {
         fs::remove_file(&class).unwrap();
         fs::remove_dir(seed.join("ic")).unwrap();
         assert!(copy().is_err());
+        remove(&root).unwrap();
+    }
+
+    #[test]
+    fn a_shared_step_comes_back_from_the_actions_alone() {
+        use crate::{engine::Engine, files::{write, Store}, lock::Lock};
+        let root = std::env::temp_dir().join(format!("tandoor-shared-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "shared", tools { kotlin "2.4.21" } }"#).unwrap();
+        write(&root.join("core/tandoor.xdl"), b"jvmLibrary {}").unwrap();
+        let store = root.join("store");
+        // As in a new CI job, only `actions` is left of the store.
+        let made = std::cell::Cell::new(0);
+        let step = |empty: bool| {
+            let project = tandoor_xdl::load(&root, &[]).unwrap();
+            let variant = project.module(":core").unwrap().variants().remove(0);
+            let mut own = Store::open();
+            own.dir = store.clone();
+            let e = Engine::open(project, Lock::default(), variant, ":core", std::sync::Arc::new(own)).unwrap();
+            e.actions.begin(true).unwrap();
+            let action = || { let mut k = e.action("test")?; k.add("empty", [empty.to_string()]); Some(k.done()) };
+            let d = e.shared_action("lib dex", "dex", &empty.to_string(), action, &[], |d| {
+                made.set(made.get() + 1);
+                if !empty { write(&d.join("classes.dex"), b"one")?; write(&d.join("a/b.globals"), b"two")?; }
+                Ok(())
+            }).unwrap();
+            (d.clone(), files::list_all(&d).iter().map(|f| (f.strip_prefix(&d).unwrap().to_owned(), fs::read(f).unwrap())).collect::<Vec<_>>())
+        };
+        for empty in [false, true] {
+            made.set(0);
+            let first = step(empty);
+            assert_eq!((made.get(), first.1.len()), (1, if empty { 0 } else { 2 }));
+            remove(&store.join("dex")).unwrap();
+            assert_eq!(step(empty), first);
+            assert_eq!(made.get(), 1);
+            // Damaged bytes are found and the step runs again.
+            remove(&store.join("dex")).unwrap();
+            for f in files::list_all(&store.join("actions/ac")) { fs::write(f, b"no").unwrap(); }
+            assert_eq!(step(empty), first);
+            assert_eq!(made.get(), 2);
+        }
         remove(&root).unwrap();
     }
 
