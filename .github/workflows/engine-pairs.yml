@@ -1,0 +1,52 @@
+name: Experimental project-built R8 versus the merged JVM thresholds
+on:
+  push: { branches: [bench/experimental-project-r8], paths: [.github/workflows/engine-pairs.yml, engine/tests/ahead/pairs.json] }
+permissions: { contents: read }
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        app: [homesafe, kotlinconf]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      APP: ${{ matrix.app }}
+      CASE: optimized
+      PROGRAM: /home/runner/local-r8
+      SETTINGS: gradle,off,program
+      RUNNER_INDEX: 2
+      GRADLE_USER_HOME: /home/runner/private-gradle
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
+          ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, ref: 0d2e46be626536af9b6c59674140e5fadc49678c, path: baseline }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: { distribution: temurin, java-version: 21 }
+      - name: Compile the engine and check the pinned toolchain
+        run: |
+          set -euo pipefail
+          lscpu | grep 'Model name'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/graalvm.tar.gz" https://download.oracle.com/graalvm/25/archive/graalvm-jdk-25.0.4_linux-x64_bin.tar.gz
+          echo "76007c309f821aaf435bce63162ea0395587fc77350801c81643fe7feea37276  $RUNNER_TEMP/graalvm.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/graalvm" "$RUNNER_TEMP/engine"
+          tar -xzf "$RUNNER_TEMP/graalvm.tar.gz" -C "$RUNNER_TEMP/graalvm" --strip-components 1
+          echo "GRAALVM_HOME=$RUNNER_TEMP/graalvm" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/engine" >> "$GITHUB_PATH"
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+          cargo build --release --locked -p tandoor --manifest-path baseline/engine/Cargo.toml
+          cp baseline/engine/target/release/tandoor "$RUNNER_TEMP/engine/baseline"
+      - name: Trace and compile locally, then race with byte checks
+        run: python3 -Bu harness/engine/tests/ahead/pairs.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: { name: "measurements-${{ matrix.app }}", path: pairs.json, retention-days: 30 }
