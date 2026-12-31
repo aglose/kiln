@@ -54,7 +54,7 @@ jobs:
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
           TANDOOR_STORE: ${{ runner.temp }}/ddg-store
-        run: python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json"
+        run: python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json" --check-ksp
       - uses: actions/upload-artifact@v7
         with:
           name: duckduckgo-profile

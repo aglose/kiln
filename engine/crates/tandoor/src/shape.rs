@@ -7,6 +7,48 @@ use blake3::{Hash, Hasher};
 /// type or Unit. Expression bodies must have a written type to qualify.
 /// A body that declares classes or uses annotations stays in, because some processors look for those.
 pub fn kotlin(src: &[u8]) -> Hash {
+    kotlin_shape(src, false, |_| {})
+}
+
+/// Project processors can report the location of a later symbol. Keep each
+/// body's line count, and retain bodies with possible embedded declarations.
+pub fn local_ksp(src: &[u8]) -> Hash {
+    let Some((text, alias)) = body_alias(src) else {
+        return kotlin_shape(src, true, |_| {});
+    };
+    let mut hidden = false;
+    let hash = kotlin_shape(text.as_bytes(), true, |body| {
+        hidden |= body.split(|&c| !is_word(c)).any(|word| word == alias.as_bytes());
+    });
+    if hidden { hash } else { kotlin_shape(src, true, |_| {}) }
+}
+
+// A single alias for a capitalized name cannot introduce an operator
+// convention. Retain the exact qualified import. Both spellings must be
+// absent from declarations, including inferred types and annotations.
+fn body_alias(src: &[u8]) -> Option<(String, &str)> {
+    let text = std::str::from_utf8(src).ok()?;
+    if !text.contains(" as ") { return None; }
+    let (_, imports, rest) = metro_header(text);
+    let mut aliases = imports.lines().filter(|line| line.contains(" as "));
+    let line = aliases.next()?;
+    let (_, name, alias) = metro_import(line)?;
+    if aliases.next().is_some() || name == alias || !name.as_bytes()[0].is_ascii_uppercase()
+        || !alias.as_bytes()[0].is_ascii_uppercase() || !rest.contains(&format!("{alias}(")) {
+        return None;
+    }
+    // One occurrence of each in the import and just one more use of
+    // the alias. The caller checks that use is inside an omitted body.
+    let words = text.split(|c: char| c.is_ascii() && !is_word(c as u8));
+    if words.clone().filter(|&w| w == name).count() != 1
+        || words.filter(|&w| w == alias).count() != 2 { return None; }
+    let end = text.len() - rest.len() - imports.len() + imports.find(line)? + line.len();
+    let mut normalized = text.to_owned();
+    normalized.replace_range(end - alias.len() - " as ".len()..end, "");
+    Some((normalized, alias))
+}
+
+fn kotlin_shape(src: &[u8], local: bool, mut omitted: impl FnMut(&[u8])) -> Hash {
     let mut h = Hasher::new();
     let (mut i, mut from) = (0, 0);
     while i < src.len() {
@@ -15,7 +57,24 @@ pub fn kotlin(src: &[u8]) -> Hash {
         if is_word(c) {
             let e = word(src, i);
             if &src[i..e] == b"fun" && (i == 0 || (src[i - 1] != b'.' && src[i - 1] != b'`')) {
-                if let Some((a, b)) = body(src, e) { h.update(&src[from..a]); h.update(if src[a] == b'=' { b"=..." } else { b"{}" }); from = b; i = b; continue; }
+                if let Some((a, b)) = body(src, e) {
+                    let body = &src[a..b];
+                    i = b;
+                    if local {
+                        if body.contains(&b'@') || body.contains(&b'\r')
+                            || body.windows(2).any(|w| w == b"${")
+                            || body.split(|&c| !is_word(c)).any(|w| matches!(w, b"fun" | b"contract")) {
+                            continue;
+                        }
+                        h.update(&((a - from) as u64).to_le_bytes());
+                        h.update(&(body.iter().filter(|&&c| c == b'\n').count() as u64).to_le_bytes());
+                    }
+                    omitted(body);
+                    h.update(&src[from..a]);
+                    h.update(if src[a] == b'=' { b"=..." } else { b"{}" });
+                    from = b;
+                    continue;
+                }
             }
             i = e; continue;
         }
@@ -213,6 +272,277 @@ fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
     None
 }
 
+fn metro_import(line: &str) -> Option<(&str, &str, &str)> {
+    let import = line.strip_prefix("import ")?;
+    let (path, alias) = import.split_once(" as ").map_or((import, None), |(p, a)| (p, Some(a)));
+    let (scope, name) = path.rsplit_once('.')?;
+    Some((scope, name, alias.unwrap_or(name)))
+}
+
+/// Only split off an unambiguous, complete package and import block.
+fn metro_header(text: &str) -> (&str, &str, &str) {
+    let mut start = 0;
+    while start < text.len() {
+        if text.as_bytes()[start].is_ascii_whitespace() { start += 1; continue; }
+        if text.as_bytes()[start] == b'/' {
+            if let Some(end) = skip(text.as_bytes(), start) { start = end; continue; }
+        }
+        break;
+    }
+    let Some((first, rest)) = text[start..].split_once('\n') else { return ("", "", text) };
+    let Some(package) = first.strip_prefix("package ") else { return ("", "", text) };
+    let simple = |path: &str| path.split('.').all(|part| part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    if !simple(package) { return ("", "", text); }
+    let mut body = rest;
+    loop {
+        if let Some(tail) = body.strip_prefix('\n') { body = tail; continue; }
+        let Some(line) = body.strip_prefix("import ") else { break };
+        let Some((path, tail)) = line.split_once('\n') else { break };
+        let valid = if let Some(scope) = path.strip_suffix(".*") {
+            simple(scope)
+        } else if let Some((target, alias)) = path.split_once(" as ") {
+            simple(target) && simple(alias) && !alias.contains('.')
+        } else { simple(path) };
+        if !valid { return (package, "", rest); }
+        body = tail;
+    }
+    (package, &rest[..rest.len() - body.len()], body)
+}
+
+fn metro_key(mut hash: Hasher, text: &str, package: &str, imports: &str, refs: &[(&str, bool)]) -> String {
+    use std::collections::HashMap;
+    let mut direct = HashMap::new();
+    // An operator may be used without spelling its name. Check both
+    // spellings because an alias can introduce an operator convention.
+    let operator = |name: &str| name.starts_with("component") || matches!(name,
+        "get" | "set" | "invoke" | "iterator" | "hasNext" | "next" | "getValue" | "setValue"
+        | "provideDelegate" | "contains" | "compareTo" | "equals" | "rangeTo" | "rangeUntil"
+        | "plus" | "minus" | "times" | "div" | "rem" | "unaryPlus" | "unaryMinus" | "not" | "inc" | "dec"
+        | "plusAssign" | "minusAssign" | "timesAssign" | "divAssign" | "remAssign");
+    let plugin = |scope: &str| scope.starts_with("dev.zacsweers.metro") || scope.starts_with("androidx.compose.runtime") || scope.starts_with("javax.inject");
+    // A star import can change a declaration without changing its text.
+    // Keep graph declarations and plugin imports in the structural hash.
+    // For other stars the caller also checks the Kotlin member snapshot.
+    let mut stars = Vec::new();
+    for line in imports.lines() {
+        let Some((scope, original, local)) = metro_import(line) else { continue };
+        if plugin(scope) { continue; }
+        if original == "*" {
+            if scope != package && !scope.starts_with("kotlin") && !scope.starts_with("java") {
+                stars.push(scope);
+            }
+        } else if !operator(original) && !operator(local) {
+            direct.insert(local, (line.strip_prefix("import ").unwrap(), 0usize, 0usize));
+        }
+    }
+    // Bound the cross product of changed scopes and observed names.
+    if !stars.is_empty() && (stars.len() > 8
+        || stars.iter().enumerate().any(|(i, s)| stars[..i].contains(s))
+        || text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w|
+            matches!(w, "class" | "object" | "interface" | "typealias" | "const"))
+        || text.contains('@') && (!imports.lines().any(|l| l == "import androidx.compose.runtime.Composable")
+            || text.split('@').skip(1).any(|tail| !tail.starts_with("Composable ") && !tail.starts_with("Composable\n")))) {
+        stars.clear();
+    }
+    if !direct.is_empty() {
+        for (name, call) in refs {
+            if *call {
+                if let Some(entry) = direct.get_mut(name) { entry.1 += 1; }
+            }
+        }
+        direct.retain(|_, e| e.1 != 0);
+        if !direct.is_empty() {
+            for word in text.split(|c: char| c.is_ascii() && !is_word(c as u8)) {
+                if let Some(entry) = direct.get_mut(word) { entry.2 += 1; }
+            }
+            direct.retain(|_, e| e.2 == e.1 + 1);
+        }
+    }
+    hash.update(b"\0imports\0");
+    for line in imports.lines() {
+        if !line.is_empty() && !metro_import(line).is_some_and(|(scope, name, local)|
+            (name == "*" && stars.contains(&scope)) || direct.contains_key(local)) {
+            hash.update(line.as_bytes());
+            hash.update(b"\n");
+        }
+    }
+    let mut key = format!("{}:{package},*{}", hash.finalize().to_hex(), stars.join("|"));
+    for (name, _) in refs {
+        key.push(',');
+        key.push_str(direct.get(name).map_or(*name, |e| e.0));
+    }
+    key
+}
+
+// Look ahead without advancing the fingerprint scanner. Modifiers and
+// annotations are part of the next declaration and must still be hashed.
+fn expression_boundary(mut tail: &str) -> bool {
+    let mut prefixed = false;
+    loop {
+        tail = tail.trim_start();
+        if tail.is_empty() || tail.starts_with(['}', ';']) { return !prefixed; }
+        let s = tail.as_bytes();
+        if tail.starts_with("//") || tail.starts_with("/*") {
+            tail = &tail[skip(s, 0).unwrap()..];
+            continue;
+        }
+        prefixed = true;
+        if s[0] == b'@' {
+            let mut i = 1;
+            loop {
+                let end = word(s, i);
+                if end == i { return false; }
+                i = end;
+                if s.get(i) != Some(&b'.') { break; }
+                i += 1;
+            }
+            if s.get(i) == Some(&b'(') {
+                let Some(end) = block(s, i) else { return false; };
+                i = end;
+            }
+            tail = &tail[i..];
+            continue;
+        }
+        let (token, rest) = tail.split_at(word(s, 0));
+        match token {
+            "fun" | "class" | "val" | "var" | "interface" | "object" | "typealias" => return true,
+            "public" | "private" | "protected" | "internal" | "override" | "suspend" |
+            "open" | "abstract" | "final" | "operator" | "infix" | "tailrec" | "external" |
+            "const" | "lateinit" | "data" | "sealed" | "enum" | "annotation" | "companion" |
+            "inner" | "value" => tail = rest,
+            _ => return false,
+        }
+    }
+}
+
+/// Keep declarations and all resolution-relevant tokens. In particular, the
+/// general KSP shape alone cannot justify retaining the old plugin lookups.
+pub fn metro_bodies(s: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(s).ok()?;
+    if ["inline", "expect ", "actual ", "${", "\"\"\"", "`", "\0"].iter().any(|x| text.contains(x)) { return None; }
+    let mut hash = Hasher::new();
+    hash.update(b"metro-bodies-v5\0");
+    // Keep the ordered reference names alongside the structural hash. Equal
+    // keys still mean a neutral edit. A changed target needs compiler proof.
+    let mut references = Vec::new();
+    let (package, imports, rest) = metro_header(text);
+    let start = s.len() - rest.len();
+    hash.update(&s[..start - imports.len()]);
+    let (mut i, mut from) = (start, start);
+    while i < s.len() {
+        if let Some(end) = skip(s, i) { i = end; continue; }
+        if !is_word(s[i]) { i += 1; continue; }
+        let start = i;
+        i = word(s, i);
+        if &s[start..i] != b"fun" { continue; }
+        let Some((a, b)) = body(s, i) else { continue; };
+        let header = text.get(i..a)?.trim_end();
+        i = b;
+        if s[a] == b'=' {
+            // Do not mistake the first line of a continued expression for
+            // the entire body.
+            if !expression_boundary(text.get(b..)?) { continue; }
+        }
+        let contents = text.get(a + 1..if s[a] == b'{' { b - 1 } else { b })?;
+        let ret = if s[a] == b'=' { Some(contents.trim()) } else { contents.trim().strip_prefix("return ") };
+        if let Some(ops) = ret.and_then(|expr| int_expression(header, expr)) {
+            hash.update(&s[from..a + 1]);
+            hash.update(&[0, b'I', ops, 0]);
+            from = b;
+            continue;
+        }
+        let last = a + 1 + contents.trim_end().len();
+        let mut k = a + 1;
+        while k < b {
+            let pos = k;
+            if let Some(end) = skip(s, k) {
+                k = end;
+                if s[pos] != b'"' || k <= pos + 1 || s[k - 1] != b'"' || s[pos - 1] == b'$' { continue; }
+                let value = &s[pos + 1..k - 1];
+                if !value.iter().all(|c| (32..=126).contains(c) && !matches!(c,b'\\'|b'"')) { continue; }
+                hash.update(&s[from..pos]);
+                metro_string(&mut hash, value)?;
+            } else if is_word(s[k]) {
+                k = word(s, k);
+                match &s[pos..k] {
+                    b"fun" => return None, // local declarations and defaults
+                    b"true" | b"false" => {
+                        hash.update(&s[from..pos]);
+                        hash.update(b"\0B\0");
+                    }
+                    b"if" | b"when" | b"while" | b"for" | b"catch" | b"return" | b"throw" | b"super" | b"this" => continue,
+                    name if name[0].is_ascii_alphabetic() && name.is_ascii() &&
+                        (s.get(k) == Some(&b'(') || (s[pos - 1] == b'.' && k == last)) => {
+                        hash.update(&s[from..pos]);
+                        hash.update(b"\0ref\0");
+                        let direct = s.get(k) == Some(&b'(') && s[pos - 1] != b'.';
+                        references.push((text.get(pos..k)?, direct));
+                    }
+                    _ => continue,
+                }
+            } else { k += 1; continue; }
+            from = k;
+        }
+    }
+    if from == start { return None; }
+    hash.update(&s[from..]);
+    Some(metro_key(hash, text, package, imports, &references))
+}
+
+fn metro_string(hash: &mut Hasher, value: &[u8]) -> Option<()> {
+    // Only change the text between simple $name references.
+    // Preserve each name, its order and all segment boundaries.
+    let mut parts = value.split(|&c| c == b'$');
+    let prefix = parts.next()?;
+    hash.update(&[0, b'S', u8::from(!prefix.is_empty())]);
+    for part in parts {
+        let n = word(part, 0);
+        if n == 0 || part[0].is_ascii_digit() { return None; }
+        hash.update(&part[..n]);
+        hash.update(&[0, u8::from(n < part.len())]);
+    }
+    hash.update(&[0]);
+    Some(())
+}
+
+/// For a single Int parameter, permit regrouping and repeating the same
+/// arithmetic operations. Never discard a call, a different name, an operator
+/// kind or a change of numeric type. Integer literals in arbitrary calls can
+/// select a different overload and are deliberately left alone.
+fn int_expression(header: &str, expr: &str) -> Option<u8> {
+    let (_, signature) = header.split_once('(')?;
+    let (args, result) = signature.split_once("):")?;
+    if result.trim() != "Int" { return None; }
+    let param = args.split_once(':').filter(|(_, ty)| ty.trim() == "Int").map(|(name, _)| name.trim());
+    let s = expr.as_bytes();
+    let (mut i, mut ops, mut depth, mut operand) = (0, 0, 0usize, true);
+    while i < s.len() {
+        match s[i] {
+            b' ' | b'\t' => (),
+            b'(' if operand => depth += 1,
+            b')' if !operand => depth = depth.checked_sub(1)?,
+            b'+' | b'-' | b'*' | b'%' if !operand => {
+                ops |= match s[i] { b'+' => 1, b'-' => 2, b'*' => 4, _ => 8 };
+                operand = true;
+            }
+            c if operand && is_word(c) => {
+                let end = word(s, i);
+                let token = expr.get(i..end)?;
+                if Some(token) == param { ops |= 16; }
+                else if token.bytes().all(|c| c.is_ascii_digit()) && token.parse::<i32>().is_ok() { ops |= 32; }
+                else { return None; }
+                operand = false;
+                i = end;
+                continue;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    (!operand && depth == 0).then_some(ops)
+}
+
 /// The *only* edit must be the contents of one ordinary quoted string in
 /// a non-inline function body. Keep the quotes, declarations and every
 /// other token, including whitespace, identical. No interpolation or escapes.
@@ -406,6 +736,44 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::kotlin as k;
+    #[test]
+    fn local_ksp_alias_must_be_confined_to_an_omitted_body() {
+        let key = |s: &str| super::local_ksp(s.as_bytes());
+        let plain = "package p\nimport x.Widget\nfun make(): Any { return Widget() }";
+        let alias = "package p\nimport x.Widget as Box\nfun make(): Any { return Box() }";
+        assert_eq!(key(plain), key(alias));
+        assert_ne!(key(plain), key(&alias.replace("x.Widget", "y.Widget")));
+        assert_ne!(key(plain), key(&alias.replace("x.Widget as Box", "x.*")));
+        for tail in ["val v = Box()", "@Box() class C", "fun f() = Box()", "fun f() { @A val v = Box() }",
+                     "fun f(): Widget { return Box() }", "fun f(): Box { return Box() }"] {
+            let with = format!("package p\nimport x.Widget as Box\n{tail}");
+            assert_ne!(key(&with), key(&with.replace(" as Box", "")), "{tail}");
+        }
+        for (name, alias) in [("Widget", "invoke"), ("get", "Box")] {
+            let with = format!("package p\nimport x.{name} as {alias}\nfun f() {{ {alias}() }}");
+            assert_ne!(key(&with), key(&with.replace(&format!(" as {alias}"), "")));
+        }
+    }
+
+    #[test]
+    fn local_ksp_preserves_locations_and_possible_declarations() {
+        let key = |s: &str| super::local_ksp(s.as_bytes());
+        assert_eq!(key("fun f(): Int = 1"), key("fun f(): Int = g(2)"));
+        assert_eq!(key("fun f() { a() }"), key("fun f() { val x = b() }"));
+        for (a, b) in [
+            ("fun f() { a() }\nclass C", "fun f() {\na() }\nclass C"),
+            ("fun f() = 1", "fun f() = 2"),
+            ("fun f() { @A val x = 1 }", "fun f() { @B val x = 1 }"),
+            ("fun f() { fun a() {} }", "fun f() { fun b() {} }"),
+            ("fun f() { contract { a() } }", "fun f() { contract { b() } }"),
+            (r#"fun f() { "${a()}" }"#, r#"fun f() { "${b()}" }"#),
+            ("fun f() { class A }", "fun f() { class B }"),
+            ("import a.f\nfun g() { f() }", "import b.f\nfun g() { f() }"),
+        ] {
+            assert_ne!(key(a), key(b), "{a} vs {b}");
+        }
+    }
+
     #[test]
     fn strings_must_be_the_only_edit_in_an_ordinary_function_body() {
         use super::string_edit;

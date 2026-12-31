@@ -1,12 +1,12 @@
 //! Reuse only complete KSP runs. A processor may read source text directly or
 //! aggregate the whole module, regardless of the dependencies it reports.
 use crate::{
-    engine::{hash, Engine, Rec, Res},
+    engine::{hash, Classes, Engine, Rec, Res, Ver},
     files::{err, remove},
     shape,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
 
 /// A delegation to a class-path interface always sees a binary declaration.
 /// A local one can see source on a clean build and a class file on an edit.
@@ -57,6 +57,14 @@ pub struct State {
     /// Only for processors known to depend on declarations. Rec.files always
     /// keeps the full inputs, including Java sources and Room schema files.
     declarations: Option<BTreeMap<String, String>>,
+    /// Narrower than known processors. Never use these for dependency
+    /// reachability or for the shared declaration action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<BTreeMap<String, String>>,
+    /// Independent of source reuse. A processor may read source text but
+    /// see dependencies only as binary declarations through the resolver.
+    #[serde(default)]
+    binary_declarations: bool,
     output: String,
     previous: Option<Previous>,
 }
@@ -65,6 +73,20 @@ pub struct State {
 struct Previous {
     inputs: String,
     output: String,
+    #[serde(default)]
+    known: bool,
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    binary_declarations: bool,
+}
+
+// A nonempty override replaces automatic detection. It must cover the
+// actual ServiceLoader result, including transitive providers.
+pub fn binary_declarations(declared: &BTreeSet<String>, providers: &[&str], detected: bool) -> bool {
+    if providers.is_empty() || providers.contains(&"") { return false; }
+    if declared.is_empty() { return detected; }
+    providers.iter().all(|p| declared.contains(*p))
 }
 
 pub fn known(providers: &[&str]) -> bool {
@@ -107,11 +129,18 @@ pub fn hilt_declarations(providers: &[&str], hilt: &str, dagger: &str) -> bool {
 }
 
 pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
+    source_hashes(r, old, false)
+}
+
+fn source_hashes(r: &Rec, old: Option<&Rec>, local: bool) -> Res<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (file, digest) in &r.files {
         let cached = old
             .filter(|o| o.files.get(file) == Some(digest))
-            .and_then(|o| o.ksp.as_ref()?.declarations.as_ref()?.get(file));
+            .and_then(|o| {
+                let state = o.ksp.as_ref()?;
+                (if local { &state.local } else { &state.declarations }).as_ref()?.get(file)
+            });
         let value = if let Some(h) = cached {
             h.clone()
         } else if file.ends_with(".kt") {
@@ -119,7 +148,8 @@ pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>>
             if &blake3::hash(&bytes).to_hex()[..32] != digest {
                 return Err(format!("{file} changed while checking KSP inputs"));
             }
-            shape::kotlin(&bytes).to_hex().to_string()
+            let shape = if local { shape::local_ksp(&bytes) } else { shape::kotlin(&bytes) };
+            shape.to_hex().to_string()
         } else {
             digest.clone()
         };
@@ -129,7 +159,14 @@ pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>>
 }
 
 fn inputs(r: &Rec) -> String {
-    hash(r.files.iter().flat_map(|(path, content)| [path, content]))
+    // A downstream processor can read dependency bodies, even when Kotlin
+    // sees no API change. Only restore the exact ordered class path.
+    hash(["ksp-undo-v2", &r.key].into_iter()
+        .chain(r.files.iter().flat_map(|(path, content)| [path.as_str(), content.as_str()]))
+        .chain(["dependencies"])
+        .chain(r.saw.iter().flat_map(|(id, v)| [
+            id.as_str(), v.all.as_str(), v.snap.as_str(), v.classes.as_str(),
+        ])))
 }
 
 impl Engine {
@@ -158,7 +195,8 @@ impl Engine {
 
     /// After forget() has marked this step busy, keep at most one earlier
     /// result beside the live one. Neither is trusted after an interrupted swap.
-    /// The caller checks the tool, processor, option and class path keys.
+    /// The caller checks tool, processor and option keys and the live outputs.
+    /// The saved record also authenticates the old dependency versions.
     pub fn rotate_ksp(
         &self,
         at: &Path,
@@ -181,7 +219,13 @@ impl Engine {
             r.ksp.get_or_insert_with(State::default).previous = Some(Previous {
                 inputs: inputs(o),
                 output: o.ksp.as_ref().unwrap().output.clone(),
+                known: o.ksp.as_ref().unwrap().known(),
+                local: o.ksp.as_ref().unwrap().local.is_some(),
+                binary_declarations: o.ksp.as_ref().unwrap().binary_declarations,
             });
+            if restore {
+                r.ksp.as_mut().unwrap().binary_declarations = cached.unwrap().binary_declarations;
+            }
         }
         for name in dirs {
             let live = at.join(name);
@@ -201,7 +245,7 @@ impl Engine {
         Ok(restore)
     }
 
-    pub fn finish_ksp(&self, at: &Path, dirs: &[&str], r: &mut Rec, known: bool) -> Res {
+    pub fn finish_ksp(&self, at: &Path, dirs: &[&str], r: &mut Rec, known: bool, local: bool) -> Res {
         let mut state = r.ksp.take().unwrap_or_default();
         state.output = self.ksp_output(at, dirs)?.ok_or("KSP output is missing")?;
         state.declarations = if known {
@@ -209,12 +253,53 @@ impl Engine {
         } else {
             None
         };
+        if local && !known { state.local = Some(source_hashes(r, None, true)?); }
         r.ksp = Some(state);
         Ok(())
     }
 }
 
+// The full index includes string literals and class references from code.
+// Declaration-only providers can ignore those mentions.
+fn same_declarations(before: &Classes, after: &Classes) -> bool {
+    before.len() == after.len() && before.iter().all(|(name, a)| {
+        after.get(name).is_some_and(|b| {
+            // EnclosingMethod classes have no public shape. An identical
+            // row is as safe as an identical index, but a changed opaque
+            // row cannot prove that only the method body changed.
+            !a.shape.is_empty() && a.shape == b.shape
+                && a.declared == b.declared && a.supers == b.supers
+                && (a.shape != "-" || a.mentioned == b.mentioned)
+        })
+    })
+}
+
+impl Engine {
+    pub fn same_ksp_classes(&self, a: &Ver, b: &Ver) -> bool {
+        match (self.classes(a), self.classes(b)) {
+            (Ok(before), Ok(after)) => same_declarations(&before, &after),
+            _ => false,
+        }
+    }
+}
+
 impl State {
+    pub fn trust_binary_declarations(&mut self) {
+        self.binary_declarations = true;
+    }
+
+    pub fn unchanged_binaries(
+        &self, old: &Rec, new: &Rec, same_classes: impl Fn(&Ver, &Ver) -> bool,
+    ) -> bool {
+        self.binary_declarations && old.files == new.files && old.saw.len() == new.saw.len()
+            && old.saw.iter().zip(&new.saw).all(|((a, x), (b, y))| {
+                a == b && (x == y || (a.ends_with(" kotlin")
+                    && !x.snap.is_empty() && x.snap == y.snap
+                    && !x.classes.is_empty() && !y.classes.is_empty()
+                    && (x.classes == y.classes || same_classes(x, y))))
+            })
+    }
+
     pub fn known(&self) -> bool {
         self.declarations.is_some()
     }
@@ -223,14 +308,17 @@ impl State {
         if old.files == r.files {
             return Ok(true);
         }
+        if let Some(before) = &self.local {
+            return Ok(old.saw == r.saw && *before == source_hashes(r, Some(old), true)?);
+        }
         match &self.declarations {
             Some(before) => Ok(*before == declarations(r, Some(old))?),
             None => Ok(false),
         }
     }
 
-    pub fn forget_previous(&mut self) {
-        self.previous = None;
+    pub fn previous_sources(&self) -> (bool, bool) {
+        self.previous.as_ref().map_or((false, false), |p| (p.known, p.local))
     }
 }
 
@@ -275,6 +363,96 @@ mod tests {
     }
 
     #[test]
+    fn automatic_detection_requires_evidence_and_respects_overrides() {
+        let default = BTreeSet::new();
+        assert!(binary_declarations(&default, &["example.Provider"], true));
+        assert!(!binary_declarations(&default, &["example.Provider"], false));
+        assert!(!binary_declarations(&default, &[], true));
+        assert!(!binary_declarations(&default, &[""], true));
+        let declared = BTreeSet::from(["example.Provider".into()]);
+        assert!(!binary_declarations(&declared, &["example.Provider", "transitive.Reader"], true));
+    }
+
+    #[test]
+    fn binary_declarations_require_every_loaded_provider() {
+        let declared = BTreeSet::from(["example.Provider".into(), "other.Outer$Provider".into()]);
+        assert!(binary_declarations(&declared, &["example.Provider"], false));
+        assert!(binary_declarations(&declared, &["other.Outer$Provider", "example.Provider"], false));
+        assert!(!binary_declarations(&declared, &[], false));
+        assert!(!binary_declarations(&BTreeSet::new(), &["example.Provider"], false));
+        assert!(!binary_declarations(&declared, &["example.Provider", "transitive.Reader"], false));
+        assert!(!binary_declarations(&declared, &["other.Outer.Provider"], false));
+        assert!(!binary_declarations(&declared, &["example.ProviderExtra"], false));
+    }
+
+    #[test]
+    fn declaration_comparison_only_ignores_body_mentions() {
+        use crate::engine::Class;
+        let class = Class {
+            shape: "members".into(), declared: vec!["api/Type".into()],
+            supers: vec!["api/Base".into()], mentioned: vec!["old".into()],
+        };
+        let before = Classes::from([("api/Owner".into(), class)]);
+        let mut after = before.clone();
+        after.get_mut("api/Owner").unwrap().mentioned = vec!["new".into()];
+        assert!(same_declarations(&before, &after));
+        for modify in [
+            (|c: &mut Class| c.shape.push('x')) as fn(&mut Class),
+            |c| c.declared.clear(),
+            |c| c.supers.clear(),
+        ] {
+            let mut changed = after.clone();
+            modify(changed.get_mut("api/Owner").unwrap());
+            assert!(!same_declarations(&before, &changed));
+        }
+        let mut local = before["api/Owner"].clone();
+        local.shape = "-".into();
+        let mut mixed = before.clone();
+        mixed.insert("api/Owner$1".into(), local.clone());
+        let mut edited = after.clone();
+        edited.insert("api/Owner$1".into(), local);
+        assert!(same_declarations(&mixed, &edited));
+        edited.get_mut("api/Owner$1").unwrap().mentioned.clear();
+        assert!(!same_declarations(&mixed, &edited));
+        assert!(!same_declarations(&mixed, &after));
+        let mut unknown = before.clone();
+        unknown.get_mut("api/Owner").unwrap().shape.clear();
+        assert!(!same_declarations(&unknown, &unknown));
+        let renamed = Classes::from([("api/Other".into(), before["api/Owner"].clone())]);
+        assert!(!same_declarations(&before, &renamed));
+        assert!(!same_declarations(&before, &Classes::new()));
+    }
+
+    #[test]
+    fn binary_reuse_requires_unchanged_order_and_both_declaration_views() {
+        use crate::engine::Ver;
+        let version = Ver { all: "body".into(), snap: "members".into(), classes: "types".into() };
+        let mut old = Rec::default();
+        old.saw = vec![("a kotlin".into(), version.clone()), ("b kotlin".into(), version)];
+        let mut new = old.clone();
+        new.saw[0].1.all = "new body".into();
+        let mut state = State::default();
+        assert!(!state.unchanged_binaries(&old, &new, |_, _| false));
+        state.trust_binary_declarations();
+        assert!(state.unchanged_binaries(&old, &new, |_, _| false));
+        assert!(!state.known());
+        for mutate in [
+            (|r: &mut Rec| r.saw.reverse()) as fn(&mut Rec),
+            |r| { r.saw.pop(); },
+            |r| r.saw[0].1.snap.push('x'),
+            |r| r.saw[0].1.classes.push('x'),
+            |r| { r.files.insert("User.kt".into(), "changed".into()); },
+        ] {
+            let mut changed = new.clone();
+            mutate(&mut changed);
+            assert!(!state.unchanged_binaries(&old, &changed, |_, _| false));
+        }
+        old.saw[0].1.classes.clear();
+        new.saw[0].1.classes.clear();
+        assert!(!state.unchanged_binaries(&old, &new, |_, _| false));
+    }
+
+    #[test]
     fn every_provider_must_be_known() {
         let room = "androidx.room.RoomKspProcessor$Provider";
         assert!(known(&[room]));
@@ -284,6 +462,24 @@ mod tests {
         assert!(!known(&[]));
         assert!(!known(&[room, "custom.SourceReader"]));
         assert!(!known(&["androidx.room.NotRoom"]));
+    }
+
+    #[test]
+    fn undo_requires_the_exact_ordered_dependency_contents() {
+        use crate::engine::Ver;
+        let mut r = Rec::default();
+        r.saw.push(("a".into(), Ver { all: "first".into(), ..Ver::default() }));
+        r.saw.push(("b".into(), Ver { all: "second".into(), ..Ver::default() }));
+        let original = inputs(&r);
+        r.saw.reverse();
+        assert_ne!(original, inputs(&r));
+        r.saw.reverse();
+        r.saw[0].1.all = "changed body".into();
+        assert_ne!(original, inputs(&r));
+        r.saw[0].1.all = "first".into();
+        assert_eq!(original, inputs(&r));
+        r.key.push_str("different processor");
+        assert_ne!(original, inputs(&r));
     }
 
     #[test]

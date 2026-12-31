@@ -270,11 +270,54 @@ What Tandoor cannot remove is the Kotlin compiler's own work.
 
 **Kotlin and Java modules.** While it compiles, the Kotlin compiler reports every name it looks up, found or not. Tandoor keeps them, as hashes. When a module's classes change, Kotlin's own comparison says which names changed, including members of subclasses. A module above runs only if it looked up one of them. This is the test Kotlin's incremental compiler makes after it has been started for a module; Tandoor makes it before.
 
+**Metro lookup records.** Kotlin assigns plugin reads without a source location to every file in the current invocation. A partial compile can lose reads triggered by unchanged graph declarations. Always merging old reads would keep retired references.
+
+Tandoor saves a second fingerprint per source for [eligible method-body edits](WHY.md#metro-edits). It preserves declarations, calls and names, including simple string template references. For a small grammar of integer returns it records the operators and operands used, allowing regrouping. Full file hashes still drive scheduling and cache keys.
+
+Incremental compilation requires matching source structure, file membership, compiler settings, dependency versions, ordered snapshots, previous classes, lookup records and Kotlin cache. Every source must still have a known row after compilation. For edits that keep all names, Tandoor rejects new reads and requires any missing reads to have appeared in every previous row, with at least one complete row still intact.
+
+For reference changes the fingerprint stores the ordered call and final property names separately. Explicit imports used exclusively by direct calls contribute their qualified targets and any local aliases. Kotlin looks up the original declaration at the import and can probe the package, enclosing class and inherited members under the local spelling. When only the alias changes, the worker checks that the declaration remains present and pairs each new probe with the old spelling in the same scope.
+
+The worker checks the whole batch against the original rows, including unsuccessful probes. Switching between String members and Kotlin text extensions can change package and implicit receiver probes and the `CharSequence` read. An unrelated call that already used the new name on another receiver can stay unchanged.
+
+After accounting for substitutions, the worker restores a missing read only if it occurred in every previous row and at least one source stayed outside the compilation. For a reference change the read must also be a recognized graph read or have disappeared independently from an unchanged source that Kotlin recompiled in this batch. A second edited file cannot supply that evidence. Ordinary reads covered by a substitution follow the fresh compiler observations even if every source originally used them.
+
+Wildcard imports contribute a separate list of scopes. The worker permits a changed package to gain or lose probes for names observed outside the new wildcard scopes, plus verified substitutions. A name like `String` can gain a failed package probe even though it still resolves to the same type. The worker retains those probes. For wildcard and alias changes, the engine compares Kotlin's member snapshot with the previous one and reuses the checked snapshot for indexing. This catches changes to declaration types even when the declaration text stays identical.
+
+The worker validates the rows it already loaded for Kotlin's incremental merge. When all rows are identical, including after a pure alias rename, it leaves the lookup file intact. Otherwise it publishes the changed rows together in one atomic replacement. A failed check or compiler error causes a full retry. Only an accepted result publishes its warnings. Exact undo restores them along with classes, lookup rows and compiler caches.
+
 **Code generators** (KSP, Dagger, Hilt's component). They also see things nobody looks up by name: annotations, constructors, the types of members, one class after another. So Tandoor hashes what is visible of each class, annotations included, and walks from the classes a module uses along their declarations. The generator runs if the walk meets a changed class, or a name made from one (`Repo_Factory`). For generators that Tandoor does not know, any change below is reason enough.
 
-For KSP, Tandoor records the providers the worker actually loaded. When every provider is recognized as declaration-based, a change inside a Kotlin block body or a simple single-line expression with a written return type can leave the generated files in place. Inferred expression types, annotations and Java files count in full. A project processor or an unknown provider can read the source text, so even a block edit runs it again. Kotlin still receives the complete source changes, including inline bodies, and runs Metro when configured.
+### Local KSP edits
 
-Tandoor keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
+Kotlin and Metro always receive the complete source change. KSP can keep intact outputs for a block body edit or a simple single-line expression with an explicit return type. The existing Room and Dagger rules also cover some dependency changes.
+
+For other processors, including project code generators, [the worker](worker/src/tandoor/KspReads.java) checks every provider and reachable helper after a successful KSP run. Local reuse requires a warning-free invocation and a supported subset of the KSP API. For example, reading a file’s top-level declarations qualifies, while walking declarations inside a function or explicitly requesting local annotations keeps full invalidation.
+
+The [source hash](crates/tandoor/src/shape.rs) keeps the line count of each eligible body because processors can report the locations of later symbols. A single alias can change when the imported target stays fixed, both names start with capital letters, and the only use is a call inside an eligible body. Both spellings must be absent from declarations. Other import changes, signatures, inferred expression bodies, annotations, Java, schemas and unsupported syntax still run KSP. Dependencies must be unchanged. This evidence stays with the local result and its exact undo entry. It never authorizes a shared declaration cache entry or a dependency reachability shortcut.
+
+### KSP dependency edits
+
+Tandoor automatically checks whether KSP can reuse generated files after a method body changes in a Kotlin dependency. After a successful run, [the worker](worker/src/tandoor/KspReads.java) inspects the bytecode of every provider loaded by KSP, including transitive providers. It follows class references through helpers, lambdas and branches the run did not take. Every provider must qualify. An action cache hit alone supplies no evidence.
+
+The check recognizes KSP symbols, common Kotlin and JDK operations and output writers. It checks KotlinPoet and Room against the resolved processor artifacts. File input, reflective invocation, native methods, missing classes, unsupported operations or more than 128 inspected classes keep the usual invalidation rules. This check assumes trusted processors and libraries. Local edits require the additional checks above.
+
+A processor that reads local source text directly may still use only declarations from binary dependencies. If you have reviewed all providers in a module, you can override detection in its `tandoor.xdl`.
+
+```xdl
+kspDeclarationProviders [
+  "example.codegen.Provider",
+  "androidx.room.RoomKspProcessor$Provider"
+]
+```
+
+Use the binary names registered in `META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider`, including the `$` for nested classes. The setting can also go in a `Module` default. It is a promise that these providers use only externally visible declarations from dependencies. Leave out processors that inspect bytecode, private implementation details or resources. Review the promise again after upgrades because a provider can change behavior without changing its name.
+
+A nonempty list replaces automatic detection. It must cover every provider loaded by the worker, including transitive ones. Changing the list, processor code, processor classpath, worker or options invalidates the previous result.
+
+Reuse requires identical local sources and schemas, intact outputs and unchanged dependency order. Only Kotlin output directories may differ. Their Kotlin member snapshots and class declarations must match. Local and anonymous classes without an exported shape must have identical class index rows. A changed row for such a class still runs KSP. If a class index changes, Tandoor compares the classes, member shapes, declaration types and supertypes, ignoring strings and references found only in method bodies. An explicit binary override never authorizes skipping local edits.
+
+Tandoor keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. This includes undoing a dependency edit. Each entry records the full content of every dependency by hash and retains its own evidence about which processors ran. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
 
 To measure this on a generated Room and Metro app, put the release `tandoor` on `PATH` and run these commands from `engine/` with JDK 21 and Android SDK 36. Use the first command on both binaries. The other two check the new step decisions, damaged outputs and a custom processor that reads source text. Each run compares generated sources, classes and the unsigned APK with clean builds.
 
@@ -284,11 +327,13 @@ python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
 python3 tests/ksp_edits.py --files 6 --custom
 ```
 
+### Kotlin compiler reuse
+
 For KMP compilation, Tandoor records which source paths came from the common Kotlin roots during the normal source scan. It passes those Kotlin files to the compiler in root order. This avoids a second directory walk and preserves repeated paths when declared roots overlap.
 
 For Kotlin, Tandoor builds the ordered list of snapshots only after deciding to compile. It indexes project snapshots by path once per compilation. The warm server budgets 16 MiB for class descriptions, including an allowance per entry. The application takes priority. The most recent KMP library can use up to 2 MiB within that budget. A class can reuse its description only when its complete content hash matches. Kotlin still computes its own ABI snapshot.
 
-The server can undo Kotlin compilations for Metro applications and eligible KMP libraries on JVM and Android. It keeps up to eight recent results across modules, evicting the least recently used first. The budget is 64 MiB per result and 128 MiB in total, including an allowance for file names and bookkeeping. Each result includes classes, the names looked up by the compiler and any incremental caches that the compilation used. For each file, Tandoor checks the same relative path in the most recent result and shares its buffer only if every byte matches. Both entries count the full file size against the budget. Either entry can be evicted independently. The [edit checks](KMP.md#jvm-and-android-edits) cover incremental compilation of platform files and libraries with only shared sources on JVM and Android. A restore requires the same source paths and bytes, ordered class path and dependency contents, tools and options. Active custom plugins, unrecognized compiler arguments and Compose reports or metrics disable this optimization. A clean build, a changed lock or a source that moved during the build clears the history.
+The server can undo Kotlin compilations for Metro applications, Metro Android libraries with generated delegation and eligible KMP libraries on JVM and Android. It keeps up to eight recent results across modules, evicting the least recently used first. The budget is 64 MiB per result and 128 MiB in total, including an allowance for file names and bookkeeping. Each result includes classes, the names looked up by the compiler and any incremental caches that the compilation used. Tandoor checks each file against the most recent result for the same output directory. Matching paths and full BLAKE3 hashes let it reuse buffers and skip recompression. Incremental results over 16 MiB and up to 192 MiB before compression use fast per-file zlib compression. Eviction uses the actual size of the complete result. Each entry must fit its limit independently. The total budget counts a shared allocation once, charging it to the most recent entry that holds it. The [edit checks](KMP.md#jvm-and-android-edits) cover incremental compilation of platform files and libraries with only shared sources on JVM and Android. A restore requires the same source paths and bytes, ordered class path and dependency contents, tools and options. Active custom plugins, unrecognized compiler arguments and Compose reports or metrics disable this optimization. A clean build, a changed lock or a source that moved during the build clears the history.
 
 For [shared string edits](KMP.md#repeated-edits-to-a-shared-string), a successful whole compilation without warnings can also retain one changed source within the same budget. Tandoor compares that file directly and checks every other input against the whole compilation. It restores the saved classes and name lookups under the compilation marker. The edited source has no `expect` or `actual` declarations. Kotlin compiles it as a JVM file in a temporary directory, with the same plugins and the original linked classes on the class path.
 
@@ -312,6 +357,8 @@ To time a six-module Metro app, use the same JDK, SDK and release binary setup a
 python3 tests/metro_edits.py --files 120 --rounds 3
 python3 tests/metro_edits.py --files 8 --rounds 1 --check-steps
 ```
+
+Run `python3 tests/metro_bodies.py --check-steps` to compare classes, lookup records and unsigned APKs for Metro edits with and without Compose. The test checks name substitutions and explicit import changes across files, the timestamp of the unchanged graph class and lookup file reuse on neutral edits. Use `python3 tests/metro_bodies.py --files 24` on both binaries for a timing comparison with 24 extra injected services.
 
 Kotlin remembers snapshot files by name. The worker saves Kotlin's classpath
 snapshot to a temporary file, streams its bytes through SHA-256 and uses the

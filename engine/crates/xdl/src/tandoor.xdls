@@ -339,6 +339,9 @@ trait Module {
   strictDeps: Bool = false
   /// Options for the code generators in `ksp` and `annotationProcessor`, such as `["room.incremental": "true"]`. Features set their own.
   processorOptions: [String: String]?
+  /// Optional override for automatic detection of KSP providers that only read binary declarations.
+  /// Every loaded provider must be listed. Local source and schema changes still invalidate KSP.
+  kspDeclarationProviders: [String]?
   /// What the code uses.
   dependencies: Dependencies?
   /// What only the tests use.
