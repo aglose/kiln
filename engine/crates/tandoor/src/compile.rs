@@ -824,8 +824,8 @@ impl Engine {
                 | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"))
     }
 
-    // Prototype of the two Kotlin 2.5 switches used together by Gradle for
-    // KT-86703. Restrict trials to the local Android debug server.
+    // KT-86703 needs both the source fragment graph and the corresponding
+    // incremental classpath metadata. Keep the path local to Android debug.
     fn fragment_ic(&self, m: &Module) -> bool {
         self.p.kotlin_version == "2.5.0" && self.v.build_type == "debug"
             && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == "android")
@@ -833,6 +833,23 @@ impl Engine {
             && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && self.cache_enabled() && self.standard_kmp(m)
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
+    }
+
+    // A paired declaration, a generated source or any change in membership
+    // still requires the whole module. Include the *previous* hashes as
+    // evidence too, so deleting an expect or actual keyword cannot slip by.
+    fn fragment_inputs(&self, m: &Module, r: &Rec) -> Option<(String, &'static str)> {
+        let dir = self.p.root.join(&m.dir).join("src");
+        let mut fixed = vec!["fragment-metadata-v1", r.key.as_str()];
+        for (file, digest) in &r.files {
+            let text = fs::read_to_string(file).ok()?;
+            if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
+            if text.contains("JvmPackageName") { return None; }
+            if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
+                fixed.extend([file.as_str(), digest.as_str()]);
+            }
+        }
+        Some((hash(fixed), "fragment metadata"))
     }
 
     /// Only let Kotlin reuse the IC graph for plain Kotlin sources. Plugins
@@ -911,6 +928,12 @@ impl Engine {
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; remove(&at.join(plugin_folder("kotlin")))?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
         let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common)?;
+        let fragments = self.fragment_ic(m) && !emit && !q.list("plugin-option").any(writes_reports)
+            && src.iter().all(|file| file.extension().is_some_and(|ext| ext == "kt"));
+        let compiler = if fragments {
+            q = q.with("common-ic", "true").with("arg", "-Xuse-metadata-on-incremental-classpath");
+            hash([compiler.as_str(), "fragment-metadata-v1"])
+        } else { compiler };
         let key = hash([compiler, c.key.clone(), emit.to_string()]);
         let folders = at.join(plugin_folder("kotlin"));
         let reported = self.plugin_folders(m, &folders).iter().all(|d| d.is_dir());
@@ -959,11 +982,7 @@ impl Engine {
         }
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         let kmp = self.standard_kmp(m);
-        let fragments = kmp && !emit && self.fragment_ic(m)
-            && !q.list("plugin-option").any(writes_reports)
-            && src.iter().all(|file| file.extension().is_some_and(|ext| ext == "kt"));
         let source_ic = fragments || (kmp && self.kmp_source_ic(m));
-        if fragments { q = q.with("common-ic", "true").with("arg", "-Xuse-metadata-on-incremental-classpath"); }
         // On Kotlin 2.5+ we can collect complete lookup evidence (`names`)
         // without enabling JVM IC. Earlier Kotlin versions only populate
         // LOOKUP_TRACKER under IC, so keep IC on for them (restored modules
@@ -1025,8 +1044,8 @@ impl Engine {
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
-        let fixed = if fragments {
-            Some((hash(["fragment-metadata", &r.key]), "fragment metadata"))
+        let mut fixed = if fragments {
+            self.fragment_inputs(m, &r)
         } else if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
         let old = old.filter(|o| {
             if m.kotlin.kmp.is_none() { return true; }
@@ -1171,9 +1190,25 @@ impl Engine {
                 separate_plugins(&mut q);
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
-            let e = self.call(q);
+            // Partial KMP compilation can diagnose legal code, including
+            // inherited overrides and constructors (KT-93225, KT-93122,
+            // KT-93466). Only publish diagnostics from the whole compiler.
+            let e = if fragments && old.is_some() {
+                self.forget(&step)?;
+                let trial = self.worker()?.call(q.clone());
+                match trial {
+                    Ok(a) if a.notes.is_empty() => Ok(a),
+                    _ => {
+                        why.push_str(", full compilation after fragment diagnostics");
+                        for part in ["ic", "kotlin", "names"] { remove(&at.join(part))?; }
+                        q.0.retain(|(k, _)| !matches!(k.as_str(), "changes" | "modified" | "removed" | "libs-same"));
+                        self.call(q.with("changes", "unknown").with("libs-same", "false"))
+                    }
+                }
+            } else { self.call(q) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
+            if fragments && !a.notes.is_empty() { fixed = None; }
             if !a.notes.is_empty() { source = None; }
             cache_notes = Some(a.notes);
         }
