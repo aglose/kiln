@@ -1,7 +1,7 @@
-name: CI pull request race
-on: { push: { branches: [bench/stability-declared] } }
+name: Fresh CI verified caller results
+on: { push: { branches: [bench/fresh-ci-verified-db31f66] } }
 permissions: { contents: read }
-concurrency: { group: stability-declared, cancel-in-progress: true }
+concurrency: { group: fresh-ci-verified-db31f66, cancel-in-progress: true }
 jobs:
   engine:
     runs-on: ubuntu-24.04
@@ -11,7 +11,7 @@ jobs:
         with: { persist-credentials: false, fetch-depth: 0 }
       - run: |
           mkdir out
-          for c in old:8cbc9718b40c96a6c41eda4d2bbc1d1aa4ea991b^ new:8cbc9718b40c96a6c41eda4d2bbc1d1aa4ea991b; do
+          for c in old:0712f0c68d08e1da98ca6b498e92347787745c13 new:db31f665998cf6644cb495f2ba5cbd6a36f84ccb; do
             git checkout -q "${c#*:}"
             cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
             cp engine/target/release/tandoor "out/${c%%:*}"
@@ -26,11 +26,11 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
         include:
-          - { app: homesafe, case: 'debug,stability', runner: 0 }
-          - { app: kotlinconf, case: 'debug', runner: 0 }
+          - { app: homesafe, case: 'debug,stability,lint', runner: 0 }
+          - { app: kotlinconf, case: 'debug,lint', runner: 0 }
     env:
       APP: ${{ matrix.app }}
       CASES: ${{ matrix.case }}
@@ -66,7 +66,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         include:
           - { app: homesafe, case: debug, change: private, runner: 0, first: gradle, second: old, third: new }
@@ -75,8 +75,10 @@ jobs:
           - { app: kotlinconf, case: debug, change: private, runner: 1, first: new, second: old, third: gradle }
           - { app: homesafe, case: stability, change: private, runner: 0, first: gradle, second: old, third: new }
           - { app: homesafe, case: stability, change: private, runner: 1, first: new, second: old, third: gradle }
-          - { app: homesafe, case: stability, change: body, runner: 0, first: gradle, second: old, third: new }
-          - { app: homesafe, case: stability, change: body, runner: 1, first: new, second: old, third: gradle }
+          - { app: homesafe, case: lint, change: private, runner: 0, first: new, second: old, third: gradle }
+          - { app: homesafe, case: lint, change: private, runner: 1, first: gradle, second: old, third: new }
+          - { app: kotlinconf, case: lint, change: private, runner: 0, first: new, second: old, third: gradle }
+          - { app: kotlinconf, case: lint, change: private, runner: 1, first: gradle, second: old, third: new }
     env:
       APP: ${{ matrix.app }}
       CASE: ${{ matrix.case }}
@@ -130,5 +132,5 @@ jobs:
       - if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/stability-declared -f per_page=100 --jq '.actions_caches[].id' |
+          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/fresh-ci-verified-db31f66 -f per_page=100 --jq '.actions_caches[].id' |
             while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done

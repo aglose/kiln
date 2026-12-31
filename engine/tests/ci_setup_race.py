@@ -2,7 +2,7 @@
 
     ci_setup_race.py begin SETUP PAIR CACHE | finish SETUP PAIR CACHE | report FOLDER
 """
-import json, os, sys, time
+import json, os, sys, time, hashlib
 from pathlib import Path
 from statistics import median
 import clean_race as race
@@ -110,6 +110,18 @@ def pr_seed():
 
 def pr_begin(tool, pair):
     begin(tool, pair, "usual") if tool == "tandoor" else race.begin(tool, pair, "usual")
+    # Give all arms the same temporary signing identity on this runner.
+    if os.environ["CASE"] != "lint":
+        key = race.RACE / "debug.keystore"
+        if not key.exists():
+            env = race.environment(tool)
+            keytool = Path(env["JAVA_HOME"]) / "bin/keytool"
+            race.run(race.RACE, env, [keytool, "-genkeypair", "-keystore", key, "-storepass", "android",
+                         "-keypass", "android", "-alias", "androiddebugkey", "-storetype", "JKS", "-keyalg", "RSA",
+                         "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US"], "keytool")
+        target = race.HOME / ".android/debug.keystore"
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(key.read_bytes())
     file = race.APP / EDIT[os.environ["APP"]]
     text = file.read_text()
     if os.environ["CHANGE"] == "body":
@@ -137,10 +149,28 @@ def pr_finish(tool, pair):
     if tool == "tandoor":
         race.run(race.HERE, dict(os.environ), [sys.executable, race.HERE.parent / "sdk_packages.py", "--finish"], "SDK packages")
         steps = json.loads(output).get("steps", ())
-        print("Restored", sum(s["why"] == "restored from the action cache" for s in steps), "of", len(steps), flush=True)
-        slow = sorted(([s["step"], s["why"][:60], round(s["start"], 1), round(s["seconds"], 1)] for s in steps), key=lambda s: -s[3])[:30]
-        stats["slow"] = slow
-        print(*slow, sep="\n", flush=True)
+        hit = "restored from the action cache"
+        stats["restored"] = sum(s["why"] == hit for s in steps)
+        stats["kotlin"] = sum(s["step"].endswith(" kotlin") and s["why"] != hit for s in steps)
+        dex = [s for s in steps if s["step"].endswith(" dex") and not s["step"].startswith(":")]
+        stats["library_dex"] = len(dex)
+        if case != "lint" and (not dex or any(s["why"] != hit for s in dex)):
+            raise race.Failed("missing converted libraries")
+    # Keep only the comparison on the runner. Never export a warning or an application file.
+    if tool == "tandoor":
+        report = json.loads(output)
+        fingerprint = hashlib.sha256(json.dumps(report.get("warnings", []), sort_keys=True).encode())
+        root = race.APP / ".tandoor/debug"
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and (path.suffix == ".class" or path.name in ("abi.jar", "stability-info.json")):
+                fingerprint.update(path.relative_to(root).as_posix().encode())
+                fingerprint.update(hashlib.sha256(path.read_bytes()).digest())
+        if case != "lint":
+            fingerprint.update(hashlib.sha256((race.APP / report["apk"]).read_bytes()).digest())
+        stamp = race.RACE / "engine-fingerprint"
+        if stamp.exists() and stamp.read_bytes() != fingerprint.digest():
+            raise race.Failed("engine output, report or diagnostics differed")
+        stamp.write_bytes(fingerprint.digest())
     made = race.keep(tool, output)
     stats.update(setup=os.environ["ARM"], pair=int(pair), cache="pull request", seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, **made)
     file = Path("metrics.json")
@@ -150,7 +180,8 @@ def pr_finish(tool, pair):
     file.write_text(json.dumps(rows))
     mine = [r["result"] for r in rows["samples"] if r["setup"] != "gradle"]
     rows["same"] = len(set(mine)) <= 1
-    print("Old and new alike:", rows["same"], flush=True)
+    if not rows["same"]:
+        raise race.Failed("engine payload or lint findings differed")
     if len(rows["samples"]) % 3 == 0:
         rows["differences"] += race.check(race.environment("tandoor"))
         print("Differences", rows["differences"])
