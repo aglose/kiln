@@ -82,7 +82,8 @@ class Platform { @kotlin.test.Test fun local() { check(readValue() == platformOn
     # without changing the caller. Check the failing assertion, then recovery.
     source.write_text(source.read_text().replace('"A"', '"B"').replace('"42"', '42'))
     failed = run("--offline", ok=False)
-    assert failed["failed"] == 1 and "B42" in failed["failures"][0]["message"], failed
+    # JUnit 4 brackets the changed substring in a string comparison.
+    assert failed["failed"] == 1 and "but was:<[B]42>" in failed["failures"][0]["message"], failed
     test.write_text(original.replace('"A42"', '"B42"'))
     edited = output(out, run("--offline"))[1]
     assert edited[0] != baseline[0] and not ic.exists()

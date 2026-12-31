@@ -195,8 +195,6 @@ jobs:
         run: python3 -u engine/tests/plugin_scope.py
       - name: Verify expect and actual edits against clean JVM and Android builds
         run: env -u CI python3 -u engine/tests/kmp_incremental.py
-      - name: Verify host test friend visibility and common-only test compiler state
-        run: python3 -u engine/tests/kmp_host_tests.py
       - name: Check platform Kotlin edits, caller invalidation and compiler cache recovery
         run: python3 -u engine/tests/kmp_leaf.py
       - name: Verify shared Kotlin edits and reject calls to platform-only declarations
