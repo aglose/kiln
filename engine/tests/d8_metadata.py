@@ -125,7 +125,13 @@ def edits(root):
         reset()
         source.write_text(text)
         os.environ["TANDOOR_CACHE"] = "off"
-        same(build(), actual)
+        print("clean", text.splitlines()[-1])
+        clean = build()
+        same(clean, actual)
+        if "class Replacement" in text:
+            print("repeat clean")
+            reset()
+            same(build(), clean)
     assert not errors
     print("D8 metadata matched clean APKs and warnings after skips, restores, replacement, removal and a seed.")
 
