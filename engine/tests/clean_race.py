@@ -712,6 +712,78 @@ def probe(engine):
     path.write_text(text.replace(marker, marker + PROBE))
 
 
+# ---- kind "kotlin": where the time of the compilers goes
+
+def threads(found, done):
+    """Processor seconds by name of thread, of the compiler process. A thread that ended keeps its last value."""
+    tick = os.sysconf("SC_CLK_TCK")
+    while not done.wait(0.5):
+        for pid in ours():
+            try:
+                if Path(f"/proc/{pid}/comm").read_text().strip() != "java":
+                    continue
+                for task in Path(f"/proc/{pid}/task").iterdir():
+                    text = (task / "stat").read_text()
+                    fields = text[text.rindex(")") + 2:].split()
+                    found[pid, task.name] = (text[text.index("(") + 1:text.rindex(")")], (int(fields[11]) + int(fields[12])) / tick)
+            except (OSError, ValueError):
+                continue
+
+
+def kotlin():
+    app, case, *_ = config()
+    fresh("tandoor")
+    build("tandoor", False)
+    stop_all()
+    options = os.environ.get("SETTINGS") or "plain;recorded;alone"
+    result = {}
+    for kind in options.split(";"):
+        folder, trace = RACE / "kprofile", RACE / "graph"
+        wipe(folder)
+        folder.mkdir()
+        trace.unlink(missing_ok=True)
+        fresh("tandoor")
+        forget_derived()
+        settle()
+        java = [f"-Dtandoor.kprofile={folder}"]
+        if kind == "recorded":
+            java.append("-XX:FlightRecorderOptions=stackdepth=1024")
+            java.append(f"-XX:StartFlightRecording=filename={folder}/run.jfr,settings=profile,dumponexit=true,maxsize=2g")
+        if kind == "alone":
+            java.append("-Dtandoor.kheader=1")
+        env = dict(environment("tandoor"), TANDOOR_JAVA_OPTIONS=" ".join(java), TANDOOR_RACE_GRAPH=str(trace))
+        if kind == "alone":
+            env["TANDOOR_THREADS"] = "1"
+        found, done = {}, Event()
+        watch = Thread(target=threads, args=(found, done), daemon=True)
+        watch.start()
+        _, stats = measured(APP, env, command("tandoor", True, engine="probed"), "kotlin profile")
+        done.set()
+        watch.join()
+        stop_all()
+        sums = Counter()
+        for name, seconds in found.values():
+            sums[re.sub(r"[#\d]+$", "", name).strip()] += seconds
+        rows = [json.loads(line) for line in trace.read_text().splitlines()]
+        print(f"== {kind}", stats, flush=True)
+        print("threads", {k: round(v, 1) for k, v in sums.most_common(12)}, flush=True)
+        for r in sorted((r for r in rows if kind_of(r[5]) == "Kotlin" and r[3] > 0.2), key=lambda r: r[2]):
+            print(f"step {r[5]} start={r[2]:.1f} took={r[3]:.1f}")
+        for file in sorted(folder.glob("*.txt")):
+            print("module", file.name[:-4], file.read_text())
+            try:
+                perf = json.loads(file.with_suffix(".json").read_text())
+            except (OSError, ValueError) as error:
+                print("  no phases", type(error).__name__, [f.name for f in folder.glob(file.name[:-4] + "*")])
+                continue
+            perf = perf[0] if isinstance(perf, list) else perf
+            print("  ", {k: v for k, v in perf.items() if isinstance(v, (int, float, dict)) or k == "gcStats"}, flush=True)
+        if kind == "recorded":
+            subprocess.run([Path(env["JAVA_HOME"]) / "bin/java", "-Xmx4g", HERE / "JfrSummary.java", folder / "run.jfr"], check=True)
+        result[kind] = stats
+    write(dict(samples=[], differences=[]), "offline")
+
+
 # ---- kind "job": how long is a fresh CI job
 
 def begin(tool, pair, cache):
@@ -943,7 +1015,7 @@ def own_caches(rows, started, run, on_main, filled):
 def plan():
     apps, cases, kind, runners = (os.environ[k] for k in ("APPS", "CASES", "KIND", "RUNNERS"))
     jobs = [dict(app=app, case=case, kind=k, runner=i) for i in range(int(runners)) for app in CASES if apps in ("all", app)
-            for case in CASES[app] if cases == "all" or case in cases.split(",") for k in ("offline", "job", "tune") if kind == k or (kind == "both" and k != "tune")]
+            for case in CASES[app] if cases == "all" or case in cases.split(",") for k in ("offline", "job", "tune", "kotlin") if kind == k or (kind == "both" and k in ("offline", "job"))]
     if not jobs:
         raise Failed("no such case")
     return jobs
@@ -966,7 +1038,7 @@ def main(args):
     elif os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise Failed("this only runs on a hosted runner")
     else:
-        {"prepare": prepare, "offline": offline, "tune": lambda: offline(tune=True), "seed": seed, "begin": begin, "finish": finish}[args[0]](*args[1:])
+        {"prepare": prepare, "offline": offline, "kotlin": kotlin, "tune": lambda: offline(tune=True), "seed": seed, "begin": begin, "finish": finish}[args[0]](*args[1:])
 
 
 if __name__ == "__main__":

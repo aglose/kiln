@@ -9,7 +9,7 @@ on:
     inputs:
       app: { description: Application, type: choice, options: [all, homesafe, kotlinconf], default: all }
       cases: { description: "all, or a list of debug,optimized,bundle,lint,stability. Only HomeSafe has stability", type: string, default: all }
-      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune], default: both }
+      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune, kotlin], default: both }
       tandoor: { description: Commit or branch of the Tandoor engine, type: string, default: main }
       caches: { description: "job: both states of the cache, or only builds with the usual one", type: choice, options: [both, usual], default: both }
       runners: { description: How many runners for each case, type: choice, options: ['1', '2', '3', '4'], default: '2' }

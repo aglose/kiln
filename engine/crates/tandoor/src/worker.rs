@@ -107,7 +107,7 @@ impl Worker {
     }
 }
 impl Worker { pub fn pid(&self) -> u32 { self.child.lock().unwrap().id() } }
-impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap(); let _ = c.kill(); let _ = c.wait(); } }
+impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap(); let _ = Command::new("kill").arg(c.id().to_string()).status(); let _ = c.wait(); } }
 
 #[cfg(test)]
 mod tests {

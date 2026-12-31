@@ -90,7 +90,7 @@ final class Kotlin {
         }
     }
     /** With `ic`, compiles only what the changed files and changed classes of the libraries reach. `changes` is `known` (then `modified` and `removed` are complete) or `unknown` (then everything is compiled). */
-    static void compile(Msg in, Msg out, Log log) throws Exception {
+    @SuppressWarnings("unchecked") static void compile(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var dest = Path.of(in.one("out")); Files.createDirectories(dest);
         var args = new ArrayList<String>(in.all("arg"));
         // K2 reports expect/actual classes as beta unless explicitly enabled.
@@ -100,12 +100,31 @@ final class Kotlin {
         for (var p : in.all("plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("child-plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
+        var prof = System.getProperty("tandoor.kprofile"); var label = Path.of(in.one("root")).relativize(Path.of(in.one("module-out"))).toString().replace('/', '_');
+        var plain = new ArrayList<>(args);
+        if (prof != null) args.add("-Xdump-perf=" + prof + "/" + label + ".full.json");
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
         var names = in.m.containsKey("names") ? new Names() : null; var op = Calls.compile(kt, in, dest, args, names);
+        var mx = java.lang.management.ManagementFactory.getThreadMXBean(); long wall = System.nanoTime(), cpu = mx.getCurrentThreadCpuTime();
         execute(kt, in, session -> {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
+        if (prof != null) {
+            Files.writeString(Path.of(prof, label + ".full.txt"), (System.nanoTime() - wall) / 1000000 + " " + (mx.getCurrentThreadCpuTime() - cpu) / 1000000);
+            if (System.getProperty("tandoor.kheader") != null) for (var type : List.of("any", "compilation")) {
+                var to = Path.of(prof, "header-" + type, label); Files.createDirectories(to);
+                var some = new ArrayList<>(plain); some.add("-Xheader-mode"); some.add("-Xheader-mode-type=" + type); some.add("-Xdump-perf=" + prof + "/" + label + "." + type + ".json");
+                var q = new Msg(); in.m.forEach((k, v) -> { if (!k.equals("ic") && !k.equals("names")) v.forEach(x -> q.put(k, x)); });
+                wall = System.nanoTime(); cpu = mx.getCurrentThreadCpuTime(); String ok = "ok";
+                try { var one = Calls.compile(kt, q, to, some, null); execute(kt, q, session -> { var r = session.executeOperation(one, kt.createInProcessExecutionPolicy(), logger(new Log())); if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed("" + r); }); }
+                catch (Throwable e) { ok = e.getClass().getSimpleName(); }
+                var line = (System.nanoTime() - wall) / 1000000 + " " + (mx.getCurrentThreadCpuTime() - cpu) / 1000000 + " " + ok;
+                try { var loader = new URLClassLoader(new java.net.URL[] { Kotlin.class.getProtectionDomain().getCodeSource().getLocation() }, kt.getClass().getClassLoader());
+                    line += " " + ((java.util.function.BiFunction<Path, Path, String>) loader.loadClass("tandoor.HeaderCheck").getConstructor().newInstance()).apply(to, dest); } catch (Throwable e) { line += " " + e; }
+                Files.writeString(Path.of(prof, label + "." + type + ".txt"), line);
+            }
+        }
         if (names != null) { var all = new HashSet<String>(in.all("source")); names.save(Path.of(in.one("names")), in.m.containsKey("ic") && in.one("changes").equals("known"), all); }
     }
     // Reuse the compiler's loaded metadata parser and shaded ASM. The worker
