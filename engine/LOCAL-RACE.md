@@ -1,0 +1,90 @@
+# Local Android editing race
+
+Use **Local edit race** on GitHub Actions. The default candidate is the
+[Metro experiment](https://github.com/aglose/tandoor/pull/122) at `dab971e`.
+Use full commit IDs to repeat a comparison.
+
+```sh
+gh workflow run engine-local-race.yml --ref bench/local-edits \
+  -f app=kotlinconf -f runners=2 \
+  -f baseline=438a8a04d29d61833f8da212d80cd06910f5c8b5 \
+  -f candidate=dab971e12811292658989ece3f38af9ff5445630
+```
+
+Choose `kotlinconf`, `duckduckgo`, `homesafe` or `all`. A single runner per
+app screens a change. Use two for a claim and check them independently.
+Each job runs both release binaries and the project's own wrapper on the
+same hosted Ubuntu machine with JDK 21. The job summary ranks cases by
+candidate median seconds minus half the Gradle median. Positive values
+are time still to save. The percentage compares the candidate with the
+baseline, using the median of changes within pairs. The second table
+shows the execution order and every sample, including losses.
+
+## What is timed
+
+* Download dependencies and build each checkout before timing. Use the
+  [DuckDuckGo profiler's strict migration](PROFILING.md), the
+  [five-module KotlinConf migration](KOTLINCONF.md) with the clean race's
+  Android preview dependency scopes, and the dual-build HomeSafe revision.
+  Each engine has its own outputs and action store. All timed commands
+  are offline. Editing, Git, checking outputs and stopping daemons are
+  outside the timer.
+* Give Gradle four workers, parallel projects, the daemon, configuration
+  cache, build cache, incremental Kotlin and the project's normal Android
+  dexing. Try the project's heap and Kotlin daemon and a 6 GiB heap with
+  Kotlin in process, Parallel GC and 512 MiB of code cache. Both allow
+  tiered compilation. Pick the faster median of three fresh app body
+  changes after a warm-up edit. These tuning edits have different inputs
+  from the measured edits. The winner is specific to that app and runner.
+  Tandoor uses its server's normal settings with the local action cache on.
+* Run five rounds in alternating order, reversing the starting order on
+  the second runner. Only one tool's session runs at a time, so three
+  compiler heaps need not fit together. Preserve the outputs on disk.
+  Time the first unchanged build including process startup. Then make
+  an untimed fresh app edit to warm the compiler before the unchanged
+  build and the other measurements. This measures short sessions.
+  A long-running development process may have more JIT-compiled code.
+* Each round makes cumulative changes. A timed build never undoes the
+  previous edit as a side effect. Undo returns to the warm-up edit.
+  Branch switching times the build after checking out a previously built
+  branch that differs in Kotlin and resources. Two local branches track
+  just the fixture files, leaving the upstream repository alone.
+* Use a typed private function and a public function in each module.
+  A body edit changes a string literal. A signature edit changes the
+  type of a defaulted parameter. The caller omits that argument, so
+  it has to recompile. The app caller lives in another file, and each
+  library has a caller in the next module. The fixtures exercise the
+  real module graph without depending on the shape of an existing API.
+
+| App | Application | Middle | Lower | Compose edit | Test |
+|---|---|---|---|---|---|
+| KotlinConf | androidApp | shared | core | UI components header preview | Android app |
+| DuckDuckGo playDebug | app | duckchat-impl | common-utils | design system text preview | settings-api |
+| HomeSafe | Android application | shared | core model | shared heading | core model |
+
+Other edits change an existing Android string, add a new named string
+and change application metadata in the manifest. The last command edits
+one test method and runs only its class. Its JUnit XML must contain the
+new name and one passing test. These are fixture edits, so their timings
+do not predict every UI change, API migration or test suite.
+
+## What is checked
+
+Gradle must reuse its configuration during the measurements. The server
+must remain available during a warm session. The runner looks for edited
+strings in DEX, the resource table and binary manifest, and requires a
+change in DEX after a signature edit. It checks signed Tandoor APK bytes
+between engines after each build and against the earlier output on undo
+and branch return. After each round a new baseline process builds the
+cumulative edits offline with a fresh output tree and the action cache
+disabled. That signed APK must equal both incremental APKs byte for byte.
+Gradle and Tandoor partition DEX differently, so there is no cross-tool
+APK byte comparison.
+
+Each metrics artifact contains only fixed labels, revisions, timings
+and memory readings. Kotlin, KSP, dex and other step seconds are sums,
+so parallel work can exceed elapsed time. Memory is the sum of sampled
+RSS for Java, Tandoor, kotlinc and aapt2 processes on the runner, plus a
+separate minimum available memory reading. Sampling every 250 ms can
+miss spikes and RSS can count shared pages twice. No app source, APK,
+test report or raw build log goes into an artifact.

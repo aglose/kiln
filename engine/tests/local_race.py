@@ -1,6 +1,7 @@
 """Compare warm Gradle and two Tandoor revisions. Run via engine-local-race.yml."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -33,8 +34,7 @@ def order(index, runner):
     return TOOLS[::1 if (index + runner) % 2 == 0 else -1]
 
 
-def command(project, tool, setting, test, offline):
-    p = project
+def command(p, tool, setting, test, offline):
     if tool == "gradle":
         target = [p.test_module + ":" + p.test_task, "--tests", "localrace.MessageTest"] if test else [
             p.module + ":assemble" + p.variant[0].upper() + p.variant[1:]]
@@ -94,6 +94,13 @@ def check_marker(apk, marker, entry):
     raise ValueError("stale APK payload")
 
 
+def dex_digest(apk):
+    # ZIP CRCs are sufficient to reject a no-op. The clean check uses the
+    # signed APK's SHA-256, including packing, alignment and all other entries.
+    with ZipFile(apk) as z:
+        return sorted((f.filename, f.CRC, f.file_size) for f in z.infolist() if re.fullmatch(r"classes\d*\.dex", f.filename))
+
+
 def profile(steps):
     # No project-supplied strings in the report, including exception details.
     times = defaultdict(float)
@@ -105,23 +112,30 @@ def profile(steps):
 
 
 class Arm:
-    def __init__(self, app, tool, root, temp):
-        self.tool, self.root, self.temp = tool, root, temp
-        self.edits = Edits(root, app)
+    def __init__(self, tool, edits, temp):
+        self.tool, self.root, self.temp = tool, edits.root, temp
+        self.edits = edits
         self.project = self.edits.project
         self.setting = "project"
         self.env = dict(os.environ, TANDOOR_CACHE="on", TANDOOR_STORE=str(temp / (tool + "-store")),
                         XDG_RUNTIME_DIR=str(temp / tool), TANDOOR_STRICT_IMPORT="1")
         self.env.pop("CI", None)
         if tool != "gradle":
+            # A private runtime path makes it possible to verify continuity of
+            # the server between requests, including the very short no-op.
+            self.runtime = Path(self.env["XDG_RUNTIME_DIR"])
+            self.runtime.mkdir(mode=0o700)
+            self.socket = None
             self.env["PATH"] = str(temp / "bin" / tool) + os.pathsep + self.env["PATH"]
             self.env["TANDOOR_OUT"] = str(temp / (tool + "-out"))
-        self.lock = None if tool == "gradle" else (root / "tandoor.lock").read_bytes()
+        self.lock = None if tool == "gradle" else (self.root / "tandoor.lock").read_bytes()
         self.hashes = {}
 
     def stop(self):
         args = ["./gradlew", "--stop"] if self.tool == "gradle" else ["tandoor", "stop"]
         subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, check=True, timeout=120)
+        if self.tool != "gradle":
+            self.socket = None
 
     def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None):
         test = case == "test"
@@ -146,6 +160,13 @@ class Arm:
                 folder = self.root / p.app / "build/outputs/apk"
                 apk, = folder.rglob("*.apk")
         else:
+            if not clean:
+                socket, = (self.runtime / "tandoor").glob("*.sock")
+                stat = socket.stat()
+                identity = (stat.st_ino, stat.st_ctime_ns)
+                if self.socket is not None and self.socket != identity:
+                    raise ValueError("lost Tandoor server")
+                self.socket = identity
             data = json.loads(stdout)
             if not data["ok"] or (self.root / "tandoor.lock").read_bytes() != self.lock:
                 raise ValueError("unsuccessful build or lock changed")
@@ -164,6 +185,13 @@ class Arm:
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
                 self.hashes[case] = digest
+        if case.endswith("-signature"):
+            # A change in the boxed parameter type must change the packaged DEX.
+            previous = self.previous_dex
+            if dex_digest(apk) == previous:
+                raise ValueError("signature edit left DEX unchanged")
+        if case in ("low-body", "app-signature", "middle-signature"):
+            self.previous_dex = dex_digest(apk)
         if marker:
             check_marker(apk, marker, r"classes\d*\.dex")
         if case in ("manifest", "clean"):
@@ -262,12 +290,17 @@ def prepare_projects(app, temp):
                 if text.count(old) != 1:
                     raise ValueError("unexpected preview dependency")
                 file.write_text(text.replace(old, "runtimeClasspath [:libs.compose.ui.tooling]"))
-            run(tree, os.environ, ["tandoor", "lock", PROJECTS[app].module, "--variant", "debug"])
         else:
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
     other = temp / "other"
     shutil.copytree(tree, other, symlinks=True)
-    return {key: Arm(app, key, path, temp) for key, path in zip(TOOLS, (gradle, tree, other))}
+    fixtures = [Edits(path, app) for path in (gradle, tree, other)]
+    if app == "kotlinconf":
+        # Its application has no host test before the fixture. The resolver
+        # discovers the test classpath from sources present at lock time.
+        run(tree, os.environ, ["tandoor", "lock", PROJECTS[app].module, "--variant", "debug"])
+        shutil.copyfile(tree / "tandoor.lock", other / "tandoor.lock")
+    return {key: Arm(key, edits, temp) for key, edits in zip(TOOLS, fixtures)}
 
 
 def ranking(samples):
@@ -280,10 +313,12 @@ def ranking(samples):
 
 
 def report(samples):
-    print("| Case | Gradle s | Main s | Candidate s | Seconds over half |")
-    print("|---|---:|---:|---:|---:|")
-    for gap, case, mid, _ in ranking(samples):
-        print(f'| {case} | {mid["gradle"]:.3f} | {mid["main"]:.3f} | {mid["candidate"]:.3f} | {gap:+.3f} |')
+    print("| Case | Gradle s | Main s | Candidate s | Seconds over half | Candidate vs main |")
+    print("|---|---:|---:|---:|---:|---:|")
+    for gap, case, mid, values in ranking(samples):
+        delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
+        cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in TOOLS)
+        print(f"| {case} | {cells} | {gap:+.3f} | {delta:+.1f}% |")
     print("\nAll pairs in execution order, seconds. Each cell gives wall time and sampled peak MiB.\n")
     print("| Round | Case | First | Second | Third |")
     print("|---|---|---|---|---|")
@@ -316,7 +351,6 @@ def race():
                       tuning=trials, setting=arms["gradle"].setting, samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-        from contextlib import redirect_stdout
         with redirect_stdout(summary):
             report(samples)
 

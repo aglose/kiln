@@ -1,8 +1,6 @@
 name: Local edit race
-run-name: Local edit race, ${{ inputs.app || 'all' }} against ${{ inputs.candidate || 'Metro' }}
+run-name: Local edit race, ${{ inputs.app }} against ${{ inputs.candidate }}
 on:
-  push:
-    branches: [bench/local-edits]
   workflow_dispatch:
     inputs:
       app: { type: choice, options: [all, kotlinconf, duckduckgo, homesafe], default: all }
@@ -22,9 +20,9 @@ jobs:
         with: { persist-credentials: false, path: harness }
       - run: python3 -B -m unittest discover -s harness/engine/tests -p test_local_race.py
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false, path: main, ref: "${{ inputs.baseline || '438a8a04d29d61833f8da212d80cd06910f5c8b5' }}" }
+        with: { persist-credentials: false, path: main, ref: "${{ inputs.baseline }}" }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false, path: candidate, ref: "${{ inputs.candidate || 'dab971e12811292658989ece3f38af9ff5445630' }}" }
+        with: { persist-credentials: false, path: candidate, ref: "${{ inputs.candidate }}" }
       - id: compile
         run: |
           for tool in main candidate; do
@@ -42,7 +40,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        app: ${{ fromJSON((inputs.app == 'all' || !inputs.app) && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
+        app: ${{ fromJSON(inputs.app == 'all' && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
         runner: ${{ fromJSON(inputs.runners == '2' && '[0,1]' || '[0]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355

@@ -90,3 +90,71 @@ class LocalRace(unittest.TestCase):
     def test_keeps_only_fixed_step_labels_and_times(self):
         self.assertEqual(profile([{"step": ":private kotlin", "seconds": 3, "why": "private"},
                                   {"step": ":private private", "seconds": 1}]), {"kotlin": 3, "other": 1})
+
+    def test_session_has_one_measurement_per_case_and_resets_only_the_app(self):
+        from unittest.mock import patch
+        from local_race import Arm
+
+        fixture = self.fixture("kotlinconf")
+        arm = Arm.__new__(Arm)
+        arm.edits, arm.hashes, arm.temp = fixture, {}, self.folder
+        calls = []
+
+        def build(case, revision, **flags):
+            files = {path: path.read_bytes() for path in fixture.root.rglob("*") if path.is_file()}
+            if flags.get("same"):
+                self.assertEqual(files, arm.hashes[flags["same"]])
+            arm.hashes[case] = files
+            calls.append(case)
+            return {"seconds": 1.0}
+
+        with patch.object(arm, "build", build), patch.object(arm, "stop") as stop:
+            for revision in (1, 2):
+                calls.clear()
+                rows = arm.session(revision)
+                self.assertEqual(tuple(rows), CASES)
+                self.assertEqual([case for case in calls if case in CASES], list(CASES))
+                self.assertLess(calls.index("warm"), calls.index("unchanged"))
+                self.assertEqual(stop.call_count, revision)
+                previous = arm.hashes["branch"]
+                for case in CASES[CASES.index("middle-body"):]:
+                    files = arm.hashes[case]
+                    changed = [name for name in files if files[name] != previous.get(name)]
+                    self.assertEqual(len(changed), 1, case)
+                    previous = files
+
+    def test_bad_parity_stops_run_and_closes_server(self):
+        from unittest.mock import patch
+        from local_race import Arm
+
+        arm = Arm.__new__(Arm)
+        arm.edits, arm.hashes = self.fixture("homesafe"), {}
+        with patch.object(arm, "build", side_effect=ValueError("broken")), patch.object(arm, "stop") as stop:
+            with self.assertRaisesRegex(ValueError, "broken"):
+                arm.session(1)
+            stop.assert_called_once()
+
+    def test_kotlinconf_lock_includes_test_and_is_shared(self):
+        from unittest.mock import patch
+        from local_race import prepare_projects
+        import os
+        import shutil
+
+        def migrate(source, tree):
+            shutil.copytree(source, tree)
+            for name in ("shared", "ui-components"):
+                write(tree / "app" / name / "tandoor.xdl", "runtimeOnly [:libs.compose.ui.tooling]")
+
+        def lock(tree, env, command):
+            self.assertTrue((tree / "app/androidApp/src/test/kotlin/localrace/MessageTest.kt").exists())
+            write(tree / "tandoor.lock", "test dependencies")
+
+        source = self.folder / "source"
+        write(source / "app/androidApp/src/main/AndroidManifest.xml", "<application></application>")
+        path, label = PREVIEWS["kotlinconf"]
+        write(source / path, label)
+        with patch.dict(os.environ), patch("local_race.migrate", migrate), patch("local_race.run", lock), \
+                patch("local_race.Path.resolve", return_value=source):
+            arms = prepare_projects("kotlinconf", self.folder)
+        self.assertEqual(arms["main"].lock, b"test dependencies")
+        self.assertEqual(arms["candidate"].lock, arms["main"].lock)

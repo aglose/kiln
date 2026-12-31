@@ -1,6 +1,5 @@
 """Deterministic editing sessions for the hosted local race. No build commands here."""
 from dataclasses import dataclass
-from pathlib import Path
 import subprocess
 
 
@@ -118,12 +117,17 @@ public fun message(option: {typ}? = null): String = part() + option.toString(){d
             write(self.manifest, self.original.replace("</application>", tag + "\n    </application>"))
         elif case == "test":
             annotation = "kotlin.test.Test" if self.app == "homesafe" else "org.junit.Test"
+            assertion = {
+                "kotlinconf": f'localrace.app.read().startsWith("local_app_{revision}_body")',
+                "homesafe": f'localrace.low.message().startsWith("local_low_{revision}_body")',
+                "duckduckgo": 'com.duckduckgo.settings.api.SafeSearch.ON.serpCode == "-1"',
+            }[self.app]
             write(self.test, f'''package localrace
 
 public class MessageTest {{
     @{annotation}
     public fun revision{revision}(): Unit {{
-        check("local_{revision}".substringAfter('_').toInt() == {revision})
+        check({assertion})
     }}
 }}
 ''')
