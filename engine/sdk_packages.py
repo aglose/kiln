@@ -407,7 +407,7 @@ def work(files):
         os.write(fd, words.encode())
         os.close(fd)
     if os.environ.get("JAVA_HOME"):
-        Thread(target=warm, args=[os.environ["JAVA_HOME"]], daemon=True).start()
+        Thread(target=warm, args=[os.environ["JAVA_HOME"]]).start()
     try:
         install([*files], ready=lambda path: say(path, "installed"))
     except BaseException as error:
