@@ -1,0 +1,37 @@
+name: Kotlin checkpoint boundaries
+on:
+  push:
+    branches: [bench/kotlin-checkpoint-boundary-90986291]
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false }
+      - name: Check the pinned Zulu CRaC archive
+        run: |
+          umask 077
+          mkdir -p /home/runner/probe/zulu
+          cd /home/runner/probe
+          curl -fsSL --retry 3 'https://cdn.azul.com/zulu/bin/zulu21.54.203-ca-crac-jdk21.0.13.1.1-linux_x64.tar.gz' -o jdk.tar.gz
+          echo '4c9c1f084be21b20d14d8e6a6502e86662b93b0e7b564de2a9e1e83af68b8205  jdk.tar.gz' | sha256sum -c
+          tar xf jdk.tar.gz -C zulu --strip-components=1
+      - name: Compile the worker against public Kotlin 2.5.0
+        run: |
+          umask 077
+          src="$PWD/engine/worker/src/tandoor"
+          cd /home/runner/probe
+          cat > pom.xml <<'POM'
+          <project><modelVersion>4.0.0</modelVersion><groupId>local</groupId><artifactId>probe</artifactId><version>1</version>
+          <dependencies><dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-build-tools-impl</artifactId><version>2.5.0</version></dependency></dependencies></project>
+          POM
+          mvn -B -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory="$PWD/jars"
+          zulu/bin/javac --release 17 -nowarn -proc:none -cp "jars/*" -d worker "$src"/{Calls24,ClassFiles,Dex,Javac,Kotlin,Names,Shrink,Tools,Transform,Worker}.java
+      - name: Train only on generated Kotlin, restore, check isolation and compare compiler outputs
+        run: |
+          umask 077
+          env -i PATH=/usr/bin:/bin HOME=/home/runner/probe LANG=C.UTF-8 python3 -Bu engine/tests/jit/boundary.py
+      - if: always()
+        run: rm -rf /home/runner/probe

@@ -58,6 +58,7 @@ final class Kotlin {
         anchor = null;
         if (old != null) old.close();
     }
+    static void rest() throws Exception { discard(); }
     private interface Operation {
         void run(KotlinToolchains.BuildSession session) throws Exception;
     }

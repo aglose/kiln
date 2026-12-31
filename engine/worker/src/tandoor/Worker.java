@@ -63,7 +63,11 @@ public final class Worker {
         var real = System.out; System.setOut(System.err);   // whatever a compiler prints must not mix with the answers
         System.setProperty("kotlin.environment.keepalive", "true"); System.setProperty("java.awt.headless", "true");
         // Each one names its class only when it runs: a project without KSP has no KSP to load.
-        Map<String, Step> steps = Map.ofEntries(Map.entry("kapt", Kotlin::kapt), Map.entry("kotlin", (i, o, l) -> Kotlin.compile(i, o, l)), Map.entry("snapshot", (i, o, l) -> Kotlin.snapshot(i, o, l)), Map.entry("changes", (i, o, l) -> Names.changes(i, o, l)), Map.entry("ksp", (i, o, l) -> ((Step) Class.forName("tandoor.Ksp").getDeclaredConstructor().newInstance()).run(i, o, l)), Map.entry("javac", (i, o, l) -> Javac.run(i, o, l)), Map.entry("ping", (i, o, l) -> { }),
+        Map<String, Step> steps = Map.ofEntries(Map.entry("kapt", Kotlin::kapt), Map.entry("kotlin", (i, o, l) -> Kotlin.compile(i, o, l)), Map.entry("snapshot", (i, o, l) -> Kotlin.snapshot(i, o, l)), Map.entry("changes", (i, o, l) -> Names.changes(i, o, l)), Map.entry("ksp", (i, o, l) -> ((Step) Class.forName("tandoor.Ksp").getDeclaredConstructor().newInstance()).run(i, o, l)), Map.entry("javac", (i, o, l) -> Javac.run(i, o, l)), Map.entry("ping", (i, o, l) -> {
+                o.put("matching-cwd", Boolean.toString(System.getProperty("user.dir").equals(i.one("target"))));
+                o.put("chains", Integer.toString(Kotlin.CHAINS.size()));
+                o.put("loaders", Integer.toString(LOADERS.size()));
+            }),
             Map.entry("abi", Kotlin::abi),
             Map.entry("compose-mapping", Tools.step("tandoor.ComposeMapping", "tool")),
             Map.entry("transform", (i, o, l) -> Transform.run(i, o, l)), Map.entry("dex", (i, o, l) -> Dex.run(i, o, l)), Map.entry("dex-merge", Tools.step("tandoor.D8Tool$Merge", "d8")), Map.entry("global-synthetics", Tools.step("tandoor.D8Tool$Globals", "d8")), Map.entry("l8", Tools.step("tandoor.D8Tool$L8", "d8")), Map.entry("hilt-aggregate", Tools.step("tandoor.Hilt", "tool")), Map.entry("shrink", (i, o, l) -> Shrink.run(i, o, l)), Map.entry("l8-classes", Tools.step("tandoor.R8Tool$Whole", "d8")), Map.entry("l8-shrink", Tools.step("tandoor.R8Tool$Desugared", "d8")), Map.entry("profile", Tools.step("tandoor.Profile", "tool")), Map.entry("manifest", Tools.step("tandoor.Manifest", "tool")),
@@ -73,6 +77,8 @@ public final class Worker {
         for (Msg q; (q = read(in)) != null; ) {
             var req = q;
             if (req.one("step").equals("exit")) break;
+            // Nobody reads from standard input meanwhile. The process that is brought back goes on with the pipes that it was started with.
+            if (req.one("step").equals("checkpoint")) { Kotlin.rest(); System.gc(); Class.forName("jdk.crac.Core").getMethod("checkpointRestore").invoke(null); continue; }
             pool.execute(() -> {
                 var out = new Msg(); var log = new Log(); long t = System.nanoTime(); String ok = "true";
                 try { var s = steps.get(req.one("step")); if (s == null) throw new IllegalArgumentException("unknown step " + req.one("step")); s.run(req, out, log); }
