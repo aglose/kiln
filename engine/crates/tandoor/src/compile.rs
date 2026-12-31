@@ -682,7 +682,9 @@ impl Engine {
                 let f = s(&self.local_plugin_jar(m, &plugin.id, jar)?);
                 if !own.contains(&f) { own.push(f); }
             }
-            po.extend(plugin.options.iter().map(|option| format!("{}:{option}", plugin.id)));
+            // The path of a file stays when its content changes.
+            for option in &plugin.options { for f in named_files(option).0 { sums.push(self.content(&f)?); } }
+            po.extend(plugin.told(&at.join(plugin_folder(step))).0.into_iter().map(|option| format!("{}:{option}", plugin.id)));
         }
         // Only enable this module's plugins, with options in declaration order.
         let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
@@ -695,6 +697,14 @@ impl Engine {
             q.0.extend(values.into_iter().map(|v| (key.into(), v)));
         }
         Ok((q, key))
+    }
+
+    /// The folders that Tandoor gives the third-party plugins of a step, empty.
+    fn plugin_folders(&self, m: &Module, at: &Path) -> Vec<PathBuf> { active_plugins(m).flat_map(|p| p.told(at).1).collect() }
+    fn new_plugin_folders(&self, m: &Module, at: &Path) -> Res {
+        remove(at)?;
+        for d in self.plugin_folders(m, at) { fs::create_dir_all(&d).map_err(err(&d))?; }
+        Ok(())
     }
 
     pub fn has_kapt(&self, m: &Module) -> bool { !self.libs("kapt", m).is_empty() }
@@ -753,6 +763,7 @@ impl Engine {
         let t = Instant::now();
         self.forget(&step)?;
         remove(&out)?;
+        self.new_plugin_folders(m, &at.join(plugin_folder("kapt")))?;
         if self.data_binding(m).is_some() { self.before_binding(m)?; }
         self.call(q)?;
         self.look(&format!("{step}/classes"), &out.join("classes"), &self.kotlin_tools()?)?;
@@ -886,10 +897,12 @@ impl Engine {
         if plain && (src.is_empty() || src.iter().any(|f| !f.extension().is_some_and(|e| e == "kt"))) {
             return Err(format!("{}: sources changed while planning Kotlin compilation, build again", m.path));
         }
-        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
+        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; remove(&at.join(plugin_folder("kotlin")))?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
         let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common)?;
         let key = hash([compiler, c.key.clone(), emit.to_string()]);
+        let folders = at.join(plugin_folder("kotlin"));
+        let reported = self.plugin_folders(m, &folders).iter().all(|d| d.is_dir());
         let intact = !emit || self.ver(&abi_id).is_some_and(|v| {
             abi.is_file() && Path::new(&v.snap).is_file() && self.content(&abi).is_ok_and(|sum| sum == v.all)
         });
@@ -898,12 +911,14 @@ impl Engine {
         let previous = self.rec(&step);
         let missing_record = previous.is_none();
         let old = previous.filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
-        let mut reason = (!intact && old.is_some()).then(|| "missing or damaged Kotlin ABI jar or snapshot".to_string());
-        let old = old.filter(|_| intact);
+        let mut reason = (!(intact && reported) && old.is_some()).then(|| {
+            if intact { "missing output of a compiler plugin" } else { "missing or damaged Kotlin ABI jar or snapshot" }.to_string()
+        });
+        let old = old.filter(|_| intact && reported);
         // A third-party plugin can inspect other sources or class bodies without
         // reporting a lookup to Kotlin. Reuse only an entirely unchanged compile.
         let old = old.filter(|o| {
-            if !m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some())
+            if active_plugins(m).next().is_none()
                 || (o.files == r.files && o.saw == r.saw) { return true; }
             reason = Some(format!("{}, full compilation for compiler plugins", self.why(Some(o), &r)));
             false
@@ -1041,9 +1056,17 @@ impl Engine {
         // Compose reports and metrics lie outside the class folder. They are part of the result, so a restore brings
         // exactly those of this compile, and a full compile starts without those of an earlier one.
         let reports = q.list("plugin-option").any(writes_reports);
-        let kept: Vec<&str> = ["kotlin", "names"].into_iter().chain(reports.then_some("compose")).chain(emit.then_some("abi.jar")).collect();
+        let kept: Vec<&str> = ["kotlin", "names"].into_iter().chain(reports.then_some("compose")).chain(emit.then_some("abi.jar"))
+            .chain((!self.plugin_folders(m, &folders).is_empty()).then_some(plugin_folder("kotlin"))).collect();
         if old.is_none() && reports { remove(&at.join("compose"))?; }
         let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &kept)? } else { None };
+        // A result names no folder that stayed empty.
+        if hit.is_some() {
+            let own = self.plugin_folders(m, &folders);
+            if own.is_empty() { remove(&folders)?; }
+            for d in own { fs::create_dir_all(&d).map_err(err(&d))?; }
+        }
+        else if old.is_none() { self.new_plugin_folders(m, &folders)?; }
         if hit.is_none() {
             fill_snapshots(&mut r)?;
         }
@@ -1138,13 +1161,17 @@ impl Engine {
         } else {
             self.index(&step, &out, &tools, snapshot, restored_classes)?;
         }
-        let portable = |_: &&crate::cache::Action| !seeded && !(reports && self.names_this_machine(&at, &["compose"]));
+        // Nobody knows what a third-party plugin writes, in its folders or into the classes.
+        let foreign: Vec<&str> = reports.then_some("compose").into_iter()
+            .chain(active_plugins(m).next().map(|_| ["kotlin", plugin_folder("kotlin")]).into_iter().flatten()).collect();
+        let portable = |_: &&crate::cache::Action| !seeded && !(!foreign.is_empty() && self.names_this_machine(&at, &foreign));
         if let (Some(action), Some(notes)) = (action.as_ref().filter(portable), cache_notes) {
             // Save the original classes and their authoritative member snapshot
             // together, including when an ABI jar is published for consumers.
             let version = self.ver(if emit { &abi_id } else { &step });
+            let named: Vec<PathBuf> = active_plugins(m).flat_map(|p| &p.options).flat_map(|o| named_files(o).0).collect();
             self.keep(&step, Some(action), &at, &kept, version.as_ref(),
-                src.iter().chain(&c.jars).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
+                src.iter().chain(&c.jars).chain(&named).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
         }
         if old.is_none() && !restored && !cached && !seeded && incremental && at.join("ic").is_dir() {
             if let Some(sk) = &seed_key {
@@ -1164,8 +1191,20 @@ impl Engine {
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
     fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, String)> {
-        let custom_plugins = m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some());
-        if custom_plugins || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
+        // A third-party plugin may write and read what it likes, unless its declaration says where it writes.
+        let mut custom = vec![];
+        for p in active_plugins(m) {
+            if p.outputs.is_none() { return Ok((None, String::new())); }
+            custom.push(p.id.clone());
+            custom.push(match &p.dep { Some(d) => self.tool_sum(&crate::lock::compiler_plugin(d)), None => self.lock.list(&crate::lock::local_plugin(m, &p.id)).concat() });
+            for option in &p.options {
+                let (files, all) = named_files(option);
+                if !all { return Ok((None, String::new())); }
+                for f in files { custom.push(self.content(&f)?); }
+            }
+            custom.push(String::new());
+        }
+        if !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
         let mut stability = vec![];
         for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
         let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, String::new())) };
@@ -1173,6 +1212,7 @@ impl Engine {
         // The place of a plugin says nothing, and the checksums above stand for its content.
         k.add("plugins", q.list("plugin").map(|p| p.rsplit('/').next().unwrap()));
         k.add("stability", stability);
+        if !custom.is_empty() { k.add("custom-plugins", custom); }
         // Its result has the jar for the modules above, too, so that a restore needs no JVM to make it.
         if emit { k.add("abi", [self.tool_sum("worker")]); }
         for part in ["arg", "plugin-option"] {
@@ -1436,6 +1476,41 @@ pub fn name(m: &Module) -> String {
     if let Some(t) = &m.tests { if m.android.is_some() { n(t) } else { format!("{}_test", n(t)) } }
     else if let Some(t) = &m.fixtures_of { if m.android.is_some() { n(t) } else { format!("{}_testFixtures", n(t)) } }
     else { n(&m.path) }
+}
+/// The third-party compiler plugins that run when this module compiles.
+fn active_plugins(m: &Module) -> impl Iterator<Item = &tandoor_xdl::project::CompilerPlugin> { m.features.compiler_plugins.iter().filter(|p| !p.tests_only || m.tests.is_some()) }
+/// Where a step's third-party plugins write, below the module's folder. Stubs for kapt are another compilation.
+fn plugin_folder(step: &str) -> &'static str { if step == "kotlin" { "plugins" } else { "plugins-kapt" } }
+/// The files that an option of a compiler plugin names, alone or in a list, as the plugin would find them from the folder that Tandoor runs
+/// in. False: it may also name something else that the plugin could read, such as a folder or a file that is not there.
+fn named_files(option: &str) -> (Vec<PathBuf>, bool) {
+    let value = option.split_once('=').map_or(option, |x| x.1);
+    let (mut files, mut all) = (vec![], true);
+    for part in std::iter::once(value).chain(value.split([',', ';', ':', '|', '=']).filter(|p| *p != value)).filter(|p| !p.is_empty()) {
+        match fs::metadata(part) {
+            Ok(m) if m.is_file() => files.push(PathBuf::from(part)),
+            Ok(_) => all = false,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => all = false,
+            // A list as a whole is no path. Its parts are looked at by themselves.
+            Err(_) => all &= !part.contains(['/', '\\', '~']) || part == value && value.contains([',', ';', ':', '|', '=']),
+        }
+    }
+    (files, all)
+}
+#[test]
+fn files_in_the_options_of_plugins() {
+    let d = std::env::temp_dir().join(format!("tandoor-options-{}", crate::files::unique()));
+    let (a, b) = (d.join("a.conf"), d.join("b"));
+    for f in [&a, &b] { crate::files::write(f, b"x").unwrap(); }
+    let (dir, x, y) = (s(&d), s(&a), s(&b));
+    for plain in ["annotation=sample.Open", "enabled=true", "mode=a=b", "empty=", "list=One,Two"] { assert_eq!(named_files(plain), (vec![], true), "{plain}"); }
+    assert_eq!(named_files(&format!("conf={x}")), (vec![a.clone()], true));
+    for sep in [',', ';', ':'] { assert_eq!(named_files(&format!("conf={x}{sep}{y}")), (vec![a.clone(), b.clone()], true)); }
+    assert_eq!(named_files(&format!("conf=main={x}")), (vec![a.clone()], true));
+    for other in [dir.clone(), format!("{dir}/gone"), format!("{x},{dir}/gone"), "~/x".into(), "some/where".into(), ".".into(), "https://example.com/x".into()] {
+        assert!(!named_files(&format!("conf={other}")).1, "{other}");
+    }
+    remove(&d).unwrap();
 }
 /// The Compose compiler also writes to the folder that such an option names.
 fn writes_reports(option: &str) -> bool { option.contains(":reportsDestination=") || option.contains(":metricsDestination=") }

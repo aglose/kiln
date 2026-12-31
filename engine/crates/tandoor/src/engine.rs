@@ -266,6 +266,17 @@ impl Engine {
             Ok(())
         })
     }
+    /// The same for a step of the compilers whose result other machines can use as well: a store without it asks the
+    /// action cache first. `inputs`: files of the project among those that `make` reads.
+    pub fn shared_action(&self, step: &str, kind: &str, key: &str, action: impl FnOnce() -> Option<crate::cache::Action>, inputs: &[PathBuf], make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
+        self.shared(kind, key, |d| {
+            let t = Instant::now(); let action = action();
+            let restored = self.recall(step, action.as_ref(), d, &[])?.is_some();
+            if !restored { make(d)?; self.keep(step, action.as_ref(), d, &[], None, inputs.iter().map(PathBuf::as_path), []); }
+            self.worked(step, t, if restored { crate::cache::RESTORED } else { "not yet on this machine" });
+            Ok(())
+        })
+    }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
         let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();

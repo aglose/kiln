@@ -797,7 +797,7 @@ fn compiler_plugins_are_ordered_tools_shared_with_tests() {
   namespace "org.example.data"
   compilerPlugins [
     { id "my.example", dep :libs.hilt.compiler, options ["annotation=One", "annotation=Two", "mode=a=b"] },
-    { id "local", jar "../plugins/local.jar" },
+    { id "local", jar "../plugins/local.jar", options ["on=true"], outputs ["reportDir"] },
   ]
 }"#;
     let s = sources_with(ROOT, &[("core/data", data)]).unwrap();
@@ -808,6 +808,9 @@ fn compiler_plugins_are_ordered_tools_shared_with_tests() {
     assert_eq!(plugins[0].dep.as_ref().unwrap().to_string(), "com.google.dagger:hilt-compiler:2.59");
     assert_eq!(plugins[0].options, ["annotation=One", "annotation=Two", "mode=a=b"]);
     assert_eq!(plugins[1].jar.as_deref(), Some("../plugins/local.jar"));
+    let folder = std::path::Path::new("/out/plugins");
+    assert_eq!((&plugins[0].outputs, plugins[0].told(folder)), (&None, (plugins[0].options.clone(), vec![])));
+    assert_eq!(plugins[1].told(folder), (vec!["on=true".into(), "reportDir=/out/plugins/local/reportDir".into()], vec![folder.join("local/reportDir")]));
     assert_eq!(&m.unit_tests().features.compiler_plugins, plugins);
     assert_eq!(&m.test_fixtures().features.compiler_plugins, plugins);
     assert!(p.module(":app").unwrap().features.compiler_plugins.is_empty());
@@ -825,6 +828,10 @@ fn compiler_plugins_require_unambiguous_inputs() {
         (r#"{ id "x", jar "x.jar" }, { id "x", dep "a:b:1" }"#, "occurs twice"),
         (r#"{ id "x", jar "x.jar", options ["flag"] }"#, "name=value"),
         (r#"{ id "org.jetbrains.kotlin.kapt3", jar "x.jar" }"#, "built-in"),
+        (r#"{ id "x", jar "x.jar", outputs ["../dir"] }"#, "invalid name"),
+        (r#"{ id "x", jar "x.jar", outputs [".."] }"#, "invalid name"),
+        (r#"{ id "x", jar "x.jar", outputs ["dir", "dir"] }"#, "given twice"),
+        (r#"{ id "x", jar "x.jar", options ["dir=/tmp"], outputs ["dir"] }"#, "given twice"),
     ] {
         let text = format!("jvmLibrary {{ compilerPlugins [{declaration}] }}");
         let err = errors(ROOT, &[("core/model-types", &text)]);
