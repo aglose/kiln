@@ -1,232 +1,141 @@
-"""Hosted DuckDuckGo stack experiment. Share the local race's app-only prefix."""
-from contextlib import redirect_stdout
-import hashlib
+"""Screen the local test and manifest cases on the same machine, without artifact data from either app."""
 import json
 import os
 from pathlib import Path
+import sys
 import shutil
-import struct
-
+import subprocess
+import hashlib
 import local_race as race
 
-ENGINES = ("main", "base", "delegates", "candidate")
-LIBRARY = ("middle-body", "low-body", "middle-signature", "low-signature")
 
+def session(arm, revision, evidence):
+    app = arm.edits.app
+    edits = arm.edits
+    output = Path(arm.env["TANDOOR_OUT"]) / arm.project.variant if arm.tool != "gradle" else None
+    folder = output / (arm.project.test_module[1:].replace(":", "/") + "@test") if output else None
 
-def lookup_rows(output, root):
-    # Compare all hashes and distinguish an empty set from an unknown row.
-    # Source names include the checkout or generated-output path.
-    result = {}
-    for names in output.glob("playDebug/**/names"):
-        if not names.is_file():
-            continue
-        module = names.relative_to(output).as_posix()
-        with names.open("rb") as f:
-            while size := f.read(2):
-                length, = struct.unpack(">H", size)
-                path = f.read(length)
-                for base, tag in ((output, b"OUT"), (root, b"SRC")):
-                    prefix = os.fsencode(base) + b"/"
-                    if path.startswith(prefix):
-                        path = tag + path[len(prefix)-1:]
-                        break
-                key = (module, path)
-                count, = struct.unpack(">i", f.read(4))
-                data = f.read(max(count, 0)*8)
-                if key in result or count < -1 or len(data) != max(count, 0)*8:
-                    raise ValueError("invalid lookup record")
-                result[key] = (count, hashlib.sha256(data).digest())
-    for module in ("app", "duckchat-impl", "common-utils"):
-        if not any(k.endswith(f"/{module}/names") for k, p in result):
-            raise ValueError(f"no {module} lookup rows")
-    return result
+    def products():
+        def digest(file):
+            return hashlib.sha256(file.read_bytes()).hexdigest()
+        classes = {f.relative_to(folder): digest(f) for f in (folder/"kotlin").rglob("*") if f.is_file()}
+        assert classes
+        return dict(classes=classes, names=digest(folder/"names"), warnings=arm.warnings)
 
-
-import re
-import subprocess
-import time
-from collections import Counter
-
-def normalize(data,arm):
-    s=json.dumps(data,sort_keys=True)
-    for k,name in ((arm.root,"SRC"),(arm.env["TANDOOR_OUT"],"OUT"),(arm.env["TANDOOR_STORE"],"STORE")):
-        s=s.replace(str(k),name)
-    return s
-
-def measure(arm, name, case, rev, rows, evidence, **kwargs):
-    out=Path(arm.env["TANDOOR_OUT"])/arm.project.variant
     def state():
-        return json.loads((out/"state.json").read_bytes())
-    old=state()["took"] if case=="test" else {}
-    rows[name] = row = arm.build(case,rev,**kwargs)
-    if case=="test":
-        steps = [{"step": k, "seconds": v} for k,v in state()["took"].items() if old.get(k)!=v]
-        row["steps"] = race.profile(steps)
-        print(name,row)
-    evidence[name,"warnings"] = Counter(normalize(d,arm) for d in arm.warnings)
-    if case!="test":
-        evidence[name,"apk"]=arm.hashes[case]
-    else:
-        at=out/"settings-api@test"
-        evidence[name,"test-classes"]={f.relative_to(at):hashlib.sha256(f.read_bytes()).digest() for f in (at/"kotlin").rglob("*") if f.is_file()}
-        assert evidence[name,"test-classes"]
-    if case!="prime" or not kwargs.get("clean"):
-        evidence[name,"versions"]={k:(v["all"],v["classes"],Path(v["snap"]).name) for k,v in state()["outs"].items() if k.endswith((" kotlin"," abi.jar"))}
+        if arm.tool == "gradle":
+            return {}
+        path = Path(arm.env["TANDOOR_OUT"]) / arm.project.variant / "state.json"
+        return json.loads(path.read_bytes())["took"]
 
-def hashes(out,root):
-    folder = out/"playDebug"
-    versions = json.loads((folder/"state.json").read_bytes())["outs"]
-    artifacts = {}
-    def digest(f):
-        return hashlib.sha256(f.read_bytes()).digest()
-    for k,v in versions.items():
-        if k.endswith((" kotlin"," abi.jar")):
-            artifacts[k]=(v["all"],digest(Path(v["snap"])),digest(folder/"classes"/v["classes"]))
-    assert ":app kotlin" in artifacts and ":settings-api@test kotlin" in artifacts
-    lookups=lookup_rows(out,root)
-    assert any("@test/" in k for k,p in lookups)
-    classes = {f.relative_to(folder):digest(f) for module in ("app","settings-api@test") for f in (folder/module/"kotlin").rglob("*") if f.is_file()}
-    print("verified inputs",len(artifacts),len(lookups),len(classes))
-    return {"classes":classes,"lookups":lookups,"abi":artifacts}
+    def test(method):
+        before = state()
+        if folder:
+            ic_before = (folder/"ic/last-build.bin").exists()
+        row = arm.build("test", method)
+        if arm.tool != "gradle":
+            steps = [{"step": k, "seconds": v} for k,v in state().items() if before.get(k)!=v]
+            row["steps"] = race.profile(steps)
+            row["test_step"] = sum(s["seconds"] for s in steps if s["step"].endswith(" test"))
+            row["forks"] = sum(" test fork " in s["step"] for s in steps)
+            row["ic_before"] = ic_before
+            row["ic_after"] = (folder/"ic").exists()
+            print("test profile", row)
+        return row
 
-def compare(a,b):
-    same = {}
-    for k in a.keys() | b.keys():
-        if a.get(k)==b.get(k): continue
-        if isinstance(a.get(k),dict) and isinstance(b.get(k),dict):
-            diff = [str(name) for name in a[k].keys()|b[k].keys() if a[k].get(name)!=b[k].get(name)]
-            print("different",k,len(diff),diff[:3])
-        else: print("different",k)
-        same[str(k)] = False
-    return same
+    def checked(label, method):
+        row = test(method)
+        evidence[label] = products()
+        return row
 
-def setup(arm):
-    rows,proof={},{}
     try:
-        for n,offline in enumerate((False,True)):
-            for case in ("prime","test"):
-                measure(arm,case+str(n),case,0,rows,proof,offline=offline)
-        return rows,proof
+        rows = {}
+        edits.change("low-body", revision-1)
+        edits.change("manifest", revision-1)
+        edits.change("test", revision-1)
+        if revision > 1:
+            edits.test.write_text(edits.test.read_text().replace(f"revision{revision-1}()", f"revision{revision+9}()"))
+        rows["restart"] = arm.build("restart", revision)
+        edits.change("low-body", revision)
+        rows["warm"] = arm.build("warm", revision, marker=f"local_low_{revision}_body")
+        rows["unchanged"] = arm.build("unchanged", revision, same="warm")
+        edits.change("manifest", revision)
+        rows["manifest"] = arm.build("manifest", revision)
+        edits.change("test", revision)
+        rows["test"] = checked("test",revision)
+        rows["repeat"] = checked("repeat",revision)
+        other = revision + 10
+        edits.test.write_text(edits.test.read_text().replace(f"revision{revision}()", f"revision{other}()"))
+        rows["second-edit"] = checked("second-edit", other)
+        rows["warm-total"] = sum(rows[k]["seconds"] for k in ("restart","warm","unchanged","manifest","test","repeat","second-edit"))
+        if revision == 5:
+            good = edits.test.read_text()
+            for label, broken in [("assertion",good.replace("check(", "check(!(").replace(")\n    }", "))\n    }")),
+                                  ("compile",good.replace("check(", "noSuchMethodForProbe("))]:
+                edits.test.write_text(broken)
+                result = subprocess.run(race.command(arm.project,arm.tool,arm.setting,True,True), cwd=arm.root,env=arm.env,capture_output=True,timeout=600)
+                d=json.loads(result.stdout)
+                print(label, result.returncode, d["failed"], len(d["broken"]))
+                assert result.returncode and not d["ok"]
+                if label=="assertion":
+                    assert d["failed"]==1 and d["failures"][0]["name"]==f"revision{other}"
+                else:
+                    assert d["broken"]
+                evidence[label] = {k:d[k] for k in ("passed","failed","skipped","failures","broken","warnings")}
+                edits.test.write_text(good)
+                rows[label+"-recovery"]=checked(label+"-recovery",other)
+        return rows
     finally:
         arm.stop()
 
-def negatives(arm,rev,proof):
-    test=arm.edits.test
-    good=test.read_text()
-    for label, broken in [("assertion",good.replace("check(", "check(!(").replace(")\n    }", "))\n    }")),
-                          ("compile",good.replace("check(", "noSuchMethodForProbe("))]:
-        test.write_text(broken)
-        result=subprocess.run(race.command(arm.project,arm.tool,arm.setting,True,True), cwd=arm.root,env=arm.env,capture_output=True,timeout=600)
-        d=json.loads(result.stdout)
-        print(label, result.returncode, d["failed"], len(d["broken"]))
-        assert result.returncode and not d["ok"]
-        if label=="assertion":
-            assert d["failed"]==1 and d["failures"][0]["name"]==f"revision{rev}"
-        else:
-            assert d["broken"]
-        proof[label]=normalize({k:d[k] for k in ("passed","failed","skipped","failures","broken","warnings")},arm)
-        test.write_text(good)
-        measure(arm,label+"-recovery","test",rev,{},proof)
 
-def session(arm,r):
-    e=arm.edits
-    rows,proof={},{}
-    arm.hashes.clear()
-    def run(name,case=None,n=r,**kwargs):
-        measure(arm,name,case or name,n,rows,proof,**kwargs)
-    try:
-        run("restart")
-        hot = r+50
-        e.change("app-body",hot)
-        run("warm",marker=f"local_app_{hot}_body")
-        run("unchanged",same="warm")
-        e.change("manifest",r)
-        run("manifest")
-        e.change("test",r)
-        run("first","test")
-        run("rerun","test")
-        e.change("test",r+10)
-        run("second","test",r+10)
-        e.change("app-body",r)
-        run("app-body",marker=f"local_app_{r}_body")
-        e.change("app-body",hot)
-        run("undo",same="manifest", marker=f"local_app_{hot}_body")
-        e.change("app-signature",r)
-        run("app-signature",marker=f"local_app_{hot}_body")
-        e.change("test",r+20)
-        run("after-signature","test",r+20)
-        print("session total",sum(x["seconds"] for x in rows.values()))
-        if r==3:
-            negatives(arm,r+20,proof)
-        return rows,proof
-    finally:
-        arm.stop()
+def profile():
+    app = os.environ["APP"]
+    temp = Path(os.environ["RUNNER_TEMP"])
+    arms = race.prepare_projects(app, temp)
+    assert app == "homesafe"
+    arms["candidate"].edits = arms["main"].edits
+    arms["candidate"].root = arms["main"].root
+    warmup = {}
+    runner = int(os.environ["RUNNER_INDEX"]) + int(os.environ["REVERSE"]=="true")
+    for key in race.order(0, runner, ("main","candidate")):
+        arm=arms[key]
+        try:
+            warmup[key]=[arm.build("prime",0,offline=False)]
+            warmup[key].extend([arm.build("test",0,offline=False),arm.build("prime",0),arm.build("test",0)])
+        finally:
+            arm.stop()
+    samples=[]
+    for i in range(1,6):
+        order = race.order(i-1,runner,("main","candidate"))
+        proof = {key:{} for key in order}
+        pair = {k: session(arms[k], i, proof[k]) for k in order}
+        pair["same"] = {case:{name:value == proof["candidate"][case][name] for name,value in row.items()} for case,row in proof["main"].items()}
+        print("comparison",pair["same"])
+        samples.append(pair)
+        result = dict(app=app, revision=os.environ["MAIN_SHA"], warmup=warmup, candidate=os.environ["CANDIDATE_SHA"], small=race.SMALL, setting="release-pair", samples=samples)
+        Path("metrics.json").write_text(json.dumps(result, indent=2))
+    main = arms["main"]
+    main.build("clean", i, clean=True, same="manifest")
+    main.build("test", i+10, clean=True,clean_dir=temp/f"clean-{i}")
+    at=temp / f"clean-{i}" / main.project.variant / (main.project.test_module[1:].replace(":","/")+"@test")
+    classes={f.relative_to(at):hashlib.sha256(f.read_bytes()).hexdigest() for f in (at/"kotlin").rglob("*") if f.is_file()}
+    clean=dict(classes=classes, names=hashlib.sha256((at/"names").read_bytes()).hexdigest(),warnings=main.warnings)
+    result["clean"]={key:{k:v == proof[key]["second-edit"][k] for k,v in clean.items()} for key in ("main","candidate")}
+    print("clean",result["clean"])
+    Path("metrics.json").write_text(json.dumps(result, indent=2))
+    assert all(all(row.values()) for pair in samples for row in pair["same"].values())
+    assert all(all(row.values()) for row in result["clean"].values())
+    for pair in samples:
+        for key in ("main", "candidate"):
+            for step in ("test","second-edit"):
+                assert pair[key][step]["ic_after"]==(key=="main") and pair[key][step]["steps"]["kotlin"]>0
+    assert arms["main"].hashes["clean"] == arms["candidate"].hashes["manifest"]
 
-def trace(arm):
-    # Separate untimed session without KSP. Capture actual JVM loader identities.
-    folder=arm.temp/(arm.tool+"-trace")
-    folder.mkdir()
-    arm.env["TANDOOR_JAVA_OPTIONS"]=f"-Xlog:class+load=debug:file={folder}/compiler-%p.log"
-    try:
-        arm.edits.change("app-body",94)
-        arm.build("trace",94,marker="local_app_94_body")
-        arm.edits.change("test",94)
-        arm.build("test",94)
-        arm.edits.change("app-body",95)
-        arm.build("trace",95,marker="local_app_95_body")
-    finally:
-        arm.stop()
-        arm.env.pop("TANDOOR_JAVA_OPTIONS")
-    compilers=set()
-    metro=set()
-    for f in folder.glob("*.log"):
-        with f.open() as stream:
-            for line in stream:
-                compiler="org.jetbrains.kotlin.cli.jvm.K2JVMCompiler source:" in line
-                if compiler or ("dev.zacsweers.metro." in line and " source:" in line and "metro" in line.split(" source:")[1]):
-                    detail=next(stream,"")
-                    match=re.search(r"loader(?: data)?: (0x[0-9a-f]+)",detail)
-                    key=(f.name,match[1] if match else detail.split("loader:")[-1][:65])
-                    seen=compilers if compiler else metro
-                    if key not in seen: print(line.strip(),detail.strip()[:255])
-                    seen.add(key)
-    print("loader counts",arm.tool,len(compilers),len(metro),len(metro & compilers))
-    return [len(compilers),len(metro),len(metro & compilers)]
 
-def run():
-    assert os.environ["APP"]=="duckduckgo" and os.environ["RUNNER_ENVIRONMENT"]=="github-hosted"
-    temp=Path(os.environ["RUNNER_TEMP"])
-    arms=race.prepare_projects("duckduckgo",temp)
-    arms["gradle"].stop()
-    keys=("main","candidate")
-    result=dict(main=os.environ["MAIN_SHA"],candidate=os.environ["CANDIDATE_SHA"],warmup={},samples=[],parity=[],loaders={})
-    def save():
-        Path("metrics.json").write_text(json.dumps(result,indent=2))
-    for r in range(4):
-        order=race.order(max(r-1,0),int(os.environ["RUNNER_INDEX"])+int(os.environ["REVERSE"]=="true"),keys)
-        proof={}
-        times={}
-        for k in order:
-            times[k],proof[k]=session(arms[k],r) if r else setup(arms[k])
-            print(k,"free GiB",shutil.disk_usage(temp).free >> 30)
-        result["parity"].append(compare(proof["main"],proof["candidate"]))
-        if r: result["samples"].append(times)
-        else: result["warmup"]=times
-        save()
-    main=arms["main"]
-    checks={k:hashes(Path(arms[k].env["TANDOOR_OUT"]),arms[k].root) for k in keys}
-    result["edited"]=compare(checks["main"],checks["candidate"])
-    main.build("clean",3,clean=True,same="app-signature")
-    main.build("test",23,clean=True,clean_dir=temp/"clean-3")
-    clean=hashes(temp/"clean-3",main.root)
-    result["clean"]={k:compare(clean,checks[k]) for k in keys}
-    save()
-    shutil.rmtree(temp/"clean-3")
-    for k in keys:
-        result["loaders"][k]=trace(arms[k])
-        save()
-    assert not any(result["parity"]) and not result["edited"] and not any(result["clean"].values())
-    assert result["loaders"]["main"][0]==2 and result["loaders"]["candidate"][0]==1
-    assert result["loaders"]["candidate"][1] and not result["loaders"]["candidate"][2]
-
-run()
+try:
+    profile()
+except Exception as e:
+    if os.environ["APP"] == "homesafe":
+        sys.exit(type(e).__name__)
+    raise
