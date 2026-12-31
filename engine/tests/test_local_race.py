@@ -289,15 +289,18 @@ class Stack(unittest.TestCase):
             self.assertNotEqual(rows(a, 1), rows(b, 1, 2))
             self.assertNotEqual(rows(a, 0), rows(b, -1))
 
-    def test_app_prefix_then_libraries_and_reversed_order(self):
-        from ddg_stack import ENGINES, LIBRARY, session
-        from local_race import APP_CASES, columns
+    def test_gate_checks_isolation_and_diagnostics(self):
+        from ddg_stack import verify
+        from local_race import app_profile
         from unittest.mock import Mock
-        paths = {"gradle": {}, **dict.fromkeys(ENGINES)}
-        self.assertEqual(order(0, 1, columns([paths])), ("gradle", *ENGINES)[::-1])
-        arm = Mock(tool="gradle", hashes={})
-        arm.build.return_value = {"seconds": 1}
-        self.assertEqual(tuple(session(arm, 1)), (*APP_CASES, *LIBRARY))
-        self.assertEqual([call.args[0] for call in arm.build.call_args_list],
-                         ["restart", "warm", "unchanged", *APP_CASES, *LIBRARY])
-        arm.stop.assert_called_once()
+        main = Mock(hashes={"app-signature": 1}, diagnostics={"clean": ["warning"]})
+        candidate = Mock(hashes=main.hashes, diagnostics={"app-signature": []})
+        steps = [{"step": ":app kotlin", "seconds": 1, "why": "incremental Kotlin for an edit outside Metro"},
+                 {"step": ":app ksp", "seconds": 2, "why": "changed"}]
+        def check():
+            verify(main, candidate, {"candidate": {"app-signature": {"app": app_profile(steps)}}}, None, 1)
+        with self.assertRaisesRegex(ValueError, "expected isolated"):
+            check()
+        steps[0]["why"] += ", reused unchanged contributions"
+        with self.assertRaisesRegex(ValueError, "warnings differ"):
+            check()

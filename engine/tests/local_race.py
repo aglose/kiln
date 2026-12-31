@@ -134,6 +134,7 @@ def app_profile(steps):
         "full compilation after Metro lookup check": "retry",
         "full compilation for module-wide Metro lookups": "full-metro",
         "full compilation for generated Kotlin delegation": "full-delegation",
+        "reused unchanged contributions": "isolated",
         "incremental Kotlin for an edit outside Metro": "verified-signature",
         "incremental Kotlin for Metro body edit": "incremental-body",
         "incremental Kotlin for Metro reference change": "incremental-reference",
@@ -169,6 +170,7 @@ class Arm:
             self.env["TANDOOR_OUT"] = str(temp / (tool + "-out"))
         self.lock = None if tool == "gradle" else (self.root / "tandoor.lock").read_bytes()
         self.hashes = {}
+        self.diagnostics = {}
 
     def stop(self):
         args = ["./gradlew", "--stop"] if self.tool == "gradle" else ["tandoor", "stop"]
@@ -228,6 +230,12 @@ class Arm:
                     for label, name in (("middle", "duckchat-impl"), ("low", "common-utils")):
                         row[label] = app_profile([{**s, "step": s["step"].replace(":" + name + " ", ":app ")}
                                                   for s in data["steps"] if s["step"].startswith(":" + name + " ")])
+                if case in ("app-signature", "clean"):
+                    self.diagnostics[case] = sorted(
+                        json.dumps(w, sort_keys=True).replace(str(self.root), "SRC").replace(env["TANDOOR_OUT"], "OUT")
+                        for w in data["warnings"] if (w["file"] or "").removeprefix(str(self.root) + "/").startswith("app/src/")
+                        and w["file"].endswith(".kt"))
+                    row["app_warnings"] = len(self.diagnostics[case])
                 digest = sha256(apk)
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
@@ -267,7 +275,7 @@ class Arm:
             rows["restart"] = self.build("restart", revision)
             hot = 50 + revision
             e.change("app-body", hot)
-            self.build("warm", revision, marker=f"local_app_{hot}_body")
+            self.warm_row = self.build("warm", revision, marker=f"local_app_{hot}_body")
             rows["unchanged"] = self.build("unchanged", revision, same="warm")
             if structural:
                 measured = {}
@@ -398,13 +406,13 @@ def columns(samples):
     return tuple(t for t in ("gradle-project", "gradle", "gradle-ic", "main", "base", "delegates", "candidate") if t in samples[0])
 
 
-def ranking(samples):
+def ranking(samples, divisor=2):
     table = []
     for case in samples[0]["gradle"]:
         values = {tool: [s[tool][case]["seconds"] for s in samples] for tool in columns(samples)}
         mid = {tool: median(v) for tool, v in values.items()}
         fastest = min(t for k, t in mid.items() if k.startswith("gradle"))
-        table.append((mid["candidate"] - fastest / 2, case, mid, values))
+        table.append((mid["candidate"] - fastest / divisor, case, mid, values))
     return sorted(table, reverse=True)
 
 
@@ -417,9 +425,9 @@ def label(case):
 
 def report(samples):
     tools = columns(samples)
-    print("| Case | " + " | ".join(t + " s" for t in tools) + " | Seconds over half | Candidate vs main |")
+    print("| Case | " + " | ".join(t + " s" for t in tools) + " | Seconds over 25% of Gradle | Candidate vs main |")
     print("|---|" + "---:|" * (len(tools) + 2))
-    for gap, case, mid, values in ranking(samples):
+    for gap, case, mid, values in ranking(samples, divisor=4):
         delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
         cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in tools)
         print(f"| {label(case)} | {cells} | {gap:+.3f} | {delta:+.1f}% |")
