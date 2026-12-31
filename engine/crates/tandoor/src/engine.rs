@@ -114,6 +114,7 @@ pub struct VariantState {
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
+    pub fanout: Mutex<BTreeMap<String, serde_json::Value>>,
     pub predictions: Mutex<BTreeMap<String, serde_json::Value>>,
     /// Steps that really ran in this build, with the reason.
     pub skipped: Mutex<BTreeMap<String, String>>,
@@ -169,7 +170,7 @@ impl Engine {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = settings::given_threads().unwrap_or_else(|| settings::Machine::here().threads());
         compiler.dirs.lock().unwrap().insert(dir.clone());
-        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), predictions: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), fanout: Default::default(), predictions: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
@@ -195,7 +196,7 @@ impl Engine {
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock != self.lock { *self.kotlin_history.lock().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
-        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.predictions.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
+        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.fanout.lock().unwrap().clear(); self.predictions.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
         if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.lock().unwrap() = Default::default(); *self.kotlin_history.lock().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }

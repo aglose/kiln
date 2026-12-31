@@ -1135,9 +1135,11 @@ impl Engine {
         // compile for changed. With Metro that includes the graph. There it
         // compiles contributed wrappers in any case, so name the interfaces only.
         let own = metro_edit.is_some() && old.is_some();
-        let include = |modified: &mut Vec<String>| {
+        let mut extra = 0;
+        let mut include = |modified: &mut Vec<String>| {
             let witnesses = metro_edit.iter().filter_map(|e| e.outside.as_ref()).flat_map(|o| &o.witnesses);
             let more: Vec<String> = together.iter().flat_map(|files| files.sources(own)).chain(witnesses).filter(|f| !modified.contains(f)).cloned().collect();
+            extra = more.len();
             modified.extend(more);
         };
         if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }
@@ -1258,6 +1260,9 @@ impl Engine {
                 separate_plugins(&mut q);
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
+            // Diagnostics must not affect action, seed or exact undo keys.
+            let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
+            if trace { q = q.with("fanout", "true"); }
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
@@ -1270,6 +1275,12 @@ impl Engine {
             } else { self.call(q) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
+            if trace {
+                let mode = if why.contains("full compilation after Metro lookup check") { "retry" }
+                    else if incremental && old.is_some() { "incremental" } else { "full" };
+                let report = crate::lookups::fanout(&a.msg, &r.files, &modified, extra, mode, &self.dir);
+                self.fanout.lock().unwrap().insert(step.clone(), report);
+            }
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();

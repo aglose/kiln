@@ -110,6 +110,46 @@ impl Index {
     }
 }
 
+/// Measure the last compiler invocation only. A rejected Metro trial is not
+/// part of the replacement build, so flag the retry and withhold its counts.
+/// IC rounds can overlap. Count each path once, without exporting any paths.
+pub fn fanout(
+    answer: &crate::worker::Msg,
+    files: &BTreeMap<String, String>,
+    modified: &[String],
+    extra: usize,
+    mode: &str,
+    out: &Path,
+) -> serde_json::Value {
+    let kotlin = |path: &&String| path.ends_with(".kt");
+    let requested: HashSet<_> = modified.iter().filter(kotlin).map(String::as_str).collect();
+    let mut report = serde_json::json!({
+        "mode": mode,
+        "sources": files.keys().filter(kotlin).count(),
+        "requested": requested.len(),
+        "added": extra,
+    });
+    if mode == "retry" { return report; }
+    let rounds = answer.list("round-size").map(str::parse::<usize>).collect::<Result<Vec<_>, _>>();
+    let Ok(rounds) = rounds else { return report };
+    let compiled: HashSet<_> = answer.list("compiled").collect();
+    if rounds.is_empty()
+        || answer.get("rounds").and_then(|n| n.parse().ok()) != Some(rounds.len())
+        || compiled.iter().any(|&p| !files.contains_key(p) || !p.ends_with(".kt"))
+        || rounds.iter().any(|&n| n > compiled.len())
+        || rounds.iter().sum::<usize>() < compiled.len()
+    {
+        return report;
+    }
+    report["rounds"] = rounds.into();
+    report["compiled"] = compiled.len().into();
+    report["generated"] = compiled.iter().filter(|p| Path::new(p).starts_with(out)).count().into();
+    if mode == "incremental" {
+        report["additional"] = compiled.difference(&requested).count().into();
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +163,24 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn fanout_counts_repeated_sources_once_and_rejects_unreliable_measurements() {
+        use crate::worker::Msg;
+        let files = ["a.kt", "b.kt", "out/ksp/c.kt", "other.java"]
+            .map(|p| (p.to_string(), String::new())).into();
+        let report = |a: &crate::worker::Msg, mode: &str| fanout(a, &files, &["a.kt".into(), "b.kt".into()], 1, mode, Path::new("out"));
+        let answer = Msg::default().with("rounds", "2").all("round-size", ["2", "2"])
+            .all("compiled", ["a.kt", "b.kt", "out/ksp/c.kt"]);
+        assert_eq!(report(&answer, "incremental"), serde_json::json!({
+            "mode": "incremental", "sources": 3, "requested": 2, "added": 1,
+            "compiled": 3, "additional": 1, "generated": 1, "rounds": [2, 2]
+        }));
+        assert!(report(&answer, "retry").get("compiled").is_none());
+        assert!(report(&Msg::default(), "incremental").get("compiled").is_none());
+        let invalid = answer.with("compiled", "/private/foreign.kt");
+        assert!(report(&invalid, "incremental").get("compiled").is_none());
+    }
+
     #[test]
     fn direct_readers_are_unique_and_unknown_is_separate() {
         let bytes = [

@@ -17,12 +17,44 @@ public final class AndroidTest {
         for (var l : Files.readAllLines(Path.of(a[0]))) jars.put(Path.of(l).getFileName().toString().replaceFirst("-[0-9][^-]*(-jre)?\\.jar$", ""), l);
         android = a[1]; work = Files.createDirectories(Path.of(a[2]));
         test("lookup coverage", AndroidTest::lookupCoverage);
+        test("Kotlin compilation fanout", AndroidTest::fanout);
         test("Metro reference edits", AndroidTest::referenceEdits);
         test("transform", AndroidTest::transform); test("transform again", AndroidTest::transformAgain); test("transform a jar", AndroidTest::transformJar); test("hilt", AndroidTest::hilt);
         test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
         test("library manifest", AndroidTest::libraryManifest); test("application manifest", AndroidTest::appManifest);
         test("profileable manifest", AndroidTest::profileableManifest);
         System.out.println(passed + " checks passed, " + failed + " failed"); System.exit(failed == 0 ? 0 : 1);
+    }
+
+    static void fanout() {
+        Path root = work.toAbsolutePath().resolve("project");
+        String core = root.resolve("src files/Core.kt").toString();
+        String user = root.resolve("User.kt").toString();
+        String generated = root.resolve("../out/Helper.kt").normalize().toString();
+        var in = new Msg().put("root", root.toString()).put("source", core)
+                .put("source", user).put("source", generated);
+        var report = new Kotlin.Fanout(in);
+        var out = new Msg();
+        report.debug("Compile iteration:");
+        report.debug("  src files/Core.kt <- was modified");
+        report.save(out);
+        check("no summary is not zero files", out.m.isEmpty());
+        String prefix = "[KOTLIN] compile iteration: ";
+        String rel = root.relativize(Path.of(core)).toString();
+        report.debug(prefix + rel);
+        report.debug(prefix + "User.kt, " + rel + ", " + root.relativize(Path.of(generated)));
+        report.save(out);
+        check("repeated input across rounds", out.one("rounds").equals("2")
+                && out.all("round-size").equals(List.of("1", "3"))
+                && out.all("compiled").equals(List.of(core, user, generated)));
+        out = new Msg();
+        report.debug(prefix + "unknown.kt");
+        report.save(out);
+        check("incomplete evidence", out.m.isEmpty());
+        var ambiguous = new Kotlin.Fanout(in.put("source", root.resolve("User.kt, User.kt").toString()));
+        ambiguous.debug(prefix + "User.kt, User.kt");
+        ambiguous.save(out);
+        check("ambiguous summary", out.m.isEmpty());
     }
 
     static void lookupCoverage() throws Exception {

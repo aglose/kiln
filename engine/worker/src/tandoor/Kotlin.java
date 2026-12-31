@@ -34,13 +34,56 @@ final class Kotlin {
         }
         return chain(in);
     }
-    static KotlinLogger logger(Log log) {
+    // The in-process Build Tools API sends one debug summary for each
+    // compilation iteration. These are observations, never compiler inputs.
+    // Match only paths in this request. Unrecognized formats and ambiguous
+    // comma-separated paths make the entire measurement unavailable.
+    static final class Fanout {
+        private static final String PREFIX = "[KOTLIN] compile iteration: ";
+        private final Map<String, String> sources = new HashMap<>();
+        private final Set<String> compiled = new LinkedHashSet<>();
+        private final List<Integer> sizes = new ArrayList<>();
+        private boolean valid = true;
+
+        Fanout(Msg in) {
+            var root = Path.of(in.one("root")).toAbsolutePath().normalize();
+            for (String source : in.all("source")) {
+                var file = Path.of(source).toAbsolutePath().normalize();
+                var name = root.getRoot().equals(file.getRoot()) ? root.relativize(file).toString() : file.toString();
+                if (name.contains(", ") || sources.put(name, source) != null) valid = false;
+            }
+        }
+
+        synchronized void debug(String message) {
+            if (!valid || !message.startsWith(PREFIX)) return;
+            String files = message.substring(PREFIX.length());
+            if (files.isEmpty()) { sizes.add(0); return; }
+            String[] names = files.split(", ", -1);
+            for (String name : names) {
+                String source = sources.get(name);
+                if (source == null) { valid = false; return; }
+                compiled.add(source);
+            }
+            sizes.add(names.length);
+        }
+
+        synchronized void save(Msg out) {
+            if (!valid || sizes.isEmpty()) return;
+            out.put("rounds", Integer.toString(sizes.size()));
+            for (int size : sizes) out.put("round-size", Integer.toString(size));
+            for (String path : compiled) out.put("compiled", path);
+        }
+    }
+
+    static KotlinLogger logger(Log log) { return logger(log, null); }
+    private static KotlinLogger logger(Log log, Fanout fanout) {
         return new KotlinLogger() {
-            public boolean isDebugEnabled() { return false; }
+            public boolean isDebugEnabled() { return fanout != null; }
             public void error(String m, Throwable t) { log.line("e", t == null ? m : m + "\n" + t); }
             public void warn(String m) { log.line("w", m); }
             public void warn(String m, Throwable t) { log.line("w", m); }
-            public void info(String m) { } public void debug(String m) { } public void lifecycle(String m) { }
+            public void info(String m) { } public void lifecycle(String m) { }
+            public void debug(String m) { if (fanout != null) fanout.debug(m); }
         };
     }
     // Closing a session clears Kotlin's JDK and jar indexes. Keep at most
@@ -103,10 +146,12 @@ final class Kotlin {
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
         var names = in.m.containsKey("names") ? new Names(in) : null;
         var op = Calls.compile(kt, in, dest, args, names);
+        var fanout = in.on("fanout") && in.m.containsKey("ic") ? new Fanout(in) : null;
         execute(kt, in, session -> {
-            var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
+            var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log, fanout));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
+        if (fanout != null) fanout.save(out);
         if (names != null) {
             boolean merge = in.m.containsKey("ic") && in.one("changes").equals("known");
             if (names.save(Path.of(in.one("names")), merge, new HashSet<>(in.all("source"))))
