@@ -1,0 +1,17 @@
+name: One job of the setup race
+description: Only for bench/ci-setup
+inputs:
+  setup: { description: old or new, required: true }
+  pair: { description: number, required: true }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env: { SETUP: "${{ inputs.setup }}", PAIR: "${{ inputs.pair }}" }
+      run: python3 -Bu harness/engine/tests/ci_setup_race.py begin "$SETUP" "$PAIR" none
+    - if: inputs.setup == 'new'
+      uses: ./harness/actions/engine
+      with: { pin-file: harness/engine/tests/ci_actions.pin, ndk-later: true, sdk-packages: "${{ env.PACKAGES }}" }
+    - shell: bash
+      env: { SETUP: "${{ inputs.setup }}", PAIR: "${{ inputs.pair }}", GH_TOKEN: "${{ github.token }}" }
+      run: python3 -Bu harness/engine/tests/ci_setup_race.py finish "$SETUP" "$PAIR" none
