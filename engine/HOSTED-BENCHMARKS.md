@@ -1267,6 +1267,60 @@ memory sampled every 250 ms.
 | 1 | 2 | base | 225.1 / 203.8 | -9.5% | 108.6 / 107.3 | 116.5 / 96.4 | 730.1 / 631.2 | 9501 / 9330 |
 | 1 | 3 | change | 224.6 / 204.8 | -8.8% | 108.7 / 107.2 | 115.9 / 97.6 | 727.2 / 633.5 | 9225 / 9434 |
 
+### Transparent huge pages in SDK lint
+
+On Linux with `[madvise]` selected in the kernel's transparent huge page
+policy, Tandoor asks the SDK lint JVM for huge pages when it can run at
+least three reports together. Explicit page settings take precedence.
+A missing policy, two threads, an 8 GiB machine or a single report keeps
+the previous command. With the kernel interface hidden, Temurin 21
+warned and disabled the option in a standalone startup test. Tandoor
+avoids requesting it in that case.
+
+The [screen](https://github.com/aglose/tandoor/actions/runs/52988545836/job/164065032109)
+replayed the 17 reports of HomeSafe `5c903fa` under each setting twice
+in opposite orders. All 62 report, text, status and baseline files were
+identical. The two controls took 149.54 / 150.44 s and huge pages took
+137.34 / 135.49 s. Reducing the maximum inlining depth to six took
+146.87 / 153.44 s, later C1 compilation 150.52 / 148.98 s and forced
+inlining of hash map reads 148.75 / 147.83 s. Only huge pages went on
+to full builds. To replay just that comparison use `suite=lint-tune`
+with `plans=["pages"]`.
+
+The [full comparison](https://github.com/aglose/tandoor/commit/c4ba1f3)
+used the clean race's downloads-only setup and Gradle settings on two
+four-CPU Ubuntu runners with Temurin 21 and SDK command-line tools 24.0.
+Each round ran Gradle, base `99a8cec` and change `771042a` in that order
+or its reverse. Both engines ran `lint :androidApp --variant debug --once
+--locked --json --offline` with the action cache off. Runner
+[0](https://github.com/aglose/tandoor/actions/runs/53001610336/job/164108957413)
+had a Xeon 6973P-C and
+[1](https://github.com/aglose/tandoor/actions/runs/53001610336/job/164108957915)
+a Xeon Platinum 8573C. All 8,237 files checked on each runner, including
+classes, reports, text, status and derived baselines, matched byte for
+byte, as did the full JSON with warnings. Source baselines and locks
+stayed unchanged. Both engines matched Gradle's 165 findings every time.
+
+CPU is machine-wide busy time, memory the drop in available memory sampled
+every 250 ms. The last column is peak anonymous huge pages in the changed
+lint JVM, sampled once a second. The base had zero throughout.
+
+| Runner | Round | First | Gradle (s) | Base (s) | Change (s) | vs base | CPU (s), base / change | Memory (MiB), Gradle / base / change | Huge pages (MiB) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | Gradle | 310.299 | 182.317 | 173.435 | -4.9% | 639.2 / 611.8 | 12872 / 9500 / 9313 | 4306 |
+| 0 | 2 | change | 306.822 | 180.656 | 173.669 | -3.9% | 633.1 / 611 | 11853 / 9426 / 9369 | 4344 |
+| 0 | 3 | Gradle | 304.619 | 182.865 | 173.965 | -4.9% | 642.1 / 612.3 | 11866 / 9489 / 9373 | 4292 |
+| 1 | 1 | change | 351.173 | 206.211 | 197.599 | -4.2% | 733.2 / 703.2 | 11579 / 9348 / 9476 | 4300 |
+| 1 | 2 | Gradle | 351.544 | 206.447 | 196.422 | -4.9% | 731 / 697.2 | 10545 / 8668 / 9291 | 4358 |
+| 1 | 3 | change | 353.211 | 208.434 | 198.005 | -5.0% | 738.7 / 703.6 | 11617 / 9319 / 9492 | 4326 |
+
+Median wall time fell from 194.5 to 185.2 s. The median paired reduction
+was 4.9% against base and 43.8% against Gradle. Half of Gradle's median
+330.7 s is still 19.8 s away. CPU time fell in every round. Peak memory
+across runners was 9,500 / 9,492 MiB, but on runner 1 the change used
+128 to 623 MiB more in all three rounds. These results cover one app
+and two Intel runners.
+
 ## Lint results from another runner
 
 One hosted job ran HomeSafe's host tests, then `tandoor lint --offline`, and handed over
