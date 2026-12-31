@@ -1,0 +1,735 @@
+{
+ "flogger": {
+  "revision": "dd07963",
+  "converted": 2,
+  "targets": {
+   "//api:api": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//api:api_tests_lib": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//api:checks": {
+    "modules": 1,
+    "files": 1
+   },
+   "//api:stack_getter_common": {
+    "modules": 2,
+    "files": 3
+   },
+   "//api:system_backend": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//api:testing": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//google:flogger": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//grpc:grpc_context": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//log4j2:log4j2_backend": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//slf4j:slf4j_backend": "//api:stack_getter_impl: unsupported rule java_import. Port it manually or map a pinned library with --maven"
+  },
+  "convertedByFirstVersion": []
+ },
+ "copybara": {
+  "revision": "1915ee6",
+  "converted": 67,
+  "targets": {
+   "//java/com/google/copybara:base": {
+    "modules": 48,
+    "files": 277
+   },
+   "//java/com/google/copybara:copybara_main": {
+    "modules": 113,
+    "files": 723
+   },
+   "//java/com/google/copybara:labels": {
+    "modules": 38,
+    "files": 222
+   },
+   "//java/com/google/copybara:moduleset": {
+    "modules": 3,
+    "files": 3
+   },
+   "//java/com/google/copybara:starlark_date_time_module": {
+    "modules": 26,
+    "files": 152
+   },
+   "//java/com/google/copybara/approval:approval": {
+    "modules": 32,
+    "files": 180
+   },
+   "//java/com/google/copybara/archive/util:util": {
+    "modules": 52,
+    "files": 280
+   },
+   "//java/com/google/copybara/buildozer:buildozer": {
+    "modules": 55,
+    "files": 309
+   },
+   "//java/com/google/copybara/buildozer/testing:testing": "//java/com/google/copybara/buildozer/testing:testing: unsupported java_library attribute data. Port its behavior manually",
+   "//java/com/google/copybara/config:base": {
+    "modules": 52,
+    "files": 297
+   },
+   "//java/com/google/copybara/config:global_migrations": {
+    "modules": 53,
+    "files": 298
+   },
+   "//java/com/google/copybara/config:parser": {
+    "modules": 56,
+    "files": 303
+   },
+   "//java/com/google/copybara/credentials:credentials": {
+    "modules": 28,
+    "files": 172
+   },
+   "//java/com/google/copybara/doc:generator-lib": {
+    "modules": 37,
+    "files": 227
+   },
+   "//java/com/google/copybara/exception:exception": {
+    "modules": 22,
+    "files": 134
+   },
+   "//java/com/google/copybara/format:format": {
+    "modules": 53,
+    "files": 300
+   },
+   "//java/com/google/copybara/git:creds": {
+    "modules": 41,
+    "files": 248
+   },
+   "//java/com/google/copybara/git:git": {
+    "modules": 79,
+    "files": 562
+   },
+   "//java/com/google/copybara/git/github:api": {
+    "modules": 46,
+    "files": 307
+   },
+   "//java/com/google/copybara/git/github/api/testing:abstract_gitapi_test": "//java/com/google/copybara/git/github/api/testing:abstract_gitapi_test: unsupported java_library attribute data. Port its behavior manually",
+   "//java/com/google/copybara/git/gitlab:git_lab_util": {
+    "modules": 1,
+    "files": 1
+   },
+   "//java/com/google/copybara/git/gitlab/api/entities:entities": {
+    "modules": 6,
+    "files": 14
+   },
+   "//java/com/google/copybara/go:go": {
+    "modules": 62,
+    "files": 341
+   },
+   "//java/com/google/copybara/hg:hg": {
+    "modules": 54,
+    "files": 307
+   },
+   "//java/com/google/copybara/html:html": {
+    "modules": 27,
+    "files": 153
+   },
+   "//java/com/google/copybara/http/auth:auth": {
+    "modules": 31,
+    "files": 176
+   },
+   "//java/com/google/copybara/http/json:json": {
+    "modules": 59,
+    "files": 325
+   },
+   "//java/com/google/copybara/http/testing:testing": {
+    "modules": 4,
+    "files": 1
+   },
+   "//java/com/google/copybara/jcommander:splitters": {
+    "modules": 3,
+    "files": 1
+   },
+   "//java/com/google/copybara/jj:core": {
+    "modules": 35,
+    "files": 219
+   },
+   "//java/com/google/copybara/json:json": {
+    "modules": 4,
+    "files": 1
+   },
+   "//java/com/google/copybara/monitor:monitor": {
+    "modules": 50,
+    "files": 285
+   },
+   "//java/com/google/copybara/onboard:options": {
+    "modules": 50,
+    "files": 293
+   },
+   "//java/com/google/copybara/onboard/ai:options": {
+    "modules": 49,
+    "files": 281
+   },
+   "//java/com/google/copybara/profiler:profiler": {
+    "modules": 23,
+    "files": 143
+   },
+   "//java/com/google/copybara/re2:re2": {
+    "modules": 26,
+    "files": 141
+   },
+   "//java/com/google/copybara/remotefile/extractutil:extractutil": {
+    "modules": 37,
+    "files": 217
+   },
+   "//java/com/google/copybara/rust:rust": {
+    "modules": 82,
+    "files": 577
+   },
+   "//java/com/google/copybara/templatetoken:templatetoken": {
+    "modules": 37,
+    "files": 221
+   },
+   "//java/com/google/copybara/testing/git:git": {
+    "modules": 117,
+    "files": 726
+   },
+   "//java/com/google/copybara/toml:toml": {
+    "modules": 28,
+    "files": 154
+   },
+   "//java/com/google/copybara/transform/debug:debug": {
+    "modules": 52,
+    "files": 288
+   },
+   "//java/com/google/copybara/tsjs/npm:npm": {
+    "modules": 62,
+    "files": 343
+   },
+   "//java/com/google/copybara/util:origin_util": {
+    "modules": 52,
+    "files": 287
+   },
+   "//java/com/google/copybara/util/console:console": {
+    "modules": 22,
+    "files": 137
+   },
+   "//java/com/google/copybara/version:version": {
+    "modules": 49,
+    "files": 286
+   },
+   "//javatests/com/google/copybara:apply_destination_patch_tests_lib": {
+    "modules": 38,
+    "files": 218
+   },
+   "//javatests/com/google/copybara:patchtests": {
+    "modules": 83,
+    "files": 565
+   },
+   "//javatests/com/google/copybara/regenerate:regenerate_cmd_test_lib": {
+    "modules": 118,
+    "files": 725
+   },
+   "//third_party:autocommon": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:error_prone": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:google_code_gson": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:google_http_client_test": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:guava_base": {
+    "modules": 2,
+    "files": 0
+   },
+   "//third_party:hg_testing": {
+    "modules": 117,
+    "files": 725
+   },
+   "//third_party:jimfs": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:jsr305": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:mockito": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:re2j": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:starlark": {
+    "modules": 21,
+    "files": 121
+   },
+   "//third_party:testparameterinjector": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party:truth": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/bazel/main/java/com/google/copybara/shell:shell": {
+    "modules": 1,
+    "files": 17
+   },
+   "//third_party/bazel/main/java/net/starlark/java/annot:annot": {
+    "modules": 4,
+    "files": 7
+   },
+   "//third_party/bazel/main/java/net/starlark/java/annot/processor:processor_lib": {
+    "modules": 5,
+    "files": 8
+   },
+   "//third_party/bazel/main/java/net/starlark/java/eval:print_handler": {
+    "modules": 5,
+    "files": 2
+   },
+   "//third_party/bazel/main/java/net/starlark/java/lib/json:json": {
+    "modules": 20,
+    "files": 121
+   },
+   "//third_party/bazel/main/java/net/starlark/java/syntax:location": {
+    "modules": 4,
+    "files": 1
+   },
+   "//third_party/bazel/main/java/net/starlark/java/syntax:syntax_error": {
+    "modules": 5,
+    "files": 2
+   }
+  },
+  "convertedByFirstVersion": [
+   "//java/com/google/copybara/git/gitlab:git_lab_util"
+  ]
+ },
+ "buildfarm": {
+  "revision": "445bfb7",
+  "converted": 4,
+  "targets": {
+   "//src/main/java/build/buildfarm/ac:ac": "//src/main/java/build/buildfarm/ac:ac: external dependency @remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto needs --maven @remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/backplane:backplane": "//src/main/java/build/buildfarm/backplane:backplane: external dependency @googleapis//google/longrunning:longrunning_java_proto needs --maven @googleapis//google/longrunning:longrunning_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/cas:cas": "//src/main/java/build/buildfarm/cas:cas: external dependency @googleapis//google/bytestream:bytestream_java_grpc needs --maven @googleapis//google/bytestream:bytestream_java_grpc=group:name:version",
+   "//src/main/java/build/buildfarm/common:BuildfarmExecutors": "//src/main/java/build/buildfarm/common:BuildfarmExecutors: external dependency @googleapis//google/longrunning:longrunning_java_proto needs --maven @googleapis//google/longrunning:longrunning_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/common:common": "//src/main/java/build/buildfarm/common:common: external dependency @googleapis//google/longrunning:longrunning_java_proto needs --maven @googleapis//google/longrunning:longrunning_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/common/base:base": {
+    "modules": 1,
+    "files": 1
+   },
+   "//src/main/java/build/buildfarm/common/blake3:blake3": "//src/main/java/build/buildfarm/common/blake3:blake3: //src/main/native:libblake3_jni.dylib is not a local source file. Generated files and foreign cells require a manual port",
+   "//src/main/java/build/buildfarm/common/config:config": "//src/main/java/build/buildfarm/common/config:config: external dependency @googleapis//google/longrunning:longrunning_java_proto needs --maven @googleapis//google/longrunning:longrunning_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/common/grpc:grpc": "//src/main/java/build/buildfarm/common/grpc:grpc: external dependency @googleapis//google/bytestream:bytestream_java_grpc needs --maven @googleapis//google/bytestream:bytestream_java_grpc=group:name:version",
+   "//src/main/java/build/buildfarm/common/redis:redis": "//src/main/java/build/buildfarm/common/redis:redis: external dependency @protobuf//java/core:core needs --maven @protobuf//java/core:core=group:name:version",
+   "//src/main/java/build/buildfarm/common/resources:resources": "//src/main/java/build/buildfarm/common/resources:resources: unsupported plugins entry //src/main/java/build/buildfarm/common/resources:lombok. Port it manually",
+   "//src/main/java/build/buildfarm/common/s3:S3Bucket": "//src/main/protobuf/build/buildfarm/v1test:buildfarm_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/build/buildfarm/common/services:services": "//src/main/java/build/buildfarm/common/services:services: external dependency @googleapis//google/bytestream:bytestream_java_grpc needs --maven @googleapis//google/bytestream:bytestream_java_grpc=group:name:version",
+   "//src/main/java/build/buildfarm/fs/ac:ac": "//src/main/java/build/buildfarm/fs/ac:ac: external dependency @remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto needs --maven @remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/instance:instance": "//src/main/java/build/buildfarm/instance:instance: external dependency @googleapis//google/longrunning:longrunning_java_proto needs --maven @googleapis//google/longrunning:longrunning_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/instance/server:server": "//src/main/java/build/buildfarm/instance/server:server: external dependency @googleapis//google/longrunning:longrunning_java_proto needs --maven @googleapis//google/longrunning:longrunning_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/instance/stub:stub": "//src/main/java/build/buildfarm/instance/stub:stub: external dependency @googleapis//google/bytestream:bytestream_java_grpc needs --maven @googleapis//google/bytestream:bytestream_java_grpc=group:name:version",
+   "//src/main/java/build/buildfarm/metrics:metrics": "//src/main/java/build/buildfarm/metrics:metrics: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/metrics/log:log": "//src/main/java/build/buildfarm/metrics/log:log: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/metrics/prometheus:prometheus": {
+    "modules": 2,
+    "files": 1
+   },
+   "//src/main/java/build/buildfarm/proxy/http:http": "//src/main/java/build/buildfarm/proxy/http:http: external dependency @googleapis//google/bytestream:bytestream_java_grpc needs --maven @googleapis//google/bytestream:bytestream_java_grpc=group:name:version",
+   "//src/main/java/build/buildfarm/server:server": "//src/main/java/build/buildfarm/server:server: external dependency @io_grpc_grpc_proto//:health_java_proto needs --maven @io_grpc_grpc_proto//:health_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/server/services:services": "//src/main/java/build/buildfarm/server/services:services: external dependency @googleapis//google/bytestream:bytestream_java_proto needs --maven @googleapis//google/bytestream:bytestream_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/shard:shard": "//src/main/java/build/buildfarm/shard:shard: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/shard/ac:ac": "//src/main/java/build/buildfarm/shard/ac:ac: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/shard/backplane:backplane": "//src/main/java/build/buildfarm/shard/backplane:backplane: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/shard/instance:instance": "//src/main/java/build/buildfarm/shard/instance:instance: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/stub/ac:ac": "//src/main/java/build/buildfarm/stub/ac:ac: external dependency @remoteapis//build/bazel/remote/execution/v2:remote_execution_java_grpc needs --maven @remoteapis//build/bazel/remote/execution/v2:remote_execution_java_grpc=group:name:version",
+   "//src/main/java/build/buildfarm/tools:worker-profiler-printer": "//src/main/protobuf/build/buildfarm/v1test:buildfarm_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/build/buildfarm/worker:worker": "//src/main/java/build/buildfarm/worker:worker: external dependency @bazel//src/main/protobuf:execution_statistics_java_proto needs --maven @bazel//src/main/protobuf:execution_statistics_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/worker/cgroup:cgroup": "//src/main/java/build/buildfarm/worker:worker: external dependency @bazel//src/main/protobuf:execution_statistics_java_proto needs --maven @bazel//src/main/protobuf:execution_statistics_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/worker/persistent:persistent": "//src/main/protobuf/persistent:worker_protocol_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/build/buildfarm/worker/resources:resources": "//src/main/protobuf/build/buildfarm/v1test:buildfarm_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/build/buildfarm/worker/shard:shard": "//src/main/java/build/buildfarm/worker/shard:shard: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/main/java/build/buildfarm/worker/util:util": "//src/main/protobuf/persistent:worker_protocol_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/persistent/bazel:bazel-persistent-workers": "//src/main/protobuf/persistent:worker_protocol_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/persistent/common:persistent-common": "//src/main/protobuf/persistent:worker_protocol_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/main/java/persistent/common/util:util": {
+    "modules": 1,
+    "files": 1
+   },
+   "//src/main/java/persistent/examples:adder-lib": "//src/main/protobuf/persistent:worker_protocol_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven",
+   "//src/test/java/build/buildfarm:test_runner": {
+    "modules": 1,
+    "files": 4
+   },
+   "//src/test/java/build/buildfarm/common/grpc:grpc": "//src/test/java/build/buildfarm/common/grpc:grpc: external dependency @googleapis//google/bytestream:bytestream_java_grpc needs --maven @googleapis//google/bytestream:bytestream_java_grpc=group:name:version",
+   "//src/test/java/build/buildfarm/worker/util:worker_test_utils": "//src/test/java/build/buildfarm/worker/util:worker_test_utils: external dependency @googleapis//google/rpc:rpc_java_proto needs --maven @googleapis//google/rpc:rpc_java_proto=group:name:version",
+   "//src/test/java/persistent/testutil:testutil": "//src/main/protobuf/persistent:worker_protocol_java_proto: unsupported rule java_proto_library. Port it manually or map a pinned library with --maven"
+  },
+  "convertedByFirstVersion": [
+   "//src/main/java/build/buildfarm/common/base:base",
+   "//src/main/java/persistent/common/util:util"
+  ]
+ },
+ "dagger": {
+  "revision": "5513545",
+  "converted": 23,
+  "targets": {
+   "//dagger-compiler:binding": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:javac": "//dagger-compiler/main/java/dagger/internal/codegen/javac:javac: unsupported java_library attribute add_exports. Port its behavior manually",
+   "//dagger-compiler:model": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:processor": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:validation": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:xprocessing": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:xprocessing-testing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing-jar: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//dagger-compiler/main/java/dagger/internal/codegen:package_info": {
+    "modules": 2,
+    "files": 1
+   },
+   "//dagger-compiler/main/java/dagger/internal/codegen:processor": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/base:base": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/base:shared": {
+    "modules": 1,
+    "files": 1
+   },
+   "//dagger-compiler/main/java/dagger/internal/codegen/binding:binding": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/bindinggraphvalidation:bindinggraphvalidation": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/compileroption:compileroption": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/componentgenerator:componentgenerator": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/javac:javac": "//dagger-compiler/main/java/dagger/internal/codegen/javac:javac: unsupported java_library attribute add_exports. Port its behavior manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/model:model": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/processingstep:processingstep": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/validation:validation": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/writing:writing": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:nullability": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xpoet": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing-jar: unsupported rule java_import. Port it manually or map a pinned library with --maven",
+   "//dagger-producers/main/java/dagger/producers:producers": {
+    "modules": 4,
+    "files": 102
+   },
+   "//dagger-runtime/main/java/dagger:core": {
+    "modules": 1,
+    "files": 62
+   },
+   "//dagger-spi:dagger-spi": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-spi/main/java/dagger/internal/codegen/extension:extension": {
+    "modules": 2,
+    "files": 5
+   },
+   "//dagger-spi/main/java/dagger/model:model": {
+    "modules": 11,
+    "files": 76
+   },
+   "//dagger-spi/main/java/dagger/spi:spi": {
+    "modules": 12,
+    "files": 79
+   },
+   "//dagger-spi/main/java/dagger/spi/model:model": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//third_party/java/androidx/annotation:annotation": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/androidx/fragment:fragment": "bazel cquery failed (exit status: 1): INFO:",
+   "//third_party/java/androidx/navigation:navigation": "bazel cquery failed (exit status: 1): INFO:",
+   "//third_party/java/auto:factory": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/auto:service": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/auto:value": {
+    "modules": 2,
+    "files": 0
+   },
+   "//third_party/java/compile_testing:compile_testing": {
+    "modules": 6,
+    "files": 0
+   },
+   "//third_party/java/dagger:compiler": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//third_party/java/dagger:dagger": {
+    "modules": 2,
+    "files": 62
+   },
+   "//third_party/java/dagger:producers": {
+    "modules": 6,
+    "files": 102
+   },
+   "//third_party/java/error_prone:annotations": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/google_java_format:google_java_format": {
+    "modules": 2,
+    "files": 0
+   },
+   "//third_party/java/guava:guava": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/guava:testlib": {
+    "modules": 2,
+    "files": 0
+   },
+   "//third_party/java/incap:incap": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/junit:junit": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/mockito:mockito": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/java/robolectric:robolectric": "bazel cquery failed (exit status: 1): INFO:",
+   "//third_party/java/truth:truth": {
+    "modules": 1,
+    "files": 0
+   },
+   "//third_party/kotlin/kotlinpoet:kotlinpoet": {
+    "modules": 1,
+    "files": 0
+   }
+  },
+  "convertedByFirstVersion": []
+ },
+ "buck2": {
+  "revision": "prelude of release 2026-12-25",
+  "converted": 51,
+  "targets": {
+   "//toolchains/android/src/com/facebook/buck/android:helpers": "//toolchains/android/src/com/facebook/buck/installer/proto:installer-model: //toolchains/android/src/com/facebook/buck/installer/proto:installer-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/android:utils_api": {
+    "modules": 18,
+    "files": 48
+   },
+   "//toolchains/android/src/com/facebook/buck/android/aapt:mini_aapt": {
+    "modules": 21,
+    "files": 47
+   },
+   "//toolchains/android/src/com/facebook/buck/android/aapt:resource_source_map": {
+    "modules": 23,
+    "files": 49
+   },
+   "//toolchains/android/src/com/facebook/buck/android/aar:aar_builder": {
+    "modules": 27,
+    "files": 95
+   },
+   "//toolchains/android/src/com/facebook/buck/android/apk:apk": {
+    "modules": 26,
+    "files": 95
+   },
+   "//toolchains/android/src/com/facebook/buck/android/apkmodule:apkmodule": {
+    "modules": 21,
+    "files": 60
+   },
+   "//toolchains/android/src/com/facebook/buck/android/apkmodule:module-only": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/android/build_config:executable": {
+    "modules": 4,
+    "files": 4
+   },
+   "//toolchains/android/src/com/facebook/buck/android/bundle:bundle": {
+    "modules": 30,
+    "files": 100
+   },
+   "//toolchains/android/src/com/facebook/buck/android/dex:canary": {
+    "modules": 2,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/android/dex:dex": "//toolchains/android/third-party:d8: unsupported rule prebuilt_jar. Port it manually or map a pinned library with --maven",
+   "//toolchains/android/src/com/facebook/buck/android/dex:l8_executable_main": "//toolchains/android/third-party:d8: unsupported rule prebuilt_jar. Port it manually or map a pinned library with --maven",
+   "//toolchains/android/src/com/facebook/buck/android/dex:secondary_dex_compression_executable_main": "//toolchains/android/third-party:d8: unsupported rule prebuilt_jar. Port it manually or map a pinned library with --maven",
+   "//toolchains/android/src/com/facebook/buck/android/dex/desugarclasspath:desugar_classpath_view_executable_main": {
+    "modules": 17,
+    "files": 33
+   },
+   "//toolchains/android/src/com/facebook/buck/android/proguard:translator": {
+    "modules": 2,
+    "files": 2
+   },
+   "//toolchains/android/src/com/facebook/buck/android/resources:merge_android_resources": {
+    "modules": 29,
+    "files": 91
+   },
+   "//toolchains/android/src/com/facebook/buck/android/resources:resources": {
+    "modules": 24,
+    "files": 96
+   },
+   "//toolchains/android/src/com/facebook/buck/android/resources/strings:strings": {
+    "modules": 25,
+    "files": 90
+   },
+   "//toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model": "//toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model: //toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/cd/resources/proto:kotlincd-model": "//toolchains/android/src/com/facebook/buck/cd/resources/proto:kotlincd-model: //toolchains/android/src/com/facebook/buck/cd/resources/proto:kotlincd-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/core/build/execution/context:context": {
+    "modules": 17,
+    "files": 41
+   },
+   "//toolchains/android/src/com/facebook/buck/core/util/graph:graph": {
+    "modules": 12,
+    "files": 31
+   },
+   "//toolchains/android/src/com/facebook/buck/core/util/log/appendablelogrecord:appendablelogrecord": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/installer:installer_server": "//toolchains/android/src/com/facebook/buck/installer/proto:installer-model: //toolchains/android/src/com/facebook/buck/installer/proto:installer-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/installer/android:installer_android_lib": "//toolchains/android/src/com/facebook/buck/installer/proto:installer-model: //toolchains/android/src/com/facebook/buck/installer/proto:installer-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/installer/proto:installer-model": "//toolchains/android/src/com/facebook/buck/installer/proto:installer-model: //toolchains/android/src/com/facebook/buck/installer/proto:installer-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/io/filesystem:filesystem": {
+    "modules": 16,
+    "files": 40
+   },
+   "//toolchains/android/src/com/facebook/buck/io/pathformat:pathformat": {
+    "modules": 2,
+    "files": 7
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/cd:cd": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/cd/command/java:command": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/cd/command/kotlin:language-version": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/cd/serialization:serialization": "//toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model: //toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/jvm/cd/serialization/java:java": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/cd/workertool:workertool": {
+    "modules": 23,
+    "files": 50
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/core:core": "//toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model: //toolchains/android/src/com/facebook/buck/cd/resources/proto:cd-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/jvm/java:javac-internals": {
+    "modules": 2,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/java:steps": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/java/abi:abi": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/java/abi/kotlin:kotlin": {
+    "modules": 3,
+    "files": 2
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/java/abi/source/api:api": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/java/fatjar:fat-jar-main": {
+    "modules": 2,
+    "files": 2
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/java/javax:javax": {
+    "modules": 2,
+    "files": 2
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/java/plugin/adapter:adapter": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/java/runner:runner": {
+    "modules": 2,
+    "files": 2
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/java/stepsbuilder/javacd/main:grpc_worker_lib": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/java/version/utils:utils": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/buildtools:buildtools": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics:analytics": {
+    "modules": 3,
+    "files": 13
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics/logger/model:model": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/workertool:command_lib": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/workertool:main_lib": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/common:common": {
+    "modules": 1,
+    "files": 6
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/common/stub:stub": {
+    "modules": 2,
+    "files": 17
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/k2-jvm-abi-gen:k2-jvm-abi-gen-lib": "//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/k2-jvm-abi-gen:compose-applier-inference-jar: unsupported rule prebuilt_jar. Port it manually or map a pinned library with --maven",
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/stubsgen:stubsgen-cli-lib": {
+    "modules": 5,
+    "files": 55
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/usedclasses:usedclasses": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/kotlinc/incremental:incremental": {
+    "modules": 4,
+    "files": 13
+   },
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/ksp/runner:runner": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/jvm/kotlin/util:util": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/step/isolatedsteps:isolatedsteps": {
+    "modules": 19,
+    "files": 46
+   },
+   "//toolchains/android/src/com/facebook/buck/step/isolatedsteps/java:java": "//toolchains/android/src/com/facebook/buck/jvm/java/lang/model:model: unsupported javac flag --add-exports. Port its behavior manually",
+   "//toolchains/android/src/com/facebook/buck/test/selectors:selectors": {
+    "modules": 1,
+    "files": 6
+   },
+   "//toolchains/android/src/com/facebook/buck/testrunner:base": {
+    "modules": 4,
+    "files": 13
+   },
+   "//toolchains/android/src/com/facebook/buck/testrunner:instrumentation_for_clout": "//toolchains/android/src/com/facebook/buck/installer/proto:installer-model: //toolchains/android/src/com/facebook/buck/installer/proto:installer-model.src.zip is not a local source file. Generated files and foreign cells require a manual port",
+   "//toolchains/android/src/com/facebook/buck/testrunner:per_test_coverage_base": {
+    "modules": 1,
+    "files": 3
+   },
+   "//toolchains/android/src/com/facebook/buck/testrunner:timeout": {
+    "modules": 2,
+    "files": 4
+   },
+   "//toolchains/android/src/com/facebook/buck/util:throwing_print_writer": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/util/environment:environment": {
+    "modules": 13,
+    "files": 30
+   },
+   "//toolchains/android/src/com/facebook/buck/util/escaper:bash": {
+    "modules": 4,
+    "files": 3
+   },
+   "//toolchains/android/src/com/facebook/buck/util/escaper:utils": {
+    "modules": 3,
+    "files": 2
+   },
+   "//toolchains/android/src/com/facebook/buck/util/io:io": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/util/json:string_list_maps": {
+    "modules": 1,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/util/perf:perf": {
+    "modules": 13,
+    "files": 30
+   },
+   "//toolchains/android/src/com/facebook/buck/util/unarchive:unarchive": {
+    "modules": 18,
+    "files": 43
+   },
+   "//toolchains/android/src/com/facebook/buck/util/xml:xml": {
+    "modules": 2,
+    "files": 1
+   },
+   "//toolchains/android/src/com/facebook/buck/util/zip:zip": {
+    "modules": 23,
+    "files": 84
+   },
+   "//toolchains/android/src/com/facebook/buck/util/zip/collect:collect": {
+    "modules": 24,
+    "files": 91
+   }
+  },
+  "convertedByFirstVersion": []
+ }
+}

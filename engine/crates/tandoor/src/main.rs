@@ -47,6 +47,7 @@ mod verify;
 mod shape;
 mod solve;
 mod sqldelight;
+mod starlark;
 mod steps;
 mod style;
 mod test;
@@ -124,6 +125,13 @@ tandoor edit MODULE [--dry-run] [--expect HASH] OPERATIONS
       change a build file by operations, a JSON list such as [{\"op\":\"add\",\"path\":\"dependencies.implementation\",\"value\":\":libs.junit\"}].
       Nothing is written if the result has an error
 tandoor fmt [--check] FILE...  bring build files into the usual form
+tandoor import (--bazel | --buck2) //package:target (--output NEW_DIR | --dry-run) [--json]
+      copy one configured JVM or Android target and its local dependencies to a standalone project.
+      --test-target //package:test adds host tests. Libraries from Maven are found in the graph and pinned. Repeat
+      --maven LABEL=group:name:version for others, and --query-arg=FLAG for flags of the original tool's queries.
+      --repository URL adds a Maven repository, which is asked first.
+      --kotlin VERSION selects the compiler (default 2.3.0), --java N the lowest Java level. Android requires --compile-sdk N.
+      The query runs your workspace's rules. Compare the result with the original build before switching CI.
 tandoor import [--android-only] [--variant NAME] [--accept-gaps]
       move a Gradle project over: run its Gradle once, write the build files that are not there yet and tandoor.lock, and
       compare everything with what Gradle does. Changes nothing of Gradle's. Fails when Tandoor would build something else;
@@ -233,6 +241,9 @@ fn build_test_options(args: &[String]) -> Result<(&str, How, test::Want), String
 }
 
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    if a.first().is_some_and(|x| x == "import") && a.iter().any(|x| matches!(x.as_str(), "--bazel" | "--buck2")) {
+        return starlark::run(&a[1..], out);
+    }
     if a.first().is_some_and(|x| x == "key") { return build_key::run(&root()?, &a[1..], out); }
     if a.first().is_some_and(|x| x == "build-test") {
         let (module, how, want) = build_test_options(&a[1..])?;
