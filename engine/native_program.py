@@ -12,12 +12,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from zipfile import ZipFile
 
 WORKER = Path(__file__).resolve().parent / "worker"
 SOURCES = [WORKER / "native/tandoor/Native.java", *(WORKER / f"src/tandoor/{n}.java" for n in
-           ("ClassFiles", "D8Tool", "Dex", "R8Tool", "Shrink", "Tools", "Transform", "Worker",
-            "Kotlin", "Names", "Javac", "BundleSign", "Calls23", "Calls24"))]
+           ("ClassFiles", "D8Tool", "Dex", "Tools", "Transform", "Worker"))]
 
 
 def sha256(path):
@@ -46,7 +44,7 @@ def jars(project, tool):
 
 def key(project):
     lines = [*map(sha256, [__file__, *SOURCES]),
-             *(f"{tool} {n} {d}" for tool in ("d8", "worker") for n, _, d in jars(project, tool))]
+             *(f"d8 {n} {d}" for n, _, d in jars(project, "d8"))]
     return hashlib.sha256("".join(f"{x}\n" for x in lines).encode()).hexdigest()
 
 
@@ -66,19 +64,40 @@ def on_disk(project, tool):
     return paths
 
 
+def image_sources(folder):
+    """Specialize temporary copies only. JVM stack traces include worker method names and line numbers."""
+    folder.mkdir()
+    for source in SOURCES:
+        if source.name == "Worker.java":
+            # The rest of the worker needs Kotlin and is unreachable in the image.
+            start, end = "Map<String, Step> steps = Map.ofEntries(", "var pool = Executors.newCachedThreadPool("
+            body = "Map<String, Step> steps = Native.steps();"
+        elif source.name == "Tools.java":
+            # Native Image cannot open the builder jar in a new class loader.
+            start, end = "var l = loader(jars);", "    }\n    /** The tool sees its own loader"
+            body = "return type.cast(Native.make(cls));"
+        else:
+            yield source
+            continue
+        text = source.read_text()
+        if text.count(start) != 1 or text.count(end) != 1 or text.index(start) >= text.index(end):
+            raise ValueError(f"review the native binding for {source.name}")
+        copy = folder / source.name
+        copy.write_text(text[:text.index(start)] + body + "\n" + text[text.index(end):])
+        yield copy
+
+
 def compile_classes(project, to):
-    d8, api = on_disk(project, "d8"), on_disk(project, "worker")
-    builders = any("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class"
-                   in ZipFile(j).namelist() for j in api)
-    calls = SOURCES[-1 if builders else -2]
+    d8 = on_disk(project, "d8")
+    sources = list(image_sources(to.parent / "binding"))
     subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/javac", "--release", "17", "-nowarn", "-proc:none", "-d", to,
-                    "-cp", os.pathsep.join(map(str, [*d8, *api])), *SOURCES[:-2], calls], check=True)
+                    "-cp", os.pathsep.join(map(str, d8)), *sources], check=True)
     return os.pathsep.join(map(str, [to, *d8]))
 
 
 def manifest(project, folder, **details):
     data = dict(key=key(project), program=sha256(folder / "d8"), target="linux-x86-64-v3",
-                jars={t: list(jars(project, t)) for t in ("d8", "worker")}, lock=sha256(project / "tandoor.lock"), **details)
+                jars=list(jars(project, "d8")), lock=sha256(project / "tandoor.lock"), **details)
     path = folder / "manifest.json"
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     return sha256(path)

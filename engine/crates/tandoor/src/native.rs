@@ -11,18 +11,14 @@ fn key(lock: &Lock) -> Option<String> {
         include_str!("../../../worker/native/tandoor/Native.java"),
         $(include_str!(concat!("../../../worker/src/tandoor/", $name, ".java"))),*
     ] } }
-    let sources = java!("ClassFiles", "D8Tool", "Dex", "R8Tool", "Shrink", "Tools", "Transform", "Worker",
-        "Kotlin", "Names", "Javac", "BundleSign", "Calls23", "Calls24");
+    let sources = java!("ClassFiles", "D8Tool", "Dex", "Tools", "Transform", "Worker");
     let mut lines = sources.map(|s| sha256(s.as_bytes())).to_vec();
-    for tool in ["d8", "worker"] {
-        let start = lines.len();
-        for name in lock.parts(tool) {
-            for jar in lock.libraries.get(name)? {
-                lines.push(format!("{tool} {name} {}", jar.sum));
-            }
+    for name in lock.parts("d8") {
+        for jar in lock.libraries.get(name)? {
+            lines.push(format!("d8 {name} {}", jar.sum));
         }
-        if lines.len() == start { return None; }
     }
+    if lines.len() == sources.len() { return None; }
     Some(sha256(format!("{}\n", lines.join("\n")).as_bytes()))
 }
 
