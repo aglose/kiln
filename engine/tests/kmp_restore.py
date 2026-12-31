@@ -11,14 +11,15 @@ from tempfile import TemporaryDirectory
 from kmp import TANDOOR, tandoor, write
 
 
-def check(root, target):
+def check(root, target, *, default_builder=False):
     tag = os.urandom(6).hex()
     # An unused public addition in :leaf changes the classpath snapshot, so
     # the second restore requires lookup-based reuse in an Android debug build.
     lookup = target == "android"
     config = 'android { namespace "sample.lib", compileSdk 36, minSdk 28 }' if lookup else 'jvm { java 21 }'
-    # Use the builder that supports Kotlin 2.5 metadata (see d8_metadata.py).
-    tools = 'kotlin "2.5.0"' + (', androidBuilder "9.5.3"' if lookup else '')
+    # Test both the compatible builder and the default, which warns per
+    # Kotlin class. The leaf's dex work is skipped on the final edit.
+    tools = 'kotlin "2.5.0"' + (', androidBuilder "9.5.3"' if lookup and not default_builder else '')
     write(root, "tandoor.xdl", f'project {{ name "restore", tools {{ {tools} }} }}')
     write(root, "lib/tandoor.xdl", f'kmpLibrary {{ {config}, commonMain {{ implementation [:projects.leaf] }} }}')
     write(root, "leaf/tandoor.xdl", f'kmpLibrary {{ {config.replace("sample.lib", "sample.leaf")} }}')
@@ -113,10 +114,16 @@ def check(root, target):
 if __name__ == "__main__":
     for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(key, None)
-    for name in sys.argv[1:] or ("jvm", "android"):
+    for name in sys.argv[1:] or ("jvm", "android", "android-default", "dex"):
         with TemporaryDirectory() as folder:
             project = Path(folder).resolve()
             try:
-                check(project, name)
+                if name == "dex":
+                    from d8_metadata import edits
+                    edits(project)
+                elif name == "android-default":
+                    check(project, "android", default_builder=True)
+                else:
+                    check(project, name)
             finally:
                 subprocess.run([TANDOOR, "stop"], cwd=project, check=True)
