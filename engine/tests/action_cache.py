@@ -264,13 +264,18 @@ def check_edits(work, base, source):
 def check_callers(work, base, source):
     """A new folder with an edit in :core: Kotlin above it comes from the cache only if no name it looked up changed."""
     m = Machine(work / "callers", base)
-    m.build(m.copy(source, "main"))
+    source = m.copy(source, "main")
     core = "core/src/main/kotlin/Core.kt"
+    ui = "ui/src/main/kotlin/Ui.kt"
+    write(source, core, (source / core).read_text() + "const val VALUE = 11\n")
+    write(source, ui, (source / ui).read_text().replace("R.string.title", "R.string.title + sample.core.VALUE"))
+    m.build(source)
     above = {":ui kotlin", ":app kotlin"}
     edits = {
         "private": (lambda t: t + "private fun hidden(x: Int) = x * 31\n", above),
         "public": (lambda t: t + "fun added() = 3\n", above),
         "body": (lambda t: t.replace("= 7", "= 8"), above),
+        "constant": (lambda t: t.replace("VALUE = 11", "VALUE = 12"), {":app kotlin"}),
         "inline": (lambda t: t.replace("f() + f()", "f() * f()"), {":app kotlin"}),
         "type": (lambda t: t.replace("fun number() = 7", "@JvmOverloads fun number(x: Int = 1) = 7 + x"), {":app kotlin"}),
         # The class that :ui uses gets a supertype, which may bring members.
@@ -288,10 +293,13 @@ def check_callers(work, base, source):
         for r in (root, clean):
             write(r, core, edit((r / core).read_text()))
         report, apk = job.build(root)
-        _, plain = job.build(clean, TANDOOR_CACHE="off")
+        reference, plain = job.build(clean, TANDOOR_CACHE="off")
+        diagnostics = [w["message"].replace(str(root), str(clean)) for w in report["warnings"]
+                       if not w["message"].startswith("removed a damaged action cache entry")]
+        assert sorted(diagnostics) == sorted(w["message"] for w in reference["warnings"]), name
         got = restored(report) & above
         assert apk == plain and not differ(root, clean), (name, differ(root, clean))
-        assert got <= expected if name in ("inline", "type", "supertype") else got == expected, (name, got, report["steps"])
+        assert got <= expected if name in ("constant", "inline", "type", "supertype") else got == expected, (name, got, report["steps"])
         assert ":ui kotlin" in got or ":ui kotlin" not in expected, (name, got)
         # The record of the restored compile is a good start for the next build.
         assert not {s["step"] for s in job.build(root)[0]["steps"]}
@@ -301,8 +309,14 @@ def check_callers(work, base, source):
             if b"\nsnapshot " in f.read_bytes()[:200]:
                 f.write_bytes(b"x")
 
+    def missing(store):
+        for f in (store / "actions/ac").glob("*/*"):
+            if b"\nlatest " in f.read_bytes()[:200]:
+                f.unlink()
+
     for name in edits:
         check(name)
+    check("private", missing, reused=set())
     check("private", damaged, reused=set())
 
 
@@ -742,6 +756,7 @@ def check_release(work, base, _):
     only_actions()
     first, report, apk = fresh("first")
     assert not restored(report), report["steps"]
+    assert not HINTS.keys() & m.run(work, "cache", "status")["kinds"].keys()
     # The number of threads is no part of a key, because it must not change a result.
     plain, _, expected = fresh("plain", TANDOOR_CACHE="off", TANDOOR_THREADS="1")
     assert apk == expected
@@ -762,6 +777,7 @@ def check_release(work, base, _):
         ("app/src/main/kotlin/Main.kt", '"one"', '"two"', {":app kotlin", ":app shrink"}, True),
         ("app/rules.pro", "sample.app.Kept", "sample.app.Gone", {":app shrink"}, True),
         ("app/src/main/baseline-prof.txt", "HSPL", "PL", {":app profile rules", ":app shrink", ":app profile"}, False),
+        ("ui/src/main/kotlin/Ui.kt", "class Ui", "fun unused() = 1\nclass Ui", {":ui kotlin", ":app kotlin"}, False),
         ("ui/src/main/res/values/strings.xml", ">Title", ">Other", {":ui resources", ":app link", ":app shrink"}, True),
     ]
 

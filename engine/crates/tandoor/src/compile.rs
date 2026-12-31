@@ -1066,8 +1066,7 @@ impl Engine {
         if old.is_none() && reports { remove(&at.join("compose"))?; }
         let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &kept)? } else { None };
         if let (None, Some(latest)) = (&hit, &latest) {
-            let same = self.latest(&step, latest, &r.saw, || self.kotlin_tools());
-            hit = self.recall(&step, same.as_ref(), &at, &kept)?;
+            hit = self.recall_latest(&step, latest, &r.saw, &src, &at, &kept)?;
         }
         // A result names no folder that stayed empty.
         if hit.is_some() {
@@ -1194,7 +1193,11 @@ impl Engine {
             let named: Vec<PathBuf> = active_plugins(m).flat_map(|p| &p.options).flat_map(|o| named_files(o).0).collect();
             self.keep(&step, Some(action), &at, &kept, version.as_ref(),
                 src.iter().chain(&c.jars).chain(&named).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
-            if let Some(latest) = &latest { self.keep_latest(&step, latest, action, &r.saw); }
+        }
+        if !cached && !restored && !seeded {
+            if let (Some(base), Some(action)) = (&latest, &action) {
+                self.keep_latest(&step, base, action, &r.saw);
+            }
         }
         if old.is_none() && !restored && !cached && !seeded && incremental && at.join("ic").is_dir() {
             if let Some(sk) = &seed_key {
@@ -1214,7 +1217,7 @@ impl Engine {
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
     /// Then the same without what the other modules look like, and last only the compiler and its options.
-    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, Option<crate::cache::Action>, String)> {
+    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, Option<crate::cache::Key>, String)> {
         // A third-party plugin may write and read what it likes, unless its declaration says where it writes.
         let mut custom = vec![];
         for p in active_plugins(m) {
@@ -1244,27 +1247,34 @@ impl Engine {
             k.add(part, l);
         }
         let config = k.clone().done().key;
-        // A third-party plugin may look at more of the other modules than the names that Kotlin records.
-        let latest = if r.saw.is_empty() || active_plugins(m).next().is_some() { None }
-            else { self.sources_and_libraries(k.clone().of_kind("latest"), c, src, r, |_| String::new()) };
-        Ok((self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()), latest, config))
+        // Keep every input, including module order, in the prefix. A hint supplies
+        // only the old snapshot names, never the key of a different compilation.
+        let Some(base) = self.sources_and_libraries(k, c, src, r, |_| String::new()) else { return Ok((None, None, config)) };
+        let action = base.clone().with_snapshots(r.saw.iter().map(|(_, v)| v.snap.rsplit('/').next().unwrap()));
+        // A third-party plugin may inspect classes without recording a lookup.
+        // Check the requested variant too, including for its JVM dependencies.
+        let reuse = !r.saw.is_empty() && active_plugins(m).next().is_none()
+            && self.v.build_type == "debug"
+            && self.p.module(&self.app).is_some_and(|app| self.debuggable(app) && self.minified(app) == Ok(false))
+            && (m.android.is_none() || self.debuggable(m) && self.variant(m).build_type == "debug");
+        Ok((Some(action), reuse.then_some(base), config))
     }
     fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
         let mut k = self.jvm_action("javac")?;
         // The classpath snapshot bundled with javac output is Kotlin's.
         k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
         k.add("arg", args.iter().map(|a| self.portable(a)).collect::<Option<Vec<_>>>()?);
-        self.sources_and_libraries(k, c, src, r, |v| v.classes.clone())
+        self.sources_and_libraries(k, c, src, r, |v| v.classes.clone()).map(crate::cache::Key::done)
     }
     /// `sees`: what of a class folder the compiler can see. It is the same test that decides whether a step has to run at all.
-    fn sources_and_libraries(&self, mut k: crate::cache::Key, c: &Path_, src: &[PathBuf], r: &Rec, sees: impl Fn(&Ver) -> String) -> Option<crate::cache::Action> {
+    fn sources_and_libraries(&self, mut k: crate::cache::Key, c: &Path_, src: &[PathBuf], r: &Rec, sees: impl Fn(&Ver) -> String) -> Option<crate::cache::Key> {
         k.add("libraries", [&c.key]);
         // The key above goes by the name of this one, because a project has only one version of it.
         for f in c.libs.iter().filter(|f| f.ends_with("core-lambda-stubs.jar")) { k.add("stubs", [self.content(f).ok()?]); }
         k.add("modules", r.saw.iter().flat_map(|(id, v)| [id.clone(), sees(v)]));
         let paths: Vec<String> = src.iter().map(|p| s(p)).collect();
         self.add_files(&mut k, "sources", paths.iter().map(|p| (p.as_str(), r.files[p].as_str())))?;
-        Some(k.done())
+        Some(k)
     }
     fn at_of(&self, id: &str) -> PathBuf { let (m, p) = id.split_once(' ').unwrap(); self.at(m).join(p) }
 

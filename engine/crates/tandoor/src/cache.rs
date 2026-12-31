@@ -10,7 +10,6 @@ use crate::{
     engine::{Engine, Res, Ver},
     files::{self, err, remove, unique},
     server::Out,
-    worker::Msg,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -69,11 +68,14 @@ impl Key {
             self.text(v.as_ref());
         }
     }
-    /// The same collection for an entry of another kind.
-    pub fn of_kind(mut self, kind: &'static str) -> Key {
-        self.kind = kind;
-        self.add("kind", [kind]);
-        self
+    pub fn with_snapshots<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Action {
+        self.add("snapshots", names);
+        self.done()
+    }
+    fn latest(mut self) -> Action {
+        self.kind = "latest";
+        self.add("kind", ["latest"]);
+        self.done()
     }
     pub fn done(self) -> Action {
         Action { kind: self.kind, key: format!("{:x}", self.hash.finalize()) }
@@ -165,6 +167,10 @@ struct Verified {
     notes: Vec<String>,
 }
 impl Verified {
+    fn file(&self, name: &str) -> Option<&[u8]> {
+        let (_, range) = self.files.iter().find(|(p, _)| p == name)?;
+        Some(&self.blob[range.clone()])
+    }
     fn into_output(self) -> Output {
         let files = self.files.into_iter().map(|(p, r)| (p, self.blob[r].to_vec())).collect();
         Output { files, dirs: self.dirs, notes: self.notes }
@@ -680,24 +686,54 @@ fn snapshot_name(bytes: &[u8]) -> String {
     format!("{}.snap", &digest(bytes)[..32])
 }
 
+/// Never use a path from the cache. Only a snapshot's content address is valid.
+fn snapshot_list(bytes: &[u8], count: usize) -> Option<Vec<&str>> {
+    let names: Vec<&str> = serde_json::from_slice(bytes).ok()?;
+    let valid = |name: &&str| name.strip_suffix(".snap").is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    (names.len() == count && names.iter().all(valid)).then_some(names)
+}
+
+/// A file truncated on a row boundary still parses. Require one known row
+/// per Kotlin source, with no duplicates or rows from another compilation.
+fn lookups(bytes: &[u8], mut sources: BTreeSet<String>) -> Option<crate::reach::Names> {
+    let mut tracked = false;
+    rows(bytes, |name, n, _| {
+        tracked |= n > 0;
+        (n >= 0 && sources.remove(name)).then_some(())
+    })?;
+    if !tracked || sources.iter().any(|s| s.ends_with(".kt")) { return None; }
+    crate::reach::Names::read(bytes).ok()
+}
+
 pub struct Restored {
     pub snapshot: Option<String>,
     /// `(Ver.all, Ver.classes)` when the compiler class index was restored alongside the class tree.
     pub classes: Option<(String, String)>,
 }
-fn rename(b: &[u8], to: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+fn rows(b: &[u8], mut visit: impl FnMut(&str, i32, &[u8]) -> Option<()>) -> Option<()> {
+    let mut i = 0;
     while i < b.len() {
         let l = u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize;
-        let name = to(std::str::from_utf8(b.get(i + 2..i + 2 + l)?).ok()?)?;
+        let name = std::str::from_utf8(b.get(i + 2..i + 2 + l)?).ok()?;
         i += 2 + l;
         let n = i32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?);
         let end = i + 4 + 8 * n.max(0) as usize;
-        out.extend(u16::try_from(name.len()).ok()?.to_be_bytes());
-        out.extend(name.as_bytes());
-        out.extend(b.get(i..end)?);
+        visit(name, n, b.get(i..end)?)?;
         i = end;
     }
+    Some(())
+}
+fn rename(b: &[u8], to: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(b.len());
+    rows(b, |old, _, data| {
+        let name = to(old)?;
+        out.extend(u16::try_from(name.len()).ok()?.to_be_bytes());
+        out.extend(name.as_bytes());
+        out.extend(data);
+        Some(())
+    })?;
     Some(out)
 }
 
@@ -778,7 +814,10 @@ impl Engine {
     /// `at` is new and belongs to the step alone, whatever its files are called.
     pub fn recall(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str]) -> Res<Option<Restored>> {
         let Some(a) = a else { return Ok(None) };
-        let Some(mut out) = self.actions.find(step, a, &|n| self.note(n)) else { return Ok(None) };
+        let Some(out) = self.actions.find(step, a, &|n| self.note(n)) else { return Ok(None) };
+        self.restore(step, a, out, at, outs)
+    }
+    fn restore(&self, step: &str, a: &Action, mut out: Verified, at: &Path, outs: &[&str]) -> Res<Option<Restored>> {
         let (snapshot_range, classes_range) = if matches!(a.kind, "kotlin" | "javac") {
             let snap = out.files.iter().position(|(name, _)| name == SNAPSHOT).map(|i| out.files.swap_remove(i).1);
             let cls = out.files.iter().position(|(name, _)| name == CLASSES).map(|i| out.files.swap_remove(i).1);
@@ -907,7 +946,7 @@ impl Engine {
     }
     /// Remembers which modules' snapshots the Kotlin result `a` was compiled against. `latest` has the key of `a` without
     /// them, so a build in which only those modules look different finds `a` and can compare.
-    pub fn keep_latest(&self, step: &str, latest: &Action, a: &Action, saw: &[(String, Ver)]) {
+    pub fn keep_latest(&self, step: &str, base: &Key, a: &Action, saw: &[(String, Ver)]) {
         if !self.actions.cas.manifest(&a.key).is_file() {
             return;
         }
@@ -924,40 +963,49 @@ impl Engine {
             }
             names.push(name);
         }
-        let Ok(list) = serde_json::to_vec(&(&a.key, names)) else { return };
-        self.actions.point(latest, &Output { files: vec![(LATEST.into(), list)], ..Default::default() }, &|n| self.note(n));
+        let Ok(list) = serde_json::to_vec(&names) else { return };
+        self.actions.point(&base.clone().latest(), &Output { files: vec![(LATEST.into(), list)], ..Default::default() }, &|n| self.note(n));
     }
     fn snapshot_action(&self, name: &str) -> Option<Action> {
         let mut k = self.action("snapshot")?;
         k.add("name", [name]);
         Some(k.done())
     }
-    /// The newest result that differs from the wanted one only in the snapshots of the modules it saw, if Kotlin finds no
-    /// changed name between them that this result ever looked up. It is the rule by which a build skips a compile
-    /// in a folder with earlier outputs. Whatever is missing or fails only means that the compiler runs.
-    pub fn latest(&self, step: &str, latest: &Action, saw: &[(String, Ver)], kotlin: impl FnOnce() -> Res<Msg>) -> Option<Action> {
-        let find = |a: &Action| self.actions.find(step, a, &|n| self.note(n)).map(Verified::into_output);
-        let take = |o: Output, name: &str| o.files.into_iter().find(|f| f.0 == name).map(|f| f.1);
-        let (key, names): (String, Vec<String>) = serde_json::from_slice(&take(find(latest)?, LATEST)?).ok()?;
-        if !is_digest(&key) || names.len() != saw.len() {
-            return None;
-        }
-        let a = Action { kind: "kotlin", key };
-        let looked_up = crate::reach::Names::read(&take(find(&a)?, NAMES)?).ok()?;
+    /// Use the same lookup test as a build with earlier outputs. Restore the
+    /// very blob whose lookups we checked, even if the cache changes meanwhile.
+    pub fn recall_latest(&self, step: &str, base: &Key, saw: &[(String, Ver)], src: &[PathBuf], at: &Path, outs: &[&str]) -> Res<Option<Restored>> {
+        let Some((a, result)) = self.latest(step, base, saw, src) else { return Ok(None) };
+        self.restore(step, &a, result, at, outs)
+    }
+    fn latest(&self, step: &str, base: &Key, saw: &[(String, Ver)], src: &[PathBuf]) -> Option<(Action, Verified)> {
+        let find = |a: &Action| self.actions.find(step, a, &|n| self.note(n));
+        let hint = find(&base.clone().latest())?;
+        let names = snapshot_list(hint.file(LATEST)?, saw.len())?;
+        let a = base.clone().with_snapshots(names.iter().copied());
+        let result = find(&a)?;
+        let sources = src.iter().map(|p| self.portable(p.to_str()?)).collect::<Option<BTreeSet<_>>>()?;
+        let looked_up = lookups(result.file(NAMES)?, sources)?;
         let mut before = vec![];
-        for ((id, v), name) in saw.iter().zip(&names) {
-            let path = Path::new(&v.snap).with_file_name(name);
-            if !path.is_file() {
-                let bytes = take(find(&self.snapshot_action(name)?)?, SNAPSHOT)?;
-                if snapshot_name(&bytes) != *name {
-                    return None;
+        for ((id, v), name) in saw.iter().zip(names) {
+            let now = Path::new(&v.snap);
+            if now.file_name()?.to_str()? != snapshot_name(&fs::read(now).ok()?) {
+                return None;
+            }
+            let path = now.with_file_name(name);
+            if path != now {
+                if path.is_file() {
+                    if snapshot_name(&fs::read(&path).ok()?) != name { return None; }
+                } else {
+                    let old = find(&self.snapshot_action(name)?)?;
+                    let bytes = old.file(SNAPSHOT)?;
+                    if snapshot_name(bytes) != name { return None; }
+                    files::write(&path, bytes).ok()?;
                 }
-                files::write(&path, &bytes).ok()?;
             }
             before.push((id.clone(), Ver { snap: path.into_os_string().into_string().ok()?, ..Default::default() }));
         }
-        let changed = self.changed_names(&before, saw, &kotlin().ok()?).ok()?;
-        (!looked_up.any(changed.get()?.as_ref().ok()?)).then_some(a)
+        let changed = self.changed_names(&before, saw, &self.kotlin_tools().ok()?).ok()?;
+        (!looked_up.any(changed.get()?.as_ref().ok()?)).then_some((a, result))
     }
     /// Restores `outs` below `at`, or lets `run` make them and keeps them. True if they were restored. `run` gives its
     /// warnings. For tools whose reports might name a folder of this machine: such a result stays here.
@@ -1154,6 +1202,43 @@ pub fn gc(bytes: Option<&String>, mb: Option<&String>, json: bool, out: &Out) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_supply_only_ordered_content_addresses() {
+        let a = snapshot_name(b"one");
+        let b = snapshot_name(b"two");
+        let bytes = serde_json::to_vec(&[&a, &b]).unwrap();
+        let names = snapshot_list(&bytes, 2).unwrap();
+        assert!(snapshot_list(&bytes, 1).is_none());
+        for invalid in [format!("../{a}"), format!("/{a}"), a.to_uppercase(), a[1..].into(), digest(b"key")] {
+            assert!(snapshot_list(&serde_json::to_vec(&[invalid]).unwrap(), 1).is_none());
+        }
+        let key = |source: &str| {
+            let mut k = Key { kind: "kotlin", hash: Sha256::new() };
+            k.add("sources", [source]);
+            k
+        };
+        let wanted = key("a").with_snapshots(names.iter().copied());
+        assert_ne!(wanted.key, key("a").with_snapshots(names.iter().rev().copied()).key);
+        assert_ne!(wanted.key, key("b").with_snapshots(names.iter().copied()).key);
+        assert_ne!(wanted.key, key("a").latest().key);
+    }
+
+    #[test]
+    fn lookup_evidence_must_cover_all_kotlin_sources() {
+        let sources = || BTreeSet::from(["a.kt".into(), "b.kt".into(), "c.java".into()]);
+        let a = &b"\0\x04a.kt\0\0\0\x01\0\0\0\0\0\0\0\x07"[..];
+        let b = &b"\0\x04b.kt\0\0\0\0"[..];
+        let unknown = &b"\0\x04b.kt\xff\xff\xff\xff"[..];
+        let good = [a, b].concat();
+        assert!(lookups(&good, sources()).unwrap().has(7));
+        for end in 0..good.len() {
+            assert!(lookups(&good[..end], sources()).is_none());
+        }
+        for bad in [[a, unknown].concat(), [b, b].concat(), [a, b, a].concat(), [a, b, b"x"].concat()] {
+            assert!(lookups(&bad, sources()).is_none());
+        }
+    }
 
     fn cas() -> Cas {
         Cas::new(&std::env::temp_dir().join(format!("tandoor-cache-{}", unique())))
