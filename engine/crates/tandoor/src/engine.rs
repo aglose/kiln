@@ -141,7 +141,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Tandoor that runs in Java, as source, so that Tandoor is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/tandoor/", $n, ".java")))),*] } } java!("Abi" "BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "KspReads" "Manifest" "Names" "PaparazziVisitor" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/tandoor/", $n, ".java")))),*] } } java!("Abi" "BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "KspReads" "Manifest" "Names" "PaparazziVisitor" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Trace" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/tandoor/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/tandoor/run/Platform.java");
