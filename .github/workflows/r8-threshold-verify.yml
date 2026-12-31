@@ -1,0 +1,54 @@
+name: Check R8 JVM thresholds
+on:
+  push:
+    branches: [perf/r8-jvm-thresholds-16]
+    paths: [.github/workflows/r8-threshold-verify.yml]
+permissions: { contents: read }
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GRADLE_USER_HOME: /home/runner/gradle-r8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness, fetch-depth: 3 }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - name: Build both engines
+        working-directory: harness
+        run: |
+          mkdir "$RUNNER_TEMP/engine"
+          git show 99a8cecfee66b0662d836ea53b824e2107065cd9:engine/crates/tandoor/src/engine.rs > engine/crates/tandoor/src/engine.rs
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          cp engine/target/release/tandoor "$RUNNER_TEMP/engine/baseline"
+          git restore engine/crates/tandoor/src/engine.rs
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          cp engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: kotlinconf/source
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
+          path: homesafe/source
+          persist-credentials: false
+      - name: Compare KotlinConf APK and test cgroup limits
+        working-directory: kotlinconf
+        run: APP=kotlinconf CASE=optimized python3 -Bu ../harness/engine/tests/r8_jit.py
+      - name: Compare HomeSafe APK
+        if: always()
+        working-directory: homesafe
+        run: APP=homesafe CASE=optimized python3 -Bu ../harness/engine/tests/r8_jit.py
+      - name: Compare KotlinConf bundle
+        if: always()
+        working-directory: kotlinconf
+        run: APP=kotlinconf CASE=bundle python3 -Bu ../harness/engine/tests/r8_jit.py
+      - name: Compare HomeSafe bundle
+        if: always()
+        working-directory: homesafe
+        run: APP=homesafe CASE=bundle python3 -Bu ../harness/engine/tests/r8_jit.py
