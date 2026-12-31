@@ -4,6 +4,10 @@ use tandoor_android::{aapt2::{list_res, Link, ResFile}, apk::{self, Entry, Sourc
 use tandoor_xdl::project::{Android, AssetCopy, Module, ModuleKind, Project};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 
+// Shared archives outlive engine binaries. Version the values XML compiler
+// for project state, compiled resource actions and AAR store entries together.
+const VALUES_COMPILER: &str = "quoted-edges-v1";
+
 /// The two filters stay separate even when Gradle joins their names in the APK filename.
 #[derive(Default)]
 pub struct ApkOutput {
@@ -284,7 +288,7 @@ impl Engine {
         let pseudo = self.pseudo_locales();
         let crunch = self.v.build_type != "debug"; // As in Gradle: it goes by the name.
         let sets: Vec<Vec<ResFile>> = dirs.iter().enumerate().map(|(i, d)| { let mut l = android(list_res(d))?; self.use_stripped(m, i, &mut l); Ok(l) }).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
-        let mut r = Rec { key: hash([a.namespace.clone(), self.tool_sum("aapt2"), crunch.to_string(), pseudo.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
+        let mut r = Rec { key: hash([a.namespace.clone(), VALUES_COMPILER.into(), self.tool_sum("aapt2"), crunch.to_string(), pseudo.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
         let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let flat = at.join("res"); let mut parsed = vec![]; let mut jobs = vec![]; let mut want = BTreeSet::new();
         for (i, set) in sets.iter().enumerate() {
@@ -342,7 +346,7 @@ impl Engine {
     /// aapt2 writes the names of the files into what it compiles, so a file without a portable name is never kept.
     fn resources_action(&self, crunch: bool, pseudo: bool, sets: &[Vec<ResFile>], r: &Rec) -> Option<crate::cache::Action> {
         let mut k = self.action("aapt2")?;
-        k.add("tool", [self.tool_sum("aapt2"), crunch.to_string(), pseudo.to_string()]);
+        k.add("tool", [VALUES_COMPILER.into(), self.tool_sum("aapt2"), crunch.to_string(), pseudo.to_string()]);
         for set in sets {
             let paths: Vec<String> = set.iter().map(|f| s(&f.path)).collect();
             self.add_files(&mut k, "resources", paths.iter().map(|p| (p.as_str(), r.files[p].as_str())))?;
@@ -358,7 +362,7 @@ impl Engine {
         let l = self.library(name)?;
         let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) };
         let pseudo = self.pseudo_locales();
-        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2"), pseudo.to_string()]);
+        let key = hash([VALUES_COMPILER.into(), s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2"), pseudo.to_string()]);
         // The unpack directory is keyed by the AAR contents. Only nonempty,
         // validated resource sets produce an archive, published atomically.
         let archive = self.shared_path("resources", &key).join("res.zip");
@@ -1618,7 +1622,9 @@ mod tests {
             write(&root.join(name), &tandoor_android::aar::write_deterministic_zip(&entries).unwrap()).unwrap();
         };
         replace("res/values/strings.xml");
-        let key = hash([e.sum(name), e.tool_sum("aapt2"), e.pseudo_locales().to_string()]);
+        let old_key = hash([e.sum(name), e.tool_sum("aapt2"), e.pseudo_locales().to_string()]);
+        e.shared("resources", &old_key, |d| write(&d.join("res.zip"), b"old compiler")).unwrap();
+        let key = hash([VALUES_COMPILER.into(), e.sum(name), e.tool_sum("aapt2"), e.pseudo_locales().to_string()]);
         let zip = e.shared("resources", &key, |d| write(&d.join("res.zip"), b"cached")).unwrap().join("res.zip");
         assert_eq!(e.library_resources(name).unwrap(), Some(zip));
         // Replacing a project-local archive must still validate its new files,
