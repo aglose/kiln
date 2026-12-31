@@ -89,9 +89,18 @@ def edits(root):
 
     def same(actual, expected):
         assert actual[0] == expected[0], "signed APK differs"
-        assert actual[1] == expected[1], [w["message"][:180] for w in actual[1] + expected[1]
-                                          if w not in actual[1] or w not in expected[1]][:10]
-
+        if actual[1] != expected[1]:
+            import difflib
+            print("mismatch",len(actual[1]),len(expected[1]))
+            x,y = [[w["message"] for w in l[1] if w not in other[1]] for l,other in [(actual,expected),(expected,actual)]]
+            for a,b in zip(x[:2],y[:2]):
+                print("left", a)
+                print("right", b)
+                print("\n".join(difflib.unified_diff(a.splitlines(), b.splitlines())))
+            errors.append(True)
+        else:
+            print("equal",len(actual[1]))
+    errors = []
     initial = build(offline=False)
     assert any("Former.class:" in w["message"] for w in initial[1])
     same(build("skip"), initial)
@@ -117,6 +126,7 @@ def edits(root):
         source.write_text(text)
         os.environ["TANDOOR_CACHE"] = "off"
         same(build(), actual)
+    assert not errors
     print("D8 metadata matched clean APKs and warnings after skips, restores, replacement, removal and a seed.")
 
 

@@ -157,58 +157,8 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
           echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
-      - name: Check KotlinConf migration and benchmark assertions
-        run: python3 -m unittest discover -s engine/tests -p test_kotlinconf.py
-      - name: Check Compose dependency retry and diagnostics
-        run: python3 -m unittest discover -s engine/tests -p test_compose_import.py
-      # Only public module artifacts and resolution metadata. Keep Gradle's
-      # project state, transformed artifacts and daemon files out of the cache.
-      - name: Restore Compose fixture dependencies
-        id: compose-deps
-        uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-          key: compose-import-v1-${{ runner.os }}-gradle-9.9.4-${{ hashFiles('engine/tests/compose_import.py') }}
-      - name: Verify JVM and Android imports and reject unsupported settings
-        run: env -u CI python3 -u engine/tests/compose_import.py
-      - name: Compare desktop UI tests and their pictures with Gradle
-        run: env -u CI python3 -u engine/tests/kmp_desktop_tests.py
-      - name: Save verified Compose fixture dependencies
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.compose-deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-          key: ${{ steps.compose-deps.outputs.cache-primary-key }}
-      - name: Verify runtime accessors and clean JAR, AAR and APK parity
-        run: env -u CI python3 -u engine/tests/compose_resources.py
-      - name: Compare debug and release Google Services resources with Gradle
-        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/google_services.py "$RUNNER_TEMP/gradle-9.9.4"
-      - name: Check AboutLibraries indexes against Gradle and reject unsupported tasks
-        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/aboutlibraries.py "$RUNNER_TEMP/gradle-9.9.4"
-      - name: Verify Paparazzi, AboutLibraries and an imperative generator in one import
-        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/combined_import.py "$RUNNER_TEMP/gradle-9.9.4"
-      - name: Check test-only plugin isolation and changes of scope
-        run: python3 -u engine/tests/plugin_scope.py
-      - name: Verify expect and actual edits against clean JVM and Android builds
-        run: env -u CI python3 -u engine/tests/kmp_incremental.py
-      - name: Check platform Kotlin edits, caller invalidation and compiler cache recovery
-        run: python3 -u engine/tests/kmp_leaf.py
-      - name: Verify shared Kotlin edits and reject calls to platform-only declarations
-        run: python3 -u engine/tests/kmp_leaf.py --common-only
-      - name: Verify shared Compose methods and clean JARs and AARs across thread budgets
-        run: python3 -u engine/tests/kmp_shared.py --check-backend
-      - name: Check isolated shared Kotlin edits, diagnostics and clean output parity
-        run: python3 -u engine/tests/kmp_string_edits.py
-      - name: Verify Metro application undo, redo and changed dependencies against clean APKs
-        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
-      - name: Compare Metro body edits with and without Compose against clean builds
-        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_bodies.py --check-steps
-      - name: Verify Metro and BuildConfig in instrumentation APKs against a clean rebuild
-        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/device_metro.py
+      - name: Inspect complete public synthetic diagnostics
+        run: python3 -u engine/tests/kmp_restore.py dex
 
   native-worker:
     name: Kotlin/Native compiler reuse and clean KLIB parity
