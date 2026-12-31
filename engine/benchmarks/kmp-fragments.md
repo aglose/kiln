@@ -1,5 +1,7 @@
 # Shared source edits in Kotlin Multiplatform
 
+[Hosted race results, ranges and every pair](kotlinconf/fragments.md)
+
 ## What blocks an incremental compile
 
 A JVM class file does not say whether it came from `commonMain` or
@@ -40,6 +42,17 @@ with Compose, serialization and Metro. Discarding the trial, removing its
 compiler state and retrying with unknown changes matched a fresh full
 compile in each case. The [test cases](../tests/kmp_fragments.py) compare the signed
 APK and class tree with a fresh build after every successful edit.
+An independent server compiles each control from an empty output tree
+with the action cache disabled. Its JVM stays warm. The test checks
+that each control reports a first compile for the shared module.
+
+The same source sequence checks the complete ordered warning records,
+including file, line, column, message, fix and duplicates. A new warning
+forces a retry. A second edit in another file checks the pre-existing
+warning, then a second warning is introduced and each is removed in
+turn. A failed platform access must give identical failures. Only the
+unlocated D8 metadata rewrite warning and D8 metadata version hint are
+filtered. A clean D8 invocation processes more classes than an edit.
 
 ## How often are the source sets mixed?
 

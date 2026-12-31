@@ -189,13 +189,27 @@ Tandoor checks the source list, ordered
 classpath snapshots, dependency versions, compiler cache, lookup records
 and previous classes first. A missing or changed cache forces a full build.
 
-Shared edits in mixed targets, files containing `expect` or `actual`,
-delegated interfaces, plugins and generated code can all require a
-whole-target compile.
-Eligible Kotlin 2.5.0 targets that normally compile in full, including the
-KotlinConf shared library, still record Kotlin name lookups but skip the
-unused incremental compiler cache and its input snapshots. Tandoor continues
-to snapshot the output for dependent modules.
+### Shared edits in a debuggable Android app
+
+The local server can pass Kotlin 2.5.0 changes in a mixed target to the
+incremental compiler with metadata for each source set. This keeps platform
+declarations out of shared code. Look for `KMP fragment metadata changes`.
+The path requires the action cache, the debug build type and known plugins
+in a Compose or serialization library. A classpath change uses Kotlin's
+snapshot comparison. A skip preserves the last compiled snapshots so that
+a later edit still sees any pending difference.
+
+A change in source membership, a file with `expect` or `actual`, or generated
+inputs requires a complete result. Local interface delegation, an unknown
+plugin, compiler reports or a damaged cache can also force a whole compile.
+The first compiler error or warning discards a partial attempt. Tandoor
+recompiles the target and shows only that result's diagnostics. A whole
+compile with diagnostics cannot seed a later partial compile.
+
+See the [compiler issues and coverage survey](benchmarks/kmp-fragments.md)
+and [tests against clean builds](tests/kmp_fragments.py). One-shot and
+release builds stay on the existing path. Whole-target Kotlin 2.5.0 builds
+record lookups for consumers without creating an unused incremental cache.
 
 Tandoor leaves the Kotlin backend thread count at the project's setting.
 In a mixed Compose library, Kotlin 2.5.0 with `-Xbackend-threads=2`
@@ -267,8 +281,9 @@ for alternating timings on an application.
 
 ### Repeated edits to a shared string
 
-After a full build of an edited file, the warm server can compile just that
-file for a subsequent change to one plain string in a function body. Look
+For targets that normally compile in full, the warm server can compile
+just one previously edited file for another change to a plain string in
+a function body. Look
 for `KMP string edit, compiled one file`. This covers standard Kotlin 2.5.0
 libraries with two source sets and known bundled plugins. The source must
 be an existing `commonMain/kotlin` file of at most 64 KiB. The remaining
