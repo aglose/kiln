@@ -315,6 +315,8 @@ impl Engine {
         let app = self.module(app)?;
         if p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink")) {
             self.plan_compiler(&p);
+        } else if !bundle && vital.is_none() && self.v.build_type == "debug" && self.debuggable(app) {
+            self.plan_debug_compiler(&p);
         }
         let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
         self.finish_compiler_plan(); // Also on failure or when shrink was restored.

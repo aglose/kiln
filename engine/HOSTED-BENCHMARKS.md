@@ -1611,6 +1611,88 @@ four runners. Changes are medians of pairs on each runner.
 - **Splitting `:resources` or compiling against its header first** was not tried. Both add
   work, which costs time with two threads.
 
+## One cold Kotlin compiler for debug APKs
+
+The [shared compiler](DESIGN.md#sharing-the-kotlin-compiler) now covers clean one-shot debug APKs with a mix of Metro and non-Metro Kotlin modules. A smaller build stays on C1. From 4 MiB of Kotlin source the compiler JVM uses a 40-byte hot inlining limit and waits longer before spending CPU on tier 4. D8 runs in this JVM too.
+
+The [confirmation run](https://github.com/aglose/tandoor/actions/runs/52988745526) used [this harness](https://github.com/aglose/tandoor/tree/7c7b2ac93f243d8c6db958440feb3a7d63e1ac08/engine/tests) to compare [main](https://github.com/aglose/tandoor/commit/99a8cecfee66b0662d836ea53b824e2107065cd9) with [the candidate](https://github.com/aglose/tandoor/commit/af723ab7485166fc6689c35db36eab47f4b6d566) and the [tuned Gradle command](#settings). Only downloads were present. Each of two four-CPU Linux runners per case ran three rounds, reversing the order on the second round and swapping the starting order between runners. Memory is the maximum drop in available host memory sampled every 250 ms. CPU seconds measure work on the entire host. Absolute times are medians of six builds. Percentages are medians of the six within-runner changes.
+
+| Build | Gradle s | Main s | Candidate s | vs main | vs Gradle | Maximum MiB, main / candidate |
+|---|---:|---:|---:|---:|---:|---:|
+| HomeSafe debug | 272.47 | 181.56 | 158.50 | −11.8% | −41.1% | 6454 / 5607 |
+| HomeSafe stability | 257.19 | 187.37 | 153.86 | −17.7% | −40.0% | 6279 / 5274 |
+| KotlinConf debug | 92.00 | 45.68 | 40.46 | −11.2% | −56.0% | 3277 / 3406 |
+
+An untimed build counted one compiler load per candidate. The sampled JVM flags showed C1 on every main build and both KotlinConf versions. Every HomeSafe candidate used delayed tier 4. Within each runner the two engine versions agreed on all class files, Kotlin metadata, DEX files, warnings and complete signed APK bytes. HomeSafe had 8,176 classes, 17 metadata files and 55 warnings. All 11 stability reports also matched when enabled. KotlinConf had 1,021 classes, four metadata files and 2,012 warnings.
+
+Gradle passed the clean race’s APK checks and produced equivalent stability findings. Gradle always runs HomeSafe’s stability analyzer, so stability is the like-for-like case. The debug row omits it on both Tandoor versions. The runs used the same JDK setup and project revisions as the [clean race](#what-is-not-equal). These measurements cover clean builds with the action cache off. Later integrations with main’s Metro edit, R8 and action cache changes are outside the timings.
+
+The [isolation test](https://github.com/aglose/tandoor/actions/runs/52988745526/job/164070113390) compared Kotlin 2.4.21 and Metro 1.6.0 against main. It counted two compiler loads on tiny inputs, two on two threads, one on the eligible mixed project and two again with a custom AllOpen plugin. The classes, metadata, DEX, APK and diagnostics matched main. Both timed apps used Kotlin 2.5.0 and Metro 1.6.1. No speedup was measured on 2.4.21, two CPUs or 8 GiB.
+
+The compiler and bundled Compose, serialization and Parcelize plugins had no class name conflicts in the inspected 2.3.21, 2.4.21 and 2.5.0 JARs. The stability analyzer bundled 994 classes also found on the Kotlin 2.5.0 compiler class path. It stays in the per-compilation loader. Matching class names alone cannot establish that a tool set works. Kotlin 2.3.21 and unknown plugin bytes therefore keep their previous behavior.
+
+On HomeSafe the median remaining gap to half of Gradle’s time was 22.4 s for debug and 24.7 s for stability. The compiler and D8 still keep the CPUs busy. Even dividing the candidate’s median CPU time by four gives 147 s for debug and 142 s for stability. These host-wide CPU samples suggest that the compilers and D8 still have to do less work. KotlinConf finished 5.5 s below half of Gradle’s time, with maximum memory use 129 MiB above main.
+
+<details>
+<summary>Every round, in Gradle / main / candidate order</summary>
+
+| Runner | Round | First | Seconds | vs main | vs Gradle | Peak MiB | CPU s |
+|---|---:|---|---:|---:|---:|---:|---:|
+| HomeSafe debug 0 | 1 | main | 214.31 / 140.04 / 127.49 | -9.0% | -40.5% | 6531 / 5624 / 5607 | 716.2 / 475.9 / 469.9 |
+| HomeSafe debug 0 | 2 | gradle | 220.83 / 141.47 / 129.32 | -8.6% | -41.4% | 6588 / 6308 / 4891 | 732.0 / 481.9 / 477.1 |
+| HomeSafe debug 0 | 3 | main | 212.80 / 141.00 / 127.04 | -9.9% | -40.3% | 6683 / 6376 / 5146 | 705.8 / 481.1 / 469.1 |
+| HomeSafe debug 1 | 1 | gradle | 326.76 / 223.74 / 187.88 | -16.0% | -42.5% | 6708 / 6454 / 5070 | 1104.0 / 765.4 / 700.4 |
+| HomeSafe debug 1 | 2 | main | 324.10 / 222.94 / 192.21 | -13.8% | -40.7% | 6514 / 6337 / 5254 | 1097.3 / 762.8 / 715.0 |
+| HomeSafe debug 1 | 3 | gradle | 327.17 / 221.65 / 187.67 | -15.3% | -42.6% | 6496 / 6414 / 5176 | 1105.8 / 754.3 / 698.2 |
+| HomeSafe stability 0 | 1 | main | 303.39 / 219.18 / 182.18 | -16.9% | -40.0% | 6579 / 6034 / 5262 | 1013.0 / 747.8 / 678.2 |
+| HomeSafe stability 0 | 2 | gradle | 307.48 / 218.99 / 180.04 | -17.8% | -41.4% | 6680 / 6279 / 5154 | 1024.6 / 746.4 / 672.1 |
+| HomeSafe stability 0 | 3 | main | 300.56 / 220.33 / 178.84 | -18.8% | -40.5% | 6559 / 6090 / 5260 | 983.4 / 750.0 / 663.8 |
+| HomeSafe stability 1 | 1 | gradle | 213.82 / 153.78 / 128.88 | -16.2% | -39.7% | 6731 / 6073 / 4815 | 713.9 / 519.3 / 475.3 |
+| HomeSafe stability 1 | 2 | main | 209.83 / 155.76 / 125.98 | -19.1% | -40.0% | 6468 / 5925 / 5274 | 697.4 / 525.8 / 466.4 |
+| HomeSafe stability 1 | 3 | gradle | 210.12 / 155.59 / 128.15 | -17.6% | -39.0% | 6591 / 5888 / 5130 | 698.2 / 525.4 / 474.5 |
+| KotlinConf debug 0 | 1 | main | 90.86 / 45.46 / 40.03 | -11.9% | -55.9% | 4201 / 3277 / 3344 | 246.7 / 145.5 / 131.6 |
+| KotlinConf debug 0 | 2 | gradle | 94.17 / 45.81 / 40.96 | -10.6% | -56.5% | 3610 / 3173 / 3401 | 247.1 / 145.8 / 134.2 |
+| KotlinConf debug 0 | 3 | main | 92.10 / 45.84 / 40.88 | -10.8% | -55.6% | 3924 / 3087 / 3406 | 244.5 / 145.9 / 133.4 |
+| KotlinConf debug 1 | 1 | gradle | 91.91 / 45.55 / 39.90 | -12.4% | -56.6% | 4231 / 3263 / 3321 | 258.7 / 146.5 / 132.4 |
+| KotlinConf debug 1 | 2 | main | 92.53 / 46.53 / 41.40 | -11.0% | -55.3% | 4182 / 3031 / 3393 | 260.5 / 150.2 / 137.4 |
+| KotlinConf debug 1 | 3 | gradle | 89.96 / 44.55 / 39.47 | -11.4% | -56.1% | 4261 / 3275 / 3219 | 249.3 / 143.7 / 131.3 |
+
+</details>
+
+### Clean debug compiler screens
+
+The [earlier debug experiment](#tried-and-rejected) used separate Kotlin loaders with full C2. These screens used one loader and a 40-byte limit unless stated otherwise. Each row gives both whole-build times in seconds for a setting on one runner. The second round reversed the order. Only the Kotlin and JVM loading policy changed. All recorded output checks passed. The percentages compare means against the original engine on that runner. These exploratory builds predate the eligibility checks. The final comparison below uses separate binaries.
+
+<details>
+<summary>Every screening pair, including slower settings</summary>
+
+[Screen 52958413876](https://github.com/aglose/tandoor/actions/runs/52958413876)
+
+| Setting | HomeSafe debug | HomeSafe stability | KotlinConf debug |
+|---|---:|---:|---:|
+| Control | 154.08 / 159.64 | 125.67 / 128.62 | 59.67 / 59.98 |
+| C1 | 153.30 / 152.89 (-2.4%) | 109.55 / 113.92 (-12.1%) | 54.21 / 54.02 (-9.5%) |
+| C2 | 142.42 / 146.20 (-8.0%) | 117.59 / 117.57 (-7.5%) | 64.21 / 64.04 (+7.2%) |
+| C2 ×4 | 137.90 / 142.95 (-10.5%) | 113.94 / 113.02 (-10.8%) | 62.01 / 61.10 (+2.9%) |
+| C2, inline 20 | 146.91 / 150.66 (-5.1%) | 121.06 / 127.71 (-2.2%) | 63.51 / 62.98 (+5.7%) |
+| C2, two JIT threads total | 146.93 / 148.42 (-5.9%) | 119.51 / 127.85 (-2.7%) | 61.87 / 61.07 (+2.7%) |
+
+[Screen 52965629672](https://github.com/aglose/tandoor/actions/runs/52965629672)
+
+| Setting | HomeSafe debug | HomeSafe stability | KotlinConf debug |
+|---|---:|---:|---:|
+| Control | 191.57 / 191.08 | 171.83 / 172.21 | 44.46 / 44.72 |
+| C1 | 187.56 / 188.62 (-1.7%) | 153.14 / 153.06 (-11.0%) | 39.98 / 39.57 (-10.8%) |
+| C2 ×4 | 168.96 / 172.88 (-10.7%) | 136.86 / 138.02 (-20.1%) | 46.69 / 46.76 (+4.8%) |
+| C2 ×8 | 169.80 / 174.76 (-10.0%) | 137.76 / 137.37 (-20.0%) | 46.26 / 45.92 (+3.4%) |
+| C2 ×16 | 179.20 / 174.34 (-7.6%) | 144.93 / 142.73 (-16.4%) | 46.44 / 46.33 (+4.0%) |
+| C2 ×32 | 188.37 / 184.88 (-2.5%) | 155.80 / 156.78 (-9.1%) | 48.21 / 48.05 (+7.9%) |
+| C2 ×8, Tier3DelayOn=0 | 171.47 / 170.88 (-10.5%) | 140.64 / 140.87 (-18.2%) | 45.74 / 46.26 (+3.2%) |
+
+</details>
+
+The ×4 tier 4 thresholds saved 10.5% and 10.7% on HomeSafe debug. ×8 performed similarly but further delays gave up part of the gain. The stability build favored C1 on one runner and ×4 on the other. On KotlinConf, C1 won on both runners and every C2 setting lost. KotlinConf also uses Metro, so these results say nothing about accelerating a project without Metro.
+
 ## Replacing the last APK
 
 On ext4, renaming a new file over an existing one first writes the whole new file to disk. A quick edit
