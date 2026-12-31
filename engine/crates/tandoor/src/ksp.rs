@@ -350,7 +350,8 @@ mod tests {
             inputs.files.insert(crate::engine::s(&file), blake3::hash(text.as_bytes()).to_hex()[..32].to_string());
         };
         let of = |inputs: &Rec| delegated_sources(&output, inputs).unwrap().map(|files| {
-            files.iter().map(|f| f.strip_prefix(&crate::engine::s(&root)).unwrap()[1..].to_string()).collect::<Vec<_>>()
+            assert!(files.sources(true).all(|f| f.contains("/src/")));
+            files.sources(false).map(|f| f.strip_prefix(&crate::engine::s(&root)).unwrap()[1..].to_string()).collect::<Vec<_>>()
         });
         put(&mut inputs, "src/User.kt", "class User(x: Api) : Api by x");
         put(&mut inputs, "ksp/java/By.java", "class By {}");
