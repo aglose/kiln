@@ -1350,3 +1350,34 @@ four runners. Changes are medians of pairs on each runner.
   or never hold a step back, as shown above.
 - **Splitting `:resources` or compiling against its header first** was not tried. Both add
   work, which costs time with two threads.
+
+## The setup of a CI job
+
+What a job without a cache does before its build, and how much of it the build has to wait for. "Before" fetches the engine and then
+runs `sdkmanager`, as `actions/engine` did. "After" is the action with [`sdk_packages.py`](sdk_packages.py) beside the engine and
+`ndk-later: true`. The same engine then builds the debug APK. Three pairs on each runner, in alternating order, from empty
+stores and with nothing in the page cache. Checkout and `setup-java` are not in the times. Each pair made the same APK.
+
+| App | Runner | Before, s | After, s | Change of each pair |
+|---|---|---:|---:|---|
+| HomeSafe debug | EPYC 9V74 ([A](https://github.com/aglose/tandoor/actions/runs/52927462260)) | 180.4 | 162.4 | -10.0%, -9.6%, -11.1% |
+| HomeSafe debug | Xeon 6975P-C ([B](https://github.com/aglose/tandoor/actions/runs/52931570323)) | 161.5 | 146.3 | -10.8%, -6.8%, -9.4% |
+| HomeSafe debug | EPYC 9V45 (B) | 149.2 | 131.9 | -3.6%, -12.8%, -11.6% |
+| KotlinConf debug | EPYC 9V74 (B) | 55.5 | 54.0 | -7.4%, -3.2%, -2.5% |
+| KotlinConf debug | EPYC 9V74 (B) | 59.0 | 59.2 | +2.7%, -0.9%, -3.8% |
+| KotlinConf lint | EPYC 7763 (A) | 53.1 | 49.1 | -8.4%, -9.2%, -6.2% |
+
+Seconds are medians of each side. Run A did not yet read the JDK into memory. In it KotlinConf's debug job gained nothing (+5.7%, +1.0%,
+-1.0%): `sdkmanager` had done that for the build by the way. In a second job of run A for HomeSafe the first build failed, with the
+setup as before, so that runner has no pair. Peak memory of HomeSafe's debug build was 5.8 to 6.5 GiB before and 5.1 to 6.6 after.
+
+Single packages on two runners, three installations each: the NDK took 16.7 to 23.6 s with `sdkmanager` and 5.1 to 6.0 s with the script,
+the command line tools 4.0 to 4.7 s and 0.7 to 1.2 s. All 8,995 and 305 files had the same content, links and permissions.
+With nothing to install `sdkmanager` took 8 s on a cold machine and the script 0.1 s. None of this is special to Tandoor: a job with Gradle
+that uses the script saves the same, except for the start before the NDK is there.
+
+What is left is GitHub's attestation of the engine, 3 to 5 s of waiting for the network. The download itself takes 0.3 s.
+
+**Not worth it: downloading libraries faster, or compiling before all are there.** With an empty store, HomeSafe's 329 files (335 MB) arrive
+and are checked in 0.7 to 0.8 s, and KotlinConf's 262 (178 MB) in 0.6 to 0.9 s ([run](https://github.com/aglose/tandoor/actions/runs/52931465478)).
+Restoring them from GitHub's cache takes longer than that.

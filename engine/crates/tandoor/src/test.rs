@@ -371,6 +371,7 @@ impl Engine {
         for c in classes { a += &format!("class\t{c}\n"); }
         if recording.is_none() { put(&f.ask, a.as_bytes())?; }
         let mut cmd = Command::new(self.java.join("bin/java"));
+        crate::arriving::wait(|_| true)?;
         if let Ok(r) = self.sdk_root() { cmd.env("ANDROID_HOME", r); }
         if let Some(r) = recording {
             if mode != "discover" { cmd.arg(&r.agent); }

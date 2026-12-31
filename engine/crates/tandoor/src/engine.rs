@@ -307,13 +307,17 @@ impl Engine {
         }
         let l = Arc::new((jars, aar)); if own.is_some() { return Ok(l); } self.libraries.lock().unwrap().insert(name.into(), l.clone()); Ok(l)
     }
-    pub fn sdk_root(&self) -> Res<PathBuf> {
+    /// Where the Android SDK is, once all its packages are there.
+    pub fn sdk_root(&self) -> Res<PathBuf> { crate::arriving::wait(|_| true)?; self.sdk_place() }
+    /// The same for a step that reads nothing of the NDK, by far the largest package. Compilers can start before it is there.
+    pub fn sdk_root_without_ndk(&self) -> Res<PathBuf> { crate::arriving::wait(|n| !n.starts_with("ndk;"))?; self.sdk_place() }
+    fn sdk_place(&self) -> Res<PathBuf> {
         Ok(tandoor_xdl::outside::Outside::read(&self.p.root, &[]).ok().and_then(|o| o.look_up(&tandoor_xdl::outside::Source { kind: tandoor_xdl::outside::SourceKind::LocalProperty, name: "sdk.dir".into(), otherwise: None, at: String::new() }).ok()).map(PathBuf::from)
             .or_else(|| ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().find_map(std::env::var_os).map(PathBuf::from)).ok_or("where is the Android SDK? Set ANDROID_HOME, or sdk.dir in local.properties")?)
     }
     pub fn sdk(&self, android: &tandoor_xdl::project::Android) -> Res<Arc<Sdk>> {
         let api = android.platform();
-        if let Some(s) = self.sdks.lock().unwrap().get(&api) { return Ok(s.clone()); } let root = self.sdk_root()?;
+        if let Some(s) = self.sdks.lock().unwrap().get(&api) { return Ok(s.clone()); } let root = self.sdk_root_without_ndk()?;
         let candidates = std::iter::once(format!("android-{api}")).chain(android.compile_sdk_minor.is_none().then(|| format!("android-{api}.0")));
         let d = candidates.map(|n| root.join("platforms").join(n)).find(|d| d.join("android.jar").is_file()).ok_or_else(|| format!("the Android SDK at {} has no platform {api}", root.display()))?;
         let boot = d.join("android.jar"); let mut full = vec![boot.clone()]; full.extend(Some(d.join("uiautomator.jar")).filter(|f| f.is_file())); full.extend(crate::files::list(&d.join("optional"), &|n| n.ends_with(".jar")));
