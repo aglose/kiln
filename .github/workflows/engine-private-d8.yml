@@ -28,6 +28,8 @@ jobs:
       - name: Verify the old and new worker with the same pinned D8
         run: |
           python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0'
-          export PREVIOUS_DEX_SOURCE="$PWD/baseline/engine/worker/src/tandoor/Dex.java"
-          if cmp -s "$PREVIOUS_DEX_SOURCE" harness/engine/worker/src/tandoor/Dex.java; then exit 1; fi
+          export PREVIOUS_WORKER_DIR="$PWD/baseline/engine/worker/src/tandoor"
+          for source in Dex.java Tools.java D8Tool.java; do
+            if cmp -s "$PREVIOUS_WORKER_DIR/$source" "harness/engine/worker/src/tandoor/$source"; then exit 1; fi
+          done
           python3 -Bu harness/engine/tests/native_program.py --metadata
