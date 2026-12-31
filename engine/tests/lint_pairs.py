@@ -46,7 +46,7 @@ def run():
                         continue
                     if not cmd[0].endswith(b"/java"):
                         continue
-                    if any(a.endswith(b"/LintJobs.java") for a in cmd):
+                    if b"-Xss8m" in cmd or any(a.endswith(b"/LintJobs.java") for a in cmd):
                         flags.update(a.decode() for a in cmd if a.startswith((b"-XX:FreqInlineSize=",b"-XX:TieredStopAtLevel=")))
         watch = Thread(target=sample,daemon=True)
         watch.start()
