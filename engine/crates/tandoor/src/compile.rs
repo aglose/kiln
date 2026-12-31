@@ -471,6 +471,21 @@ impl Engine {
         // A policy change must invalidate previous trust, including undo
         // history. Keep it out of the processor's own options.
         let declared = &m.features.ksp_declaration_providers;
+        if declared.is_empty() {
+            q = q.with("detect-declarations", "true");
+            // Match framework classes by their actual origin in the resolved
+            // processor path. A project class with the same name is not enough.
+            for id in self.libs("processors", m) {
+                let kind = match id.rsplit_once(':').map(|p| p.0) {
+                    Some("androidx.room:room-compiler") => "room-jar",
+                    Some("com.squareup:kotlinpoet" | "com.squareup:kotlinpoet-jvm" | "com.squareup:kotlinpoet-ksp") => "kotlinpoet-jar",
+                    _ => continue,
+                };
+                for file in self.lock.files(id, &self.store)? {
+                    q = q.with(kind, s(&file));
+                }
+            }
+        }
         let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()])
             .chain([c.key.clone(), self.tool_sum("worker"), hash(declared)]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
@@ -560,7 +575,8 @@ impl Engine {
                 fs::create_dir_all(&out).map_err(err(&out))?;
                 let providers = answer.msg.list("provider").collect::<Vec<_>>();
                 known = external_only && ksp::known(&providers);
-                if ksp::binary_declarations(declared, &providers) {
+                let detected = answer.msg.get("binary-declarations") == Some("true");
+                if ksp::binary_declarations(declared, &providers, detected) {
                     r.ksp.get_or_insert_with(Default::default).trust_binary_declarations();
                 }
                 let processor_sum = |id: &str| {

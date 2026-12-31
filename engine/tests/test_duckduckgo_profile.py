@@ -28,16 +28,14 @@ class Profile(unittest.TestCase):
         rows = "  3  2 20\n  1 0 500\n  2 1 80\n  4 1 600\n  5 3 70\n"
         self.assertEqual(profile.tree_rss(2, rows), 170)
 
-    def test_provider_contract_only_changes_the_module_default_once(self):
-        config = self.root / "tandoor.xdl"
-        config.write_text("project { defaults [Module { java 17 }] }")
-        profile.declare_ksp_providers(self.root)
-        text = config.read_text()
-        self.assertIn("Module { kspDeclarationProviders [", text)
-        self.assertIn("], java 17 }", text)
-        with self.assertRaises(RuntimeError):
-            profile.declare_ksp_providers(self.root)
-        self.assertEqual(text, config.read_text())
+    def test_ksp_check_requires_only_local_processing(self):
+        row = dict(label="edit common-utils", compilers={":common-utils ksp": {}, ":app apk": {}})
+        profile.check_ksp_reuse([row])
+        row["compilers"][":app ksp"] = {"restored": True}
+        with self.assertRaisesRegex(AssertionError, ":app ksp"):
+            profile.check_ksp_reuse([row])
+        with self.assertRaisesRegex(AssertionError, "needs the common-utils edit"):
+            profile.check_ksp_reuse([])
 
     def test_reports_restores_separately_from_skipped_steps(self):
         output = io.StringIO()

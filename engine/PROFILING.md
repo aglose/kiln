@@ -23,11 +23,9 @@ Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run.
 
 ## Profile KSP dependency edits
 
-Run the profiler with `--modules common-utils`, then repeat with `--modules common-utils --ksp-declarations`. The second run adds [the reviewed provider list](tests/duckduckgo_profile.py) to the temporary import. The report records the setting as `ksp_declarations`. Both runs check the changed APK against a clean build. Compare the number of KSP steps, including restorations, across modules. The flag also works with `--metro`.
+Append `--modules common-utils --check-ksp` to the profiler command above. The profiler checks the edited APK against a clean build and requires only `:common-utils ksp` to run for the edit. A downstream restoration also fails the check. The pinned import needs no [provider configuration](DESIGN.md#ksp-dependency-edits).
 
-The [provider contract](DESIGN.md#ksp-dependency-edits) applies only to binary dependencies. Review the fixture list when changing the pinned revision. Normal import leaves this optimization off.
-
-In a local comparison on the pinned checkout, the common-utils body edit ran 60 KSP steps by default and one with the declaration list. The signed APK, all 1,529 generated files and all 1,776 lookup rows in the three profiled modules matched an independent clean build. The two edits shared a compiler JVM and the default ran first, so use the step counts for this comparison.
+On the pinned checkout, the same body edit ran 60 KSP steps with `acc83329` and one with automatic detection. The signed APK, all 1,529 generated files and schemas and all 1,776 normalized lookup rows in the three profiled modules matched an independent clean build. Both runs used the default provider settings, a warm server and a disabled action cache.
 
 ## Profile Metro edits and undo
 
@@ -63,7 +61,7 @@ A focused run compared the earlier PR build (`8e160a6`) and the updated release 
 | App alias | 43.16 | 12.77 | Kotlin verified the import and local receiver probes without a full retry. |
 | App warning | 63.78 | 26.34 | Kotlin kept the unrelated `Uri.toString` read and emitted the warning once without a full retry. |
 
-These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. This earlier run used four pinned processor sets. To reproduce the KSP optimization with the current engine, pass `--ksp-declarations`.
+These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. This earlier run used four pinned processor sets.
 
 The profiler summary now counts KSP steps across modules, including restorations, and full retries after Metro lookup checks. DuckChat still recompiles the whole module when Kotlin could change the method order of generated delegates.
 

@@ -75,11 +75,12 @@ struct Previous {
     binary_declarations: bool,
 }
 
-// Trust only the module's explicit contract and the actual ServiceLoader
-// result. Transitive providers participate even when absent from the direct
-// dependencies. A cache hit alone supplies no evidence about the providers.
-pub fn binary_declarations(declared: &BTreeSet<String>, providers: &[&str]) -> bool {
-    !providers.is_empty() && providers.iter().all(|p| !p.is_empty() && declared.contains(*p))
+// A nonempty override replaces automatic detection. It must cover the
+// actual ServiceLoader result, including transitive providers.
+pub fn binary_declarations(declared: &BTreeSet<String>, providers: &[&str], detected: bool) -> bool {
+    if providers.is_empty() || providers.contains(&"") { return false; }
+    if declared.is_empty() { return detected; }
+    providers.iter().all(|p| declared.contains(*p))
 }
 
 pub fn known(providers: &[&str]) -> bool {
@@ -339,15 +340,26 @@ mod tests {
     }
 
     #[test]
+    fn automatic_detection_requires_evidence_and_respects_overrides() {
+        let default = BTreeSet::new();
+        assert!(binary_declarations(&default, &["example.Provider"], true));
+        assert!(!binary_declarations(&default, &["example.Provider"], false));
+        assert!(!binary_declarations(&default, &[], true));
+        assert!(!binary_declarations(&default, &[""], true));
+        let declared = BTreeSet::from(["example.Provider".into()]);
+        assert!(!binary_declarations(&declared, &["example.Provider", "transitive.Reader"], true));
+    }
+
+    #[test]
     fn binary_declarations_require_every_loaded_provider() {
         let declared = BTreeSet::from(["example.Provider".into(), "other.Outer$Provider".into()]);
-        assert!(binary_declarations(&declared, &["example.Provider"]));
-        assert!(binary_declarations(&declared, &["other.Outer$Provider", "example.Provider"]));
-        assert!(!binary_declarations(&declared, &[]));
-        assert!(!binary_declarations(&BTreeSet::new(), &["example.Provider"]));
-        assert!(!binary_declarations(&declared, &["example.Provider", "transitive.Reader"]));
-        assert!(!binary_declarations(&declared, &["other.Outer.Provider"]));
-        assert!(!binary_declarations(&declared, &["example.ProviderExtra"]));
+        assert!(binary_declarations(&declared, &["example.Provider"], false));
+        assert!(binary_declarations(&declared, &["other.Outer$Provider", "example.Provider"], false));
+        assert!(!binary_declarations(&declared, &[], false));
+        assert!(!binary_declarations(&BTreeSet::new(), &["example.Provider"], false));
+        assert!(!binary_declarations(&declared, &["example.Provider", "transitive.Reader"], false));
+        assert!(!binary_declarations(&declared, &["other.Outer.Provider"], false));
+        assert!(!binary_declarations(&declared, &["example.ProviderExtra"], false));
     }
 
     #[test]

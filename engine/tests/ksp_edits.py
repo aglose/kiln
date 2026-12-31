@@ -227,7 +227,8 @@ class Provider : SymbolProcessorProvider {
     # With no contract the processor can legitimately observe method code.
     # Make this observable in the generated source as well as the step log.
     binary = root / ".tandoor/debug/api/kotlin/edits/api/ApiKt.class"
-    reader = processor.read_text().replace(
+    template = processor.read_text()
+    reader = template.replace(
         "val value = ", f"val code = File({json.dumps(str(binary))}).readBytes().contentHashCode()\n"
         "                val value = ").replace("val cache:", "val code = $code; val cache:")
     write(processor, reader)
@@ -240,6 +241,47 @@ class Provider : SymbolProcessorProvider {
     assert any(p.endswith("/Generated.kt") and six[p] != seven[p] for p in six)
     shutil.rmtree(root / ".tandoor/debug")
     assert build(root, "bytecode clean", *flags)[2] == seven
+
+    # No contract. Both the project provider and Room must qualify. A binary
+    # declaration change is observable, while an implementation change isn't.
+    symbols = template.replace(
+        next(line.strip() for line in template.splitlines() if "val value =" in line),
+        'val value = if (resolver.getClassDeclarationByName(resolver.getKSNameFromString("edits.api.Added")) == null) 0 else 1'
+    ).replace("val cache:", "val generated = $value; val cache:")
+    write(processor, symbols)
+    assert ":app ksp" in build(root, "auto detect", *flags)[1]
+    revision("eight")
+    _, steps, eight = build(root, "auto body", *flags)
+    assert ":api kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
+    shutil.rmtree(root / ".tandoor/debug")
+    assert build(root, "auto clean", *flags)[2] == eight
+    write(dependency, dependency.read_text() + "class Added\n")
+    _, steps, added = build(root, "auto binary API", *flags)
+    assert ":app ksp" in steps
+    assert any(p.endswith("/Generated.kt") and eight[p] != added[p] for p in eight)
+    write(source, data(1, block=5))
+    assert ":app ksp" in build(root, "auto local edit", *flags)[1]
+
+    # A helper on a branch that never runs still rules out automatic reuse.
+    write(processor.parent / "Helper.kt", f"""package custom
+object Helper {{
+    fun read() = java.io.File({json.dumps(str(binary))}).readBytes().contentHashCode()
+}}
+""")
+    write(processor, symbols.replace("val value = ", "val value = if (file.fileName.isEmpty()) Helper.read() else "))
+    assert ":app ksp" in build(root, "add helper", *flags)[1]
+    revision("nine")
+    assert ":app ksp" in build(root, "remove Added", *flags)[1]
+    revision("ten")
+    assert ":app ksp" in build(root, "hidden reader", *flags)[1]
+
+    # Class literals are common. Loading classes by name is different, even
+    # when there are no references to java.io or java.lang.reflect.
+    write(processor, symbols.replace("val value = ",
+        'if (file.fileName.isEmpty()) Class.forName(file.fileName)\n                val value = '))
+    assert ":app ksp" in build(root, "dynamic load", *flags)[1]
+    revision("eleven")
+    assert ":app ksp" in build(root, "reflective body", *flags)[1]
 
 
 def run(root, args):

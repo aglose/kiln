@@ -292,7 +292,11 @@ For KSP, Tandoor records the providers the worker actually loaded. When every pr
 
 ### KSP dependency edits
 
-A processor can read local source text and still use only declarations from binary dependencies. After reviewing the processors in a module, list their exact provider class names in its `tandoor.xdl`. For example, a module that uses one project processor and Room could include this setting.
+Tandoor automatically checks whether KSP can reuse generated files after a method body changes in a Kotlin dependency. After a successful run, [the worker](worker/src/tandoor/KspReads.java) inspects the bytecode of every provider loaded by KSP, including transitive providers. It follows class references through helpers, lambdas and branches the run did not take. Every provider must qualify. An action cache hit alone supplies no evidence.
+
+The check recognizes KSP symbols, common Kotlin and JDK operations and output writers. It checks KotlinPoet and Room against the resolved processor artifacts. File input, reflective invocation, native methods, missing classes, unsupported operations or more than 128 inspected classes keep the usual invalidation rules. This check assumes trusted processors and libraries. It only governs reuse after binary dependency edits.
+
+A processor that reads local source text directly may still use only declarations from binary dependencies. If you have reviewed all providers in a module, you can override detection in its `tandoor.xdl`.
 
 ```xdl
 kspDeclarationProviders [
@@ -303,9 +307,9 @@ kspDeclarationProviders [
 
 Use the binary names registered in `META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider`, including the `$` for nested classes. The setting can also go in a `Module` default. It is a promise that these providers use only externally visible declarations from dependencies. Leave out processors that inspect bytecode, private implementation details or resources. Review the promise again after upgrades because a provider can change behavior without changing its name.
 
-This extra reuse is off by default. [The engine](crates/tandoor/src/ksp.rs) needs a successful KSP run that loaded at least one provider and found every provider on the list, including transitive ones. A cache hit alone supplies no such evidence. Changing the list, processor code, processor classpath or options invalidates that evidence. A module with an unlisted provider retains its usual invalidation rules.
+A nonempty list replaces automatic detection. It must cover every provider loaded by the worker, including transitive ones. Changing the list, processor code, processor classpath, worker or options invalidates the previous result.
 
-Reuse requires identical local sources and schemas, intact outputs and unchanged dependency order. Only Kotlin output directories may differ. Their Kotlin member snapshots and class declarations must match. If a class index changes, Tandoor compares the classes, member shapes, declaration types and supertypes, ignoring strings and references found only in method bodies. The setting never grants permission to ignore local source edits.
+Reuse requires identical local sources and schemas, intact outputs and unchanged dependency order. Only Kotlin output directories may differ. Their Kotlin member snapshots and class declarations must match. If a class index changes, Tandoor compares the classes, member shapes, declaration types and supertypes, ignoring strings and references found only in method bodies. Neither detection nor the override changes how Tandoor handles local source edits.
 
 Tandoor keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. This includes undoing a dependency edit. Each entry records the full content of every dependency by hash and retains its own evidence about which processors ran. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
 

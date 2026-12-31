@@ -32,5 +32,7 @@ final class Ksp implements Step {
             public void exception(Throwable t) { fail[0] = true; log.line("e", t.toString()); }
         }).execute();
         if (fail[0] || code != KotlinSymbolProcessing.ExitCode.OK) throw new Failed(null);
+        if (in.on("detect-declarations") && KspReads.declarations(procs, in, providers))
+            out.put("binary-declarations", "true");
     }
 }
