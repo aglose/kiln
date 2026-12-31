@@ -1113,7 +1113,7 @@ impl Engine {
         } else { Ok(ksp::Delegation::default()) };
         let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
         if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
-            metro_edit = self.outside_metro(&at, &m.path, o, &r, files)?;
+            metro_edit = self.outside_metro(&at, o, &r, files)?;
         }
         let old = match old {
             Some(o) if together.is_err() => {

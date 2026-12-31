@@ -11,7 +11,15 @@ pub fn enabled() -> bool {
 
 pub type Rows = BTreeMap<String, Option<Vec<u64>>>;
 
-pub fn rows(mut bytes: &[u8], out: &Path) -> Result<Rows, String> {
+pub fn rows(bytes: &[u8], out: &Path) -> Result<Rows, String> {
+    parse_rows(bytes, Some(out))
+}
+
+pub fn raw_rows(bytes: &[u8]) -> Result<Rows, String> {
+    parse_rows(bytes, None)
+}
+
+fn parse_rows(mut bytes: &[u8], out: Option<&Path>) -> Result<Rows, String> {
     let mut rows = Rows::new();
     const BAD: &str = "invalid Kotlin lookup records";
     while !bytes.is_empty() {
@@ -23,9 +31,9 @@ pub fn rows(mut bytes: &[u8], out: &Path) -> Result<Rows, String> {
         if path.is_empty() || path.contains('\0') {
             return Err(BAD.into());
         }
-        let key = match Path::new(path.as_ref()).strip_prefix(out) {
-            Ok(p) => format!("@out/{}", p.display()),
-            Err(_) => path.into_owned(),
+        let key = match out.and_then(|base| Path::new(path.as_ref()).strip_prefix(base).ok()) {
+            Some(p) => format!("@out/{}", p.display()),
+            None => path.into_owned(),
         };
         let (n, rest) = rest.split_at_checked(4).ok_or(BAD)?;
         let n = i32::from_be_bytes(n.try_into().unwrap());

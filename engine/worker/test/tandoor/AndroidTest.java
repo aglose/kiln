@@ -178,7 +178,7 @@ public final class AndroidTest {
                 .put("modified", "Screen.kt").put("modified", "Other.kt").put("witness", "Other.kt"));
             sig.recordLookup("Other.kt", "demo", null, "Widget");
             if (!mode.equals("silent")) sig.recordLookup("Screen.kt", "demo", null, "NewType");
-            if (!mode.equals("ordinary")) sig.recordLookup("Screen.kt", "demo", null, "Widget");
+            if (!mode.equals("ordinary") && !mode.equals("silent")) sig.recordLookup("Screen.kt", "demo", null, "Widget");
             if (mode.equals("new witness read")) sig.recordLookup("Other.kt", "demo", null, "NewType");
             if (mode.equals("whole")) sig.recordLookup("Graph.kt", "demo", null, "Widget");
             check("signature evidence " + mode, sig.save(saved, true, files) == mode.equals("ok"));

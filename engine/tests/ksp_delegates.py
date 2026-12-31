@@ -175,6 +175,13 @@ def check(root, metro, external, contributed=True):
         edits.append(("order of the interface", api, reordered))
     done = []
     for label, file, text in edits:
+        if label == "signature" and metro and external:
+            # An unrelated API edit advances the dependency snapshot without
+            # recompiling the library. Its next signature edit still needs
+            # the fingerprints and IC evidence from the last actual compile.
+            write(api, api.read_text() + "\nfun unrelated(): Int = 1\n")
+            why, _ = build(root, f"{name}, lookup skip")
+            assert ":api kotlin" in why and ":lib kotlin" not in why, why
         write(file, text)
         before = graph_time(root)
         why, files = build(root, f"{name}, {label}")

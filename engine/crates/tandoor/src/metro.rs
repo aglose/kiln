@@ -2,7 +2,7 @@
 //! Partial compilation can omit those reads when the graph lives elsewhere.
 use crate::{
     engine::{Engine, Rec, Res, Ver},
-    files::{err, remove},
+    files::remove,
     shape,
     worker::{Answer, Msg},
 };
@@ -120,22 +120,38 @@ pub fn eligible(old: &Rec, new: &Rec, keys: &[String]) -> Option<Edit> {
     Some(Edit { files, outside: None })
 }
 
+/// A compiler plugin's unlocated reads occur in every nonempty row.
+/// Unknown rows disqualify the entire attempt, unlike proven empty files.
+fn shared_reads(rows: &crate::lookups::Rows) -> Option<HashSet<u64>> {
+    let mut every: Option<HashSet<u64>> = None;
+    for row in rows.values() {
+        let row = row.as_ref()?;
+        if row.is_empty() { continue; }
+        if let Some(names) = &mut every {
+            // Names.java sorts the hashes as signed longs.
+            names.retain(|h| row.binary_search_by_key(&(*h as i64), |x| *x as i64).is_ok());
+        } else {
+            every = Some(row.iter().copied().collect());
+        }
+    }
+    every.filter(|set| !set.is_empty())
+}
+
 impl Engine {
     /// The same sources, with changes in ordinary functions only, and
     /// dependencies in which no name changed that a plugin may have read.
-    pub fn outside_metro(&self, at: &Path, m: &str, old: &Rec, new: &Rec, delegation: &crate::ksp::Delegation) -> Res<Option<Edit>> {
+    pub fn outside_metro(&self, at: &Path, old: &Rec, new: &Rec, delegation: &crate::ksp::Delegation) -> Res<Option<Edit>> {
         let changed: Vec<&String> = new.files.iter().filter(|(f, h)| old.files.get(*f) != Some(*h)).map(|x| x.0).collect();
         if old.key != new.key || !old.files.keys().eq(new.files.keys())
             || !old.saw.iter().map(|(id, _)| id).eq(new.saw.iter().map(|(id, _)| id))
             || old.compiled.len() != new.compiled.len()
             || changed.iter().any(|f| !new.frames.contains_key(*f) || old.frames.get(*f) != new.frames.get(*f)) { return Ok(None); }
-        let names = self.names(m);
-        if !names.known() || names.every.is_empty() { return Ok(None); }
+        let Ok(bytes) = fs::read(at.join("names")) else { return Ok(None) };
+        let Ok(rows) = crate::lookups::raw_rows(&bytes) else { return Ok(None) };
+        let Some(every) = shared_reads(&rows) else { return Ok(None) };
         let diff = self.changed_names(&old.saw, &new.saw, &self.kotlin_tools()?)?;
         let diff = diff.get().unwrap().as_ref().map_err(String::clone)?;
-        if !names.every.is_disjoint(diff) { return Ok(None); }
-        let path = at.join("names");
-        let Ok(rows) = crate::lookups::rows(&fs::read(&path).map_err(err(&path))?, Path::new("/dev/null")) else { return Ok(None) };
+        if !every.is_disjoint(diff) { return Ok(None); }
         // The smallest ones that nothing in this edit concerns.
         let mut calm: Vec<(usize, &String)> = rows.iter().filter_map(|(file, row)| {
             let row = row.as_ref().filter(|row| !row.is_empty())?;
@@ -148,7 +164,7 @@ impl Engine {
         let plain = |file: &str| fs::read(file).is_ok_and(|text| !text.contains(&b'@'));
         let witnesses: Vec<String> = calm.into_iter().map(|x| x.1).filter(|f| plain(f)).take(2).cloned().collect();
         if witnesses.is_empty() { return Ok(None); }
-        Ok(Some(Edit { files: vec![], outside: Some(Outside { every: names.every.clone(), witnesses }) }))
+        Ok(Some(Edit { files: vec![], outside: Some(Outside { every, witnesses }) }))
     }
 
     /// The caller owns the busy marker. Nothing is indexed, cached or made
@@ -236,6 +252,20 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn shared_lookups_require_complete_rows_and_java_order() {
+        let mut rows = crate::lookups::Rows::from([
+            ("a".into(), Some(vec![u64::MAX, 1, 2])),
+            ("b".into(), Some(vec![u64::MAX, 2, 3])),
+            ("empty".into(), Some(vec![])),
+        ]);
+        assert_eq!(shared_reads(&rows), Some(HashSet::from([u64::MAX, 2])));
+        rows.insert("unknown".into(), None);
+        assert_eq!(shared_reads(&rows), None);
+        rows.insert("unknown".into(), Some(vec![1]));
+        assert_eq!(shared_reads(&rows), None);
+    }
 
     #[test]
     fn expression_before_a_modified_declaration() {
