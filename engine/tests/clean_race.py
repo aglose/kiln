@@ -64,6 +64,13 @@ SDK = {
     KOTLINCONF: ["platforms;android-36", "platforms;android-37.2", "build-tools;36.0.0"],
 }
 LINT_SDK = "cmdline-tools;24.0"
+# The Android plugin checks a release build for fatal lint findings unless told not to. HomeSafe tells it, KotlinConf does not.
+# It always writes lint's XML, which the check of the outputs reads. And KotlinConf keeps the preview tools of its libraries to themselves.
+TOOLING = "[:libs.compose.ui.tooling]"
+KOTLINCONF_LINES = [
+    ("app/androidApp/tandoor.xdl", "androidApplication {\n", "androidApplication {\n  lint { checkReleaseBuilds true, xmlReport true }\n"),
+    *((f"app/{name}/tandoor.xdl", f"runtimeOnly {TOOLING}", f"runtimeClasspath {TOOLING}") for name in ("shared", "ui-components")),
+]
 
 # Each is Gradle with four workers, parallel projects and the project's own configuration cache. `tune` races them.
 PARALLEL = "-XX:+UseParallelGC -Dfile.encoding=UTF-8"
@@ -100,6 +107,10 @@ def order(index):
 def schedule(pairs, runner):
     """Neighbouring builds make a pair. Who starts changes with every pair and every runner."""
     return [(pair + 1, tool) for pair in range(pairs) for tool in order(pair + runner)]
+
+
+def lints(app, case):
+    return case == "lint" or app == KOTLINCONF and CASES[app][case][2]
 
 
 def config():
@@ -467,19 +478,7 @@ def prepare():
             if archive.wait():
                 raise Failed("git archive")
     if app == KOTLINCONF:
-        # The same generated project that the tests of the CI actions use, with its lock.
-        trees["tandoor"].rmdir()
-        (RACE / "bin").mkdir()
-        (RACE / "bin/tandoor").symlink_to(Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor")
-        run(RACE, dict(env, PATH=f"{RACE}/bin:{env['PATH']}"), [HERE / "kotlinconf_repository.sh", trees["tandoor"]], "KotlinConf project")
-        shutil.rmtree(trees["tandoor"] / ".git")
-        if case == "lint":
-            # The Android plugin always writes XML. Tandoor writes it only on request, and the check reads it.
-            file = trees["tandoor"] / FOLDER[app] / "tandoor.xdl"
-            text = file.read_text()
-            if text.count("androidApplication {\n") != 1:
-                raise Failed("unexpected build file")
-            file.write_text(text.replace("androidApplication {\n", "androidApplication {\n  lint { xmlReport true }\n"))
+        prepare_kotlinconf(trees["tandoor"], source, env)
     elif case == "optimized":
         prepare_optimized(trees)
     elif case == "bundle":
@@ -493,6 +492,21 @@ def prepare():
     wipe(HOME, STORE)
     HOME.mkdir()
     print("Prepared", app, case, "on", os.cpu_count(), "processors with", available(), "MiB free")
+
+
+def prepare_kotlinconf(tree, source, env):
+    """The generated project that the tests of the CI actions use, with three lines closer to what Gradle does."""
+    tree.rmdir()
+    run(RACE, env, [sys.executable, "-B", HERE / "kotlinconf_migrate.py", source, tree], "KotlinConf project")
+    for file, old, new in KOTLINCONF_LINES:
+        file = tree / file
+        text = file.read_text()
+        if text.count(old) != 1:
+            raise Failed("unexpected build file")
+        file.write_text(text.replace(old, new))
+    for variant in ("debug", "release"):
+        run(tree, env, [Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor", "lock", MODULE[KOTLINCONF], "--variant", variant], "lock")
+    shutil.rmtree(tree / ".tandoor", ignore_errors=True)
 
 
 def prepare_optimized(trees):
@@ -720,7 +734,7 @@ def finish(tool, pair, cache):
     downloads = gradle_home() / "caches/modules-2" if tool == "gradle" else STORE / "files"
     if downloads.is_dir() != (cache == "usual"):
         raise Failed("the cache was not in the state that this build is for")
-    install_sdk([*SDK[app], *([LINT_SDK] if tool == "tandoor" and case == "lint" else [])])
+    install_sdk([*SDK[app], *([LINT_SDK] if tool == "tandoor" and lints(app, case) else [])])
     mark("sdk")
     if tool == "tandoor":
         # The published engine nearest to the one in the race: its download and its checks take as long.
