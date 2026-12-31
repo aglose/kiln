@@ -468,7 +468,11 @@ impl Engine {
         for f in &c.jars { q = q.with("lib", s(f)); }
         for f in &processors { q = q.with("processor", s(f)); }
         q = q.with("processor-mark", hash(&sums));
-        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain([c.key.clone(), self.tool_sum("worker")]));
+        // A policy change must invalidate previous trust, including undo
+        // history. Keep it out of the processor's own options.
+        let declared = &m.features.ksp_declaration_providers;
+        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()])
+            .chain([c.key.clone(), self.tool_sum("worker"), hash(declared)]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
         let dirs: &[&str] = if schemas.is_some() { &["ksp", "schemas"] } else { &["ksp"] };
         let last = self.rec(&step);
@@ -478,7 +482,7 @@ impl Engine {
                 let state = old.ksp.as_ref().unwrap();
                 valid = Some(old);
                 if state.same_sources(old, &r)? && (old.saw == r.saw
-                    || state.unchanged_binaries(old, &r)
+                    || state.unchanged_binaries(old, &r, |a, b| self.same_ksp_classes(a, b))
                     || (state.known() && !self.ksp_reached(m, old, &r)?)) {
                     if old.saw != r.saw || old.files != r.files {
                         r.ksp = Some(state.clone());
@@ -556,7 +560,7 @@ impl Engine {
                 fs::create_dir_all(&out).map_err(err(&out))?;
                 let providers = answer.msg.list("provider").collect::<Vec<_>>();
                 known = external_only && ksp::known(&providers);
-                if !external_only && ksp::binary_declarations(&sums, &providers) {
+                if ksp::binary_declarations(declared, &providers) {
                     r.ksp.get_or_insert_with(Default::default).trust_binary_declarations();
                 }
                 let processor_sum = |id: &str| {

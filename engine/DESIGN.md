@@ -290,7 +290,22 @@ The worker validates the rows it already loaded for Kotlin's incremental merge. 
 
 For KSP, Tandoor records the providers the worker actually loaded. When every provider is recognized as declaration-based, a change inside a Kotlin block body or a simple single-line expression with a written return type can leave the generated files in place. Inferred expression types, annotations and Java files count in full. A project processor or an unknown provider can read the source text, so even a block edit runs it again. Kotlin still receives the complete source changes, including inline bodies, and runs Metro when configured.
 
-For dependency edits, [the KSP checks](crates/tandoor/src/ksp.rs) recognize four reviewed processor sets from the pinned DuckDuckGo checkout. Each fingerprint covers the ordered processor path, project class and resource contents, transitive libraries and providers actually loaded. Those processors use binary declarations from dependencies. Reuse requires identical local inputs and dependency order. Only Kotlin output directories may differ in content, and both their Kotlin member snapshots and class indexes must match. A new processor build or unrecognized provider keeps full invalidation. A cache hit alone supplies no evidence about loaded providers.
+### KSP dependency edits
+
+A processor can read local source text and still use only declarations from binary dependencies. After reviewing the processors in a module, list their exact provider class names in its `tandoor.xdl`. For example, a module that uses one project processor and Room could include this setting.
+
+```xdl
+kspDeclarationProviders [
+  "example.codegen.Provider",
+  "androidx.room.RoomKspProcessor$Provider"
+]
+```
+
+Use the binary names registered in `META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider`, including the `$` for nested classes. The setting can also go in a `Module` default. It is a promise that these providers use only externally visible declarations from dependencies. Leave out processors that inspect bytecode, private implementation details or resources. Review the promise again after upgrades because a provider can change behavior without changing its name.
+
+This extra reuse is off by default. [The engine](crates/tandoor/src/ksp.rs) needs a successful KSP run that loaded at least one provider and found every provider on the list, including transitive ones. A cache hit alone supplies no such evidence. Changing the list, processor code, processor classpath or options invalidates that evidence. A module with an unlisted provider retains its usual invalidation rules.
+
+Reuse requires identical local sources and schemas, intact outputs and unchanged dependency order. Only Kotlin output directories may differ. Their Kotlin member snapshots and class declarations must match. If a class index changes, Tandoor compares the classes, member shapes, declaration types and supertypes, ignoring strings and references found only in method bodies. The setting never grants permission to ignore local source edits.
 
 Tandoor keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. This includes undoing a dependency edit. Each entry records the full content of every dependency by hash and retains its own evidence about which processors ran. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
 
@@ -301,6 +316,8 @@ python3 tests/ksp_edits.py --files 300 --rounds 3
 python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
 python3 tests/ksp_edits.py --files 6 --custom
 ```
+
+### Kotlin compiler reuse
 
 For KMP compilation, Tandoor records which source paths came from the common Kotlin roots during the normal source scan. It passes those Kotlin files to the compiler in root order. This avoids a second directory walk and preserves repeated paths when declared roots overlap.
 

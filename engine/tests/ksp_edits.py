@@ -177,8 +177,8 @@ class Provider : SymbolProcessorProvider {
     shutil.rmtree(root / ".tandoor/debug")
     assert build(root, "external clean", *flags)[2] == edited
 
-    # A project processor can inspect dependency bodies. Each new version
-    # must run it, even with the same ABI. Only exact undo can restore.
+    # A project processor without a contract might inspect dependency bodies.
+    # Each new version must run it, even with the same ABI.
     dependency = root / "api/src/main/kotlin/Api.kt"
     base = dependency.read_text()
     def revision(value):
@@ -195,6 +195,51 @@ class Provider : SymbolProcessorProvider {
     assert "restore" in steps and undo == two
     shutil.rmtree(root / ".tandoor/debug")
     assert build(root, "dependency clean", *flags)[2] == undo
+
+    # This processor reads local text, but only needs binary declarations
+    # from dependencies. Room shares the KSP invocation and must opt in too.
+    original = config.read_text()
+    def declare(providers):
+        write(config, original.replace("androidApplication {",
+              "androidApplication {\n  kspDeclarationProviders " + json.dumps(providers)))
+
+    declare(["custom.Provider"])
+    assert ":app ksp" in build(root, "partial contract")[1]
+    revision("four")
+    assert ":app ksp" in build(root, "missing provider", *flags)[1]
+
+    declare(["custom.Provider", "androidx.room.RoomKspProcessor$Provider"])
+    assert ":app ksp" in build(root, "all providers")[1]
+    revision("five")
+    _, steps, skipped = build(root, "declared body", *flags)
+    assert ":api kotlin" in steps and ":app ksp" not in steps
+    shutil.rmtree(root / ".tandoor/debug")
+    assert build(root, "declared clean", *flags)[2] == skipped
+    write(source, data(1, block=4))
+    assert ":app ksp" in build(root, "local text", *flags)[1]
+    write(dependency, dependency.read_text() + "class Added\n")
+    assert ":app ksp" in build(root, "binary API", *flags)[1]
+    write(processor, processor.read_text().replace("cache: List<Int>", "cache: List<Long>"))
+    assert ":app ksp" in build(root, "processor edit", *flags)[1]
+    write(config, original)
+    assert ":app ksp" in build(root, "remove contract")[1]
+
+    # With no contract the processor can legitimately observe method code.
+    # Make this observable in the generated source as well as the step log.
+    binary = root / ".tandoor/debug/api/kotlin/edits/api/ApiKt.class"
+    reader = processor.read_text().replace(
+        "val value = ", f"val code = File({json.dumps(str(binary))}).readBytes().contentHashCode()\n"
+        "                val value = ").replace("val cache:", "val code = $code; val cache:")
+    write(processor, reader)
+    revision("six")
+    _, steps, six = build(root, "bytecode reader", *flags)
+    assert ":app ksp" in steps
+    revision("seven")
+    _, steps, seven = build(root, "untrusted body", *flags)
+    assert ":app ksp" in steps
+    assert any(p.endswith("/Generated.kt") and six[p] != seven[p] for p in six)
+    shutil.rmtree(root / ".tandoor/debug")
+    assert build(root, "bytecode clean", *flags)[2] == seven
 
 
 def run(root, args):

@@ -21,6 +21,14 @@ python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profil
 
 Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run. The harness clones the pinned checkout into a temporary folder and uses the [same strict migration](tests/duckduckgo_build.py) as the debug comparison. It replaces the imperative config patch task in that copy, disables the proprietary font and refuses any blocking import gap. The first build needs network access. Remove the temporary checkout and caches in `$work` once you have saved the report.
 
+## Profile KSP dependency edits
+
+Run the profiler with `--modules common-utils`, then repeat with `--modules common-utils --ksp-declarations`. The second run adds [the reviewed provider list](tests/duckduckgo_profile.py) to the temporary import. The report records the setting as `ksp_declarations`. Both runs check the changed APK against a clean build. Compare the number of KSP steps, including restorations, across modules. The flag also works with `--metro`.
+
+The [provider contract](DESIGN.md#ksp-dependency-edits) applies only to binary dependencies. Review the fixture list when changing the pinned revision. Normal import leaves this optimization off.
+
+In a local comparison on the pinned checkout, the common-utils body edit ran 60 KSP steps by default and one with the declaration list. The signed APK, all 1,529 generated files and all 1,776 lookup rows in the three profiled modules matched an independent clean build. The two edits shared a compiler JVM and the default ran first, so use the step counts for this comparison.
+
 ## Profile Metro edits and undo
 
 Use the same setup and append `--metro` to the profiler command for a longer warm sequence. Use the same profiler revision with both release binaries. This mode includes a second edit to the same app method, a redundant `toString()` call in `AutoCompleteScorer`, an alias for `HorizontalDivider` and a wildcard import in DuckChat's `PastedTextSheet`. It also applies the edits together, using the first version of the app method. Every edit must compile its target. Import-only edits can produce identical bytecode.
@@ -55,7 +63,7 @@ A focused run compared the earlier PR build (`8e160a6`) and the updated release 
 | App alias | 43.16 | 12.77 | Kotlin verified the import and local receiver probes without a full retry. |
 | App warning | 63.78 | 26.34 | Kotlin kept the unrelated `Uri.toString` read and emitted the warning once without a full retry. |
 
-These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. The KSP shortcut covers four exact processor sets on the pinned checkout. A change to a processor binary, its dependencies or the loaded providers keeps the full check.
+These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. This earlier run used four pinned processor sets. To reproduce the KSP optimization with the current engine, pass `--ksp-declarations`.
 
 The profiler summary now counts KSP steps across modules, including restorations, and full retries after Metro lookup checks. DuckChat still recompiles the whole module when Kotlin could change the method order of generated delegates.
 

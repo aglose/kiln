@@ -1,12 +1,12 @@
 //! Reuse only complete KSP runs. A processor may read source text directly or
 //! aggregate the whole module, regardless of the dependencies it reports.
 use crate::{
-    engine::{hash, Engine, Rec, Res},
+    engine::{hash, Classes, Engine, Rec, Res, Ver},
     files::{err, remove},
     shape,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
 
 /// A delegation to a class-path interface always sees a binary declaration.
 /// A local one can see source on a clean build and a class file on an edit.
@@ -75,25 +75,11 @@ struct Previous {
     binary_declarations: bool,
 }
 
-// Pin the complete ordered processor path, including project class files,
-// generated services, transitive jars and the actual ServiceLoader result.
-// Only the absolute directory roots vary between checkouts. The ordinary
-// step key still includes those roots, processor options and worker version.
-fn processor_id(sums: &[String], providers: &[&str]) -> String {
-    hash(sums.iter().map(|s| if Path::new(s).is_absolute() { "dir" } else { s.as_str() })
-        .chain(["providers"]).chain(providers.iter().copied()))
-}
-
-// DuckDuckGo Android ab60c8c9. The project processors query annotated
-// declarations and sentinel classes. Room and Glide also inspect types
-// and package members. None of these sets is trusted for source edits.
-pub fn binary_declarations(sums: &[String], providers: &[&str]) -> bool {
-    matches!(processor_id(sums, providers).as_str(),
-        "01ea1f6438ca52153985fd8a6b4acfa1" | // codegen
-        "8bd50babb9c9649e1c64ad7bb0177861" | // codegen + Room 2.8.4
-        "85f15328d933c649d016e4cbfd9f2191" | // codegen + Room + Glide 4.16.0
-        "48a3e9949b22869c4a2c0d52b95c8c60"   // content-scope privacy features
-    )
+// Trust only the module's explicit contract and the actual ServiceLoader
+// result. Transitive providers participate even when absent from the direct
+// dependencies. A cache hit alone supplies no evidence about the providers.
+pub fn binary_declarations(declared: &BTreeSet<String>, providers: &[&str]) -> bool {
+    !providers.is_empty() && providers.iter().all(|p| !p.is_empty() && declared.contains(*p))
 }
 
 pub fn known(providers: &[&str]) -> bool {
@@ -256,17 +242,40 @@ impl Engine {
     }
 }
 
+// The full index includes string literals and class references from code.
+// Declaration-only providers can ignore those mentions.
+fn same_declarations(before: &Classes, after: &Classes) -> bool {
+    before.len() == after.len() && before.iter().all(|(name, a)| {
+        after.get(name).is_some_and(|b| {
+            a.shape != "-" && !a.shape.is_empty() && a.shape == b.shape
+                && a.declared == b.declared && a.supers == b.supers
+        })
+    })
+}
+
+impl Engine {
+    pub fn same_ksp_classes(&self, a: &Ver, b: &Ver) -> bool {
+        match (self.classes(a), self.classes(b)) {
+            (Ok(before), Ok(after)) => same_declarations(&before, &after),
+            _ => false,
+        }
+    }
+}
+
 impl State {
     pub fn trust_binary_declarations(&mut self) {
         self.binary_declarations = true;
     }
 
-    pub fn unchanged_binaries(&self, old: &Rec, new: &Rec) -> bool {
+    pub fn unchanged_binaries(
+        &self, old: &Rec, new: &Rec, same_classes: impl Fn(&Ver, &Ver) -> bool,
+    ) -> bool {
         self.binary_declarations && old.files == new.files && old.saw.len() == new.saw.len()
             && old.saw.iter().zip(&new.saw).all(|((a, x), (b, y))| {
                 a == b && (x == y || (a.ends_with(" kotlin")
                     && !x.snap.is_empty() && x.snap == y.snap
-                    && !x.classes.is_empty() && x.classes == y.classes))
+                    && !x.classes.is_empty() && !y.classes.is_empty()
+                    && (x.classes == y.classes || same_classes(x, y))))
             })
     }
 
@@ -330,20 +339,43 @@ mod tests {
     }
 
     #[test]
-    fn project_processor_identity_includes_code_dependencies_and_providers() {
-        let mut path = vec!["/build/proc".into(), "Reader.class".into(), "bytes".into(), "jar".into()];
-        let id = processor_id(&path, &["Reader"]);
-        path[0] = "/elsewhere/proc".into();
-        assert_eq!(id, processor_id(&path, &["Reader"]));
-        assert_ne!(id, processor_id(&path, &["Reader", "Other"]));
-        for i in 1..path.len() {
-            let mut changed = path.clone();
-            changed[i].push('x');
-            assert_ne!(id, processor_id(&changed, &["Reader"]));
+    fn binary_declarations_require_every_loaded_provider() {
+        let declared = BTreeSet::from(["example.Provider".into(), "other.Outer$Provider".into()]);
+        assert!(binary_declarations(&declared, &["example.Provider"]));
+        assert!(binary_declarations(&declared, &["other.Outer$Provider", "example.Provider"]));
+        assert!(!binary_declarations(&declared, &[]));
+        assert!(!binary_declarations(&BTreeSet::new(), &["example.Provider"]));
+        assert!(!binary_declarations(&declared, &["example.Provider", "transitive.Reader"]));
+        assert!(!binary_declarations(&declared, &["other.Outer.Provider"]));
+        assert!(!binary_declarations(&declared, &["example.ProviderExtra"]));
+    }
+
+    #[test]
+    fn declaration_comparison_only_ignores_body_mentions() {
+        use crate::engine::Class;
+        let class = Class {
+            shape: "members".into(), declared: vec!["api/Type".into()],
+            supers: vec!["api/Base".into()], mentioned: vec!["old".into()],
+        };
+        let before = Classes::from([("api/Owner".into(), class)]);
+        let mut after = before.clone();
+        after.get_mut("api/Owner").unwrap().mentioned = vec!["new".into()];
+        assert!(same_declarations(&before, &after));
+        for modify in [
+            (|c: &mut Class| c.shape.push('x')) as fn(&mut Class),
+            |c| c.declared.clear(),
+            |c| c.supers.clear(),
+        ] {
+            let mut changed = after.clone();
+            modify(changed.get_mut("api/Owner").unwrap());
+            assert!(!same_declarations(&before, &changed));
         }
-        path.reverse();
-        assert_ne!(id, processor_id(&path, &["Reader"]));
-        assert!(!binary_declarations(&path, &["androidx.room.RoomKspProcessor$Provider"]));
+        let mut unknown = before.clone();
+        unknown.get_mut("api/Owner").unwrap().shape = "-".into();
+        assert!(!same_declarations(&unknown, &unknown));
+        let renamed = Classes::from([("api/Other".into(), before["api/Owner"].clone())]);
+        assert!(!same_declarations(&before, &renamed));
+        assert!(!same_declarations(&before, &Classes::new()));
     }
 
     #[test]
@@ -355,9 +387,9 @@ mod tests {
         let mut new = old.clone();
         new.saw[0].1.all = "new body".into();
         let mut state = State::default();
-        assert!(!state.unchanged_binaries(&old, &new));
+        assert!(!state.unchanged_binaries(&old, &new, |_, _| false));
         state.trust_binary_declarations();
-        assert!(state.unchanged_binaries(&old, &new));
+        assert!(state.unchanged_binaries(&old, &new, |_, _| false));
         assert!(!state.known());
         for mutate in [
             (|r: &mut Rec| r.saw.reverse()) as fn(&mut Rec),
@@ -368,11 +400,11 @@ mod tests {
         ] {
             let mut changed = new.clone();
             mutate(&mut changed);
-            assert!(!state.unchanged_binaries(&old, &changed));
+            assert!(!state.unchanged_binaries(&old, &changed, |_, _| false));
         }
         old.saw[0].1.classes.clear();
         new.saw[0].1.classes.clear();
-        assert!(!state.unchanged_binaries(&old, &new));
+        assert!(!state.unchanged_binaries(&old, &new, |_, _| false));
     }
 
     #[test]

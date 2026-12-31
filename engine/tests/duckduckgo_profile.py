@@ -48,6 +48,30 @@ EXTRA = {
 }
 METRO_EDITS = ["app", "app again", "duckchat-impl", "common-utils", "warning", "alias", "wildcard", "combined"]
 
+# Reviewed for the pinned fixture only. Never infer this contract during import.
+DECLARATION_PROVIDERS = [
+    "com.duckduckgo.codegen.ksp.ContributeToActivityStarterProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesActivePluginPointProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesPluginPointProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesRemoteFeatureProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesServiceApiProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesSubComponentProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesViewModelProcessorProvider",
+    "com.duckduckgo.codegen.ksp.ContributesWorkerProcessorProvider",
+    "com.duckduckgo.contentscopeprivacyfeatures.ksp.ContentScopePrivacyFeatureProcessorProvider",
+    "com.bumptech.glide.annotation.ksp.GlideSymbolProcessorProvider",
+    "androidx.room.RoomKspProcessor$Provider",
+]
+
+
+def declare_ksp_providers(root):
+    config = root / "tandoor.xdl"
+    text = config.read_text()
+    if text.count("Module {") != 1 or "kspDeclarationProviders" in text:
+        raise RuntimeError("Expected one unconfigured Module default in the pinned import")
+    declaration = "kspDeclarationProviders " + json.dumps(DECLARATION_PROVIDERS)
+    config.write_text(text.replace("Module {", "Module { " + declaration + ","))
+
 
 @contextmanager
 def edited(root, case):
@@ -292,6 +316,8 @@ def summary(samples, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    parser.add_argument("--ksp-declarations", action="store_true",
+                        help="Declare the reviewed KSP providers in this temporary import")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--metro", action="store_true", help="Profile Metro imports and warnings and verify the combined edit")
     mode.add_argument("--modules", nargs="+", choices=list(EDITS), default=list(EDITS))
@@ -301,12 +327,14 @@ def main():
         root = Path(workspace).resolve() / "project"
         os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         prepare(args.source.resolve(), root, VARIANT)
+        if args.ksp_declarations:
+            declare_ksp_providers(root)
         samples = profile(root, args.modules, metro=args.metro)
         report = dict(revision=REVISION, variant=VARIANT, machine=platform.machine(),
                       system=platform.system(), cpu_count=os.cpu_count(),
                       tandoor_sha256=sha256(Path(shutil.which("tandoor"))),
                       threads=os.getenv("TANDOOR_THREADS"), heap=os.getenv("TANDOOR_HEAP"),
-                      samples=samples)
+                      ksp_declarations=args.ksp_declarations, samples=samples)
         args.report.write_text(json.dumps(report, indent=2) + "\n")
         if path := os.getenv("GITHUB_STEP_SUMMARY"):
             with open(path, "a") as output:
