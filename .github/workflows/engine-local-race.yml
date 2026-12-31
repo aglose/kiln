@@ -3,7 +3,10 @@ run-name: Local edit race, ${{ inputs.app }} against ${{ inputs.candidate }}
 on:
   workflow_dispatch:
     inputs:
-      app: { type: choice, options: [all, kotlinconf, duckduckgo, homesafe], default: all }
+      app: { type: choice, options: [duckduckgo], default: duckduckgo }
+      screen: { type: boolean, default: true }
+      base: { type: string, default: main }
+      delegates: { type: string, default: main }
       baseline: { type: string, default: main }
       candidate: { type: string, default: 6b3cd42d6786974ab57f8998f2cd504a6d7dcbfb }
       app_only: { description: "Only time app body, undo and app signature", type: boolean, default: false }
@@ -15,8 +18,10 @@ permissions: { contents: read }
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 55
     outputs:
+      base: ${{ steps.compile.outputs.base }}
+      delegates: ${{ steps.compile.outputs.delegates }}
       baseline: ${{ steps.compile.outputs.main }}
       candidate: ${{ steps.compile.outputs.candidate }}
     steps:
@@ -27,9 +32,16 @@ jobs:
         with: { persist-credentials: false, path: main, ref: "${{ inputs.baseline }}" }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { persist-credentials: false, path: candidate, ref: "${{ inputs.candidate }}" }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: '!inputs.screen'
+        with: { persist-credentials: false, path: base, ref: "${{ inputs.base }}" }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: '!inputs.screen'
+        with: { persist-credentials: false, path: delegates, ref: "${{ inputs.delegates }}" }
       - id: compile
         run: |
-          for tool in main candidate; do
+          for tool in main base delegates candidate; do
+            if [[ "${{ inputs.screen }}" == true && "$tool" != main ]]; then continue; fi
             cargo build --release --locked -p tandoor --manifest-path "$tool/engine/Cargo.toml"
             mkdir -p "bin/$tool"
             cp "$tool/engine/target/release/tandoor" "bin/$tool/"
@@ -42,7 +54,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         app: ${{ fromJSON(inputs.app == 'all' && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
         runner: ${{ fromJSON(inputs.runners == '2' && '[0,1]' || '[0]') }}
@@ -55,6 +67,9 @@ jobs:
       RUNNER_INDEX: ${{ matrix.runner }}
       SMALL: ${{ inputs.small }}
       REVERSE: ${{ inputs.reverse }}
+      SCREEN: ${{ inputs.screen }}
+      BASE_SHA: ${{ needs.build.outputs.base }}
+      DELEGATES_SHA: ${{ needs.build.outputs.delegates }}
       MAIN_SHA: ${{ needs.build.outputs.baseline }}
       CANDIDATE_SHA: ${{ needs.build.outputs.candidate }}
       GRADLE_OPTS: -Dorg.gradle.workers.max=4
@@ -101,13 +116,13 @@ jobs:
           python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${sdk[@]}"
       - name: Alternate five editing sessions and check clean APKs
         run: |
-          command=(python3 -Bu harness/engine/tests/local_race.py)
+          command=(python3 -Bu harness/engine/tests/ddg_stack.py)
           if [[ "$SMALL" == true ]]; then
             sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
               -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 \
               env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" \
               APP="$APP" APP_ONLY="$APP_ONLY" STRUCTURAL="$STRUCTURAL" RUNNER_INDEX="$RUNNER_INDEX" RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-              MAIN_SHA="$MAIN_SHA" CANDIDATE_SHA="$CANDIDATE_SHA" SMALL=true REVERSE="$REVERSE" \
+              BASE_SHA="$BASE_SHA" DELEGATES_SHA="$DELEGATES_SHA" SCREEN="$SCREEN" MAIN_SHA="$MAIN_SHA" CANDIDATE_SHA="$CANDIDATE_SHA" SMALL=true REVERSE="$REVERSE" \
               GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" GRADLE_OPTS=-Dorg.gradle.workers.max=2 \
               "${command[@]}"
           else

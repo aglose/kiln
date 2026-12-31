@@ -134,6 +134,7 @@ def app_profile(steps):
         "full compilation after Metro lookup check": "retry",
         "full compilation for module-wide Metro lookups": "full-metro",
         "full compilation for generated Kotlin delegation": "full-delegation",
+        "incremental Kotlin for an edit outside Metro": "verified-signature",
         "incremental Kotlin for Metro body edit": "incremental-body",
         "incremental Kotlin for Metro reference change": "incremental-reference",
         "restored previous": "restored",
@@ -335,7 +336,7 @@ def import_duckduckgo(source, tree):
             time.sleep(90 * (attempt + 1))
 
 
-def prepare_projects(app, temp, structural=False):
+def prepare_projects(app, temp, structural=False, stack=False):
     source = Path("source").resolve()
     tree = temp / "project"
     home = "ddg-gradle" if app == "duckduckgo" else "gradle-home"
@@ -373,6 +374,11 @@ def prepare_projects(app, temp, structural=False):
             arm.common_ic = name == "gradle-ic"
             arm.env["GRADLE_USER_HOME"] = str(temp / (name + "-home"))
             extra[name] = arm
+    if stack:
+        for name in ("base", "delegates"):
+            path = temp / (name + "-tree")
+            shutil.copytree(tree, path, symlinks=True)
+            extra[name] = Arm(name, Edits(path, app), temp)
     fixtures = [Edits(path, app) for path in (gradle, tree, other)]
     if structural:
         for edits in fixtures:
@@ -386,7 +392,7 @@ def prepare_projects(app, temp, structural=False):
 
 
 def columns(samples):
-    return tuple(t for t in ("gradle-project", "gradle", "gradle-ic", "main", "candidate") if t in samples[0])
+    return tuple(t for t in ("gradle-project", "gradle", "gradle-ic", "main", "base", "delegates", "candidate") if t in samples[0])
 
 
 def ranking(samples):
