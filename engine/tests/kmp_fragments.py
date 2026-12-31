@@ -177,7 +177,11 @@ inline fun label(f: (String) -> String) = f("initial")
     helper = helper.rename(common / "Renamed.kt")
     compare("renamed file", whole=True)
     helper.unlink()
-    compare("deleted file", whole=True)
+    restored = compare("deleted file", whole=True)
+    # Deletion may restore a complete cached result without the compiler's
+    # IC files. Establish a fresh graph before testing the warning retry.
+    banner.write_text(BANNER.replace("revision-000", "after-deletion"))
+    compare("seed after deletion", whole="restored from the action cache" in restored["why"])
     # A new warning must discard the trial, rebuild, show the diagnostic
     # exactly once and leave no evidence to trust a subsequent partial edit.
     banner.write_text(BANNER.replace("label()", "oldLabel()"))
