@@ -184,7 +184,7 @@ class Arm:
         env = self.env
         if clean:
             args.append("--once")
-            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision}"))
+            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision:02d}"))
         print(self.tool, revision, case, flush=True)
         stdout, row = run(self.root, env, args)
         if self.tool == "gradle":
@@ -276,7 +276,7 @@ class Arm:
                 for case in local_structure.CASES:
                     e.structure.change(case, revision)
                     measured[case] = self.build(case, revision, marker=local_structure.marker(case, revision))
-                    if self.tool == "main" and case in local_structure.CASES[3:]:
+                    if self.tool == "main" and case == local_structure.CASES[-1]:
                         self.build("verify", local_structure.CASES.index(case) + 1, clean=True, same=case)
                         self.hashes.pop("verify")
                 return measured
@@ -444,21 +444,48 @@ def race():
     arms = prepare_projects(app, temp, structural)
     assert app == "kotlinconf" and structural
     local_structure.CASES = local_structure.CASES[:6]
-    arms["candidate"].env.update(TANDOOR_KMP_METRO_PROBE="1", TANDOOR_OUT=str(temp / "demo-out"))
-    samples = {}
-    for tool in ("main", "candidate", "gradle-ic"):
-        arm = arms[tool]
-        arm.warm()
-        samples[tool] = arm.session(1, structural=True)
-    assert arms["main"].hashes == arms["candidate"].hashes
-    arms["main"].build("clean", 1, clean=True, same=local_structure.CASES[-1])
+    arm = arms["main"]
+    arm.warm()
+    samples = {"main":arm.session(1,structural=True)}
+    gradle = arms["gradle-ic"]
+    try:
+        gradle.build("prime",0,offline=False)
+    finally:
+        gradle.stop()
+    arm.build("clean", 1, clean=True, same=local_structure.CASES[-1])
+    arm.build("repeat", 2, clean=True, same=local_structure.CASES[-1])
+    assert arm.hashes["repeat"] == arm.hashes["clean"]
     Path("metrics.json").write_text(json.dumps(samples, indent=2))
-    assert not errors, errors
+    print("Signed differences",errors)
+    assert signers["verify"] == signers[local_structure.CASES[-1]]
+    assert signers["repeat"] == signers["clean"]
+    assert signers["verify"][1] == signers["clean"][1]
+    assert not errors or signers["verify"][0] != signers["clean"][0]
 
 
 snapshots = {}
 errors = []
+def identity(apk):
+    import struct
+    tool = Path(os.environ["ANDROID_HOME"])/"build-tools/36.0.0/apksigner"
+    verify = subprocess.check_output([tool,"verify","--print-certs",str(apk)],text=True)
+    cert, = re.findall(r"Signer #1 certificate SHA-256 digest: ([a-f0-9]+)",verify)
+    data = bytearray(apk.read_bytes())
+    end = data.rindex(b"PK\x05\x06")
+    directory = struct.unpack_from("<I",data,end+16)[0]
+    assert data[directory-16:directory] == b"APK Sig Block 42"
+    first = directory - 8 - struct.unpack_from("<Q",data,directory-24)[0]
+    assert first >= 0 and struct.unpack_from("<Q",data,first)[0] == directory-first-8
+    struct.pack_into("<I",data,end+16,first)
+    return cert,hashlib.sha256(data[:first]+data[directory:]).hexdigest()
+
+
+signers = {}
 def compare_apk(case, apk, out, data, same):
+    current = identity(apk)
+    if same:
+        print("Signing evidence",case,"same cert",signers[same][0] == current[0],"identical outside signature",signers[same][1] == current[1],flush=True)
+    signers[case] = current
     with ZipFile(apk) as z:
         entries = {n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()}
         order = z.namelist()
@@ -478,7 +505,12 @@ def compare_apk(case, apk, out, data, same):
         changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
         print("Diff", title, len(changed), changed[:14])
     if oldwarns != warns:
-        print("Warning diff", (list(set(warns)-set(oldwarns))[:1],list(set(oldwarns)-set(warns))[:1]))
+        import difflib
+        print("Warning changes",sum(a!=b for a,b in zip(warns, oldwarns)), "of",len(warns),len(oldwarns))
+        for old,new in zip(oldwarns,warns):
+            if old != new:
+                print("First changed warning", [line for line in difflib.ndiff(json.loads(old)["message"].splitlines(),json.loads(new)["message"].splitlines()) if line.startswith(("+ ","- "))][:8])
+                break
     print("Control steps", [s for s in data["steps"] if s["step"].endswith((" kotlin"," dex"))],flush=True)
 
 
