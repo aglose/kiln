@@ -13,10 +13,10 @@ import clean_race as race
 import homesafe_defaults as limits
 
 
-def outputs(report):
-    """Compare signed bytes, all shrink outputs, install profiles and diagnostics."""
-    if report["ok"] is not True or report["signed"] is not True:
-        raise ValueError("expected a signed build")
+def outputs(report, *, signed):
+    """Compare complete archives, all shrink outputs, install profiles and diagnostics."""
+    if report["ok"] is not True or report["signed"] is not signed:
+        raise ValueError("unexpected signing mode")
     product = race.APP / (report.get("bundle") or report["apk"])
     folder = product.parent
     files = [product, folder / "mapping.txt", folder / "r8/r8.json", folder / "r8/mapping.txt"]
@@ -34,8 +34,7 @@ def check(engine, offline=True, small=False):
     env = race.environment("tandoor")
     events = race.RACE / "events"
     if small:
-        limits.SCOPE = ["MemoryMax=8G", "MemorySwapMax=0", "CPUQuota=200%"]
-        command = limits.scoped(command, env, events)
+        command = limits.scoped(command, env, events, scope=["MemoryMax=8G", "MemorySwapMax=0", "CPUQuota=200%"])
     # Record only the flags under test. The worker for R8 lives for one step.
     seen, done = set(), Event()
 
@@ -66,15 +65,17 @@ def check(engine, offline=True, small=False):
             raise ValueError("expected a two-CPU 8 GiB build without OOM kills")
     if seen != ({4} if engine == "tandoor" and not small else {0}):
         raise ValueError("unexpected R8 JVM policy")
-    return outputs(report)
+    return outputs(report, signed=race.config()[0] == race.HOMESAFE)
 
 
 def compare(reference, control, candidate):
     # Compare everything, including the resource shrinker's debug log. Report
     # separately when that file varies even between clean runs of the old engine.
     debug = Path("r8/resources.txt")
+
     def differences(a, b):
         return {p for p in a.keys() | b.keys() if a.get(p) != b.get(p)}
+
     old, new = differences(reference[0], control[0]), differences(control[0], candidate[0])
     for label, changes in (("baseline repeats", old), ("candidate vs baseline", new)):
         print(label, "resource debug log changed", debug in changes,
@@ -82,7 +83,7 @@ def compare(reference, control, candidate):
     if reference[1] != control[1] or control[1] != candidate[1]:
         raise ValueError("warnings differ")
     if (old | new) - {debug}:
-        raise ValueError("signed product, R8 output or profile differs")
+        raise ValueError("product, R8 output or profile differs")
     if debug in old | new:
         if debug not in old or not all(debug in item[0] for item in (reference, control, candidate)):
             raise ValueError("resource debug log missing or changed only with candidate")
@@ -90,7 +91,6 @@ def compare(reference, control, candidate):
 
 
 def main():
-    race.prepare()
     app, case, *_ = race.config()
     reference = check("baseline", offline=False)
     names = ("baseline", "tandoor") if case == "optimized" else ("tandoor", "baseline")
@@ -102,8 +102,8 @@ def main():
 
 
 if __name__ == "__main__":
+    race.prepare()
     try:
         main()
     finally:
-        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-            race.wipe(race.RACE)
+        race.wipe(race.RACE)
