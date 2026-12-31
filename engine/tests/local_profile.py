@@ -27,6 +27,10 @@ def main():
                 n = r + again if case.endswith("body") else (r + (3 if again else 0)) % 7
                 arm.edits.change(case, n)
                 row = arm.build(case.replace("-signature", " signature"), n)
+                trace = Path('/tmp/apk-trace.txt')
+                if trace.exists():
+                    print(trace.read_text(), end='')
+                    trace.unlink()
                 steps = sorted(seen[-1], key=lambda s: -s["seconds"])
                 print(f"@@ {app} server {r} {'again ' if again else ''}{case} {row['seconds']} steps {len(steps)}")
                 for s in steps[:26 if app == 'duckduckgo' else 14]:
