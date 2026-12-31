@@ -86,7 +86,9 @@ GRADLE = {
     "6g, Kotlin daemon with C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} {PARALLEL}", f"-Pkotlin.daemon.jvmargs=-Xmx4g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}"],
     "6g, Kotlin inside, room, C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}", IN_PROCESS],
 }
+# The fastest of them for each case, by `tune`. Where much runs besides Kotlin, HomeSafe's lint and R8 repay the thorough compiler.
 CHOSEN = {(app, case): "6g, Kotlin inside, room, C1" for app in CASES for case in CASES[app]}
+CHOSEN |= {(HOMESAFE, case): "6g, Kotlin daemon with C1" for case in ("lint", "optimized", "bundle")}
 
 # What the time of a step mostly is. The first six are programs that both tools run.
 KINDS = {
