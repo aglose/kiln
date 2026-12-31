@@ -1,26 +1,58 @@
 [
  {
   "app": "homesafe",
+  "case": "debug",
+  "runner": 1,
+  "settings": "gradle,off,program",
+  "from": 52965848610
+ },
+ {
+  "app": "homesafe",
   "case": "optimized",
   "runner": 1,
-  "settings": "off,later"
+  "settings": "gradle,off,program",
+  "from": 52965848610
  },
  {
   "app": "kotlinconf",
   "case": "optimized",
   "runner": 1,
-  "settings": "off,later"
+  "settings": "gradle,off,program",
+  "from": 52965848610
+ },
+ {
+  "app": "kotlinconf",
+  "case": "debug",
+  "runner": 1,
+  "settings": "gradle,off,program",
+  "from": 52965848610
+ },
+ {
+  "app": "homesafe",
+  "case": "debug",
+  "runner": 2,
+  "settings": "gradle,off,program",
+  "from": 52965848610
  },
  {
   "app": "homesafe",
   "case": "optimized",
   "runner": 2,
-  "settings": "off,later"
+  "settings": "gradle,off,program",
+  "from": 52965848610
  },
  {
   "app": "kotlinconf",
   "case": "optimized",
   "runner": 2,
-  "settings": "off,later"
+  "settings": "gradle,off,program",
+  "from": 52965848610
+ },
+ {
+  "app": "kotlinconf",
+  "case": "debug",
+  "runner": 2,
+  "settings": "gradle,off,program",
+  "from": 52965848610
  }
 ]
