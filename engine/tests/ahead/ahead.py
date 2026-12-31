@@ -208,8 +208,14 @@ def lint():
         # The same report in one lane, once, twice and four times: what the next ones take is the warm time.
         for n in (1, 2, 4):
             start = time.monotonic()
-            r = subprocess.run([JAVA21 / "bin/java", *args[:at + 1], "1", *jobs * n], cwd=cwd, stdin=subprocess.PIPE, capture_output=True)
-            say(what="lint", setting=f"{len(jobs)} reports, {n} times", seconds=round(time.monotonic() - start, 2), code=r.returncode)
+            # Lint ends when its input does, so that stays open.
+            log = open(WORK / "lint.log", "w+b")
+            p = subprocess.Popen([JAVA21 / "bin/java", *args[:at + 1], "1", *jobs * n], cwd=cwd, stdin=subprocess.PIPE, stdout=log, stderr=log)
+            watch = Watch(p.pid)
+            code = p.wait()
+            watch.go = False
+            log.seek(0)
+            say(what="lint", setting=f"{len(jobs)} reports, {n} times", seconds=round(time.monotonic() - start, 2), code=code, cpu=watch.sums(), text=log.read()[-300:].decode(errors="replace"))
         return
     print("no lint process was recorded", [f.name for f in (REC / "lint").iterdir()])
 

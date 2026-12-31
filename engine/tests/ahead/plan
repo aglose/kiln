@@ -1,2 +1,2 @@
-parts=["native"]
+parts=["native","lint"]
 from=52926453258
