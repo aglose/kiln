@@ -4,7 +4,7 @@
 name: Engine, CI actions
 on:
   pull_request:
-    paths: &parts ['.github/workflows/engine-actions.yml', 'actions/engine/**', 'actions/compiled-outputs/**', '.github/workflows/release-app.yml', 'engine/release_app.py', 'engine/tests/ci_actions.pin', 'engine/install_prebuilt.py', 'engine/tests/test_ci_actions.py', 'engine/tests/kotlinconf_repository.sh']
+    paths: &parts ['.github/workflows/engine-actions.yml', 'actions/engine/**', 'actions/compiled-outputs/**', '.github/workflows/release-app.yml', 'engine/release_app.py', 'engine/tests/ci_actions.pin', 'engine/install_prebuilt.py', 'engine/sdk_packages.py', 'engine/tests/*sdk_packages*.py', 'engine/tests/test_ci_actions.py', 'engine/tests/kotlinconf_repository.sh']
   push:
     branches: [main]
     paths: *parts
@@ -33,6 +33,9 @@ jobs:
       - run: |
           python3 -B -m unittest engine/tests/test_install_prebuilt.py
           python3 -B -m unittest engine/tests/test_ci_actions.py
+          python3 -B -m unittest engine/tests/test_sdk_packages.py
+      - name: Packages of the Android SDK are those of sdkmanager
+        run: python3 -B engine/tests/sdk_packages_compare.py 'cmdline-tools;24.0' 'ndk;28.2.13676358'
 
   outputs:
     name: Clean and from outputs, ${{ matrix.family }}

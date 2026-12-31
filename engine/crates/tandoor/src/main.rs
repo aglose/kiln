@@ -726,8 +726,10 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
     if unsigned && how.run { return Err("tandoor run needs a signed APK. Select a signed variant".into()); }
     if !unsigned && !how.bundle && min < 21 { return Err(format!("minSdk {min}: Tandoor supports signed APKs from minSdk 21")); }
     let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
-    lint::before_release(e, e.module(&app)?, how.offline)?;
-    let r = e.build(&app, how.bundle);
+    let vital = lint::before_release(e, e.module(&app)?, how.offline)?;
+    let r = e.build_checked(&app, how.bundle, vital.as_ref());
+    // Keep the original lint diagnostic, including when another step also failed.
+    if let Some(check) = vital { check.check(e)?; }
     let mut launched = None;
     if how.run {
         if let Ok(b) = &r {
