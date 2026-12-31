@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 342" width="1200" height="342" role="img" aria-labelledby="title description">
+  <title id="title">Tandoor</title>
+  <desc id="description">Build automation for Kotlin and Android. A flame rises from three glowing layers of a build graph.</desc>
+  <defs>
+    <radialGradient id="night" cx="76%" cy="63%" r="71%">
+      <stop stop-color="#4a1927"/><stop offset=".45" stop-color="#1d111d"/><stop offset="1" stop-color="#101017"/>
+    </radialGradient>
+    <radialGradient id="heat">
+      <stop stop-color="#fff1a3"/><stop offset=".19" stop-color="#ffae43"/><stop offset=".5" stop-color="#ff531e"/><stop offset="1" stop-color="#fd124b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#f04a5f"/><stop offset=".28" stop-color="#ff7845"/><stop offset=".5" stop-color="#ffe8a1"/><stop offset=".72" stop-color="#ff8a35"/><stop offset="1" stop-color="#ff3247"/>
+    </linearGradient>
+    <linearGradient id="face" x2="0" y2="1">
+      <stop stop-color="#49152b"/><stop offset=".64" stop-color="#1f1122"/><stop offset="1" stop-color="#93213b"/>
+    </linearGradient>
+    <linearGradient id="fire" x1=".2" y1="1" x2=".8" y2="0">
+      <stop stop-color="#ffb132"/><stop offset=".5" stop-color="#ff5c22"/><stop offset="1" stop-color="#ff285b"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#ffbbad" opacity=".19"/>
+    </pattern>
+    <path id="tile" d="M-158 -9 -18 -74 Q0 -82 18 -74 L158 -9 Q176 0 158 9 L18 74 Q0 82 -18 74 L-158 9 Q-176 0 -158 -9Z"/>
+    <g id="layer">
+      <use xlink:href="#tile" y="9" fill="#400e22" stroke="#f43243" stroke-width="2"/>
+      <use xlink:href="#tile" y="5" fill="#6f1e25" stroke="#ff6233"/>
+      <use xlink:href="#tile" fill="url(#face)" stroke="url(#edge)" stroke-width="2.5"/>
+      <use xlink:href="#tile" transform="scale(.90)" fill="none" stroke="#fd7545" stroke-opacity=".48"/>
+      <ellipse rx="150" ry="64" fill="url(#heat)" opacity=".85"/>
+    </g>
+    <g id="pin" fill="#ffbb76">
+      <circle r="8" fill="#421926" stroke="#ff763d"/><circle r="3"/>
+    </g>
+    <path id="spark" d="M0 -12 Q1 -1 9 0 Q1 1 0 12 Q-1 1 -9 0 Q-1 -1 0 -12" fill="#ffdc96"/>
+    <g id="lines" fill="none" stroke="#ac4454" stroke-width="1.4">
+      <path d="M0 -129 -241 -17Q-278 0 -241 17L0 129 241 17Q278 0 241 -17Z" stroke-dasharray="4 7"/>
+      <path d="M-133 -17 -205 -51V-99L-246 -118M-134 16 -226 59V91L-267 110M135 -17 238 -65H341M140 18 236 63H328"/>
+      <path d="M-159 40 -207 62V86M150 43 229 80H266M-171 -59 -185 -66V-95M171 -59 233 -88H265" opacity=".65"/>
+      <use xlink:href="#pin" x="-205" y="-99"/><use xlink:href="#pin" x="-226" y="91"/>
+      <use xlink:href="#pin" x="238" y="-65"/><use xlink:href="#pin" x="236" y="63"/>
+    </g>
+    <path id="o" fill-rule="evenodd" d="M41 -79 C65 -79 82 -62 82 -39 C82 -16 65 2 41 2 C17 2 0 -16 0 -39 C0 -62 17 -79 41 -79ZM41 -59 C30 -59 23 -51 23 -39 S30 -18 41 -18 S59 -27 59 -39 S52 -59 41 -59Z"/>
+  </defs>
+  <rect width="1200" height="342" rx="22" fill="url(#night)"/>
+  <rect x="553" width="647" height="342" rx="22" fill="url(#dots)"/>
+  <g transform="translate(918 188)">
+    <use xlink:href="#lines"/>
+    <ellipse cy="38" rx="239" ry="124" fill="url(#heat)" opacity=".36"/>
+    <use xlink:href="#layer" y="43"/>
+    <use xlink:href="#layer" y="5"/>
+    <use xlink:href="#layer" y="-33"/>
+    <g transform="translate(0 -33)" fill="none" stroke="#ffcf78">
+      <ellipse rx="100" ry="44" stroke-dasharray="2 6"/>
+      <ellipse rx="83" ry="36"/>
+      <ellipse rx="73" ry="31" fill="#671629"/>
+    </g>
+    <path fill="url(#fire)" d="M-9 -12C-60 -17 -67 -54 -46 -88Q-46 -64 -35 -63C-42 -110 13 -117 -1 -164C25 -151 42 -118 30 -89Q43 -96 44 -111C81 -62 54 -10 -9 -12Z"/>
+    <path fill="#ffc146" d="M-7 -12Q-48 -30 -20 -72Q-22 -56 -12 -55C-14 -78 13 -87 10 -112C43 -71 47 -17 -7 -12Z"/>
+    <path fill="#fff3bd" d="M-4 -12C-24 -27 -1 -42 6 -63Q33 -19 -4 -12Z"/>
+    <use xlink:href="#spark" x="-107" y="-98"/><use xlink:href="#spark" x="94" y="-121"/>
+    <use xlink:href="#spark" x="190" y="-22"/><use xlink:href="#spark" x="-206" y="51"/>
+    <path d="M-74 -58l6 -17m18 -37 9 -13m106 40 5 -12m-129 -37 3 -5m109 12 3 -10" stroke="#ff7946" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <!-- Geometric wordmark, independent of installed typefaces. -->
+  <g fill="#fff5e9" transform="translate(67 203) scale(1.04)">
+    <path d="M0 -103H88V-81H56V0H32V-81H0Z"/>
+    <g transform="translate(73)">
+      <path fill-rule="evenodd" d="M58 -77H80V0H58V-9Q50 2 34 2C14 2 0 -15 0 -39S14 -79 34 -79Q50 -79 58 -68ZM41 -59C30 -59 23 -51 23 -39S30 -18 41 -18S59 -27 59 -39S52 -59 41 -59Z"/>
+    </g>
+    <path d="M165 0V-77H188V-67Q196 -79 212 -79C230 -79 240 -67 240 -47V0H217V-43Q217 -59 203 -59Q188 -59 188 -41V0Z"/>
+    <path transform="translate(249)" fill-rule="evenodd" d="M58 -108H81V0H58V-9Q50 2 34 2C14 2 0 -15 0 -39S14 -79 34 -79Q50 -79 58 -68ZM41 -59C30 -59 23 -51 23 -39S30 -18 41 -18S59 -27 59 -39S52 -59 41 -59Z"/>
+    <use xlink:href="#o" x="339"/><use xlink:href="#o" x="428"/>
+    <path d="M519 0V-77H542V-63Q548 -80 568 -78V-54C550 -56 542 -48 542 -30V0Z"/>
+  </g>
+  <text x="71" y="261" font-family="Helvetica, Arial, sans-serif" font-size="32" letter-spacing=".45" fill="#ffab73">Build automation for Kotlin and Android</text>
+</svg>

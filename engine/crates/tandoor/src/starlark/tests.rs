@@ -1,0 +1,340 @@
+use super::*;
+use serde_json::Value;
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(files::unique());
+        fs::create_dir(&dir).unwrap();
+        Self(dir.canonicalize().unwrap())
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parse(args: &str) -> Res<Options> {
+    options(
+        &args
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn explicit_inputs_only() {
+    for args in [
+        "--bazel //pkg:target",
+        "--buck2 //pkg:target --output dest --dry-run",
+        "--bazel //:app --buck2 //:app --dry-run",
+        "--bazel //:app --accept-gaps --dry-run",
+        "--buck2 //a/../b:bad --dry-run",
+        "--bazel //:x)+deps(//:other --dry-run",
+        "--bazel //:x --dry-run --maven //:foo=g:a:+",
+        "--buck2 //:x --dry-run --maven //:x=g:a:1",
+    ] {
+        assert!(parse(args).is_err(), "{args}");
+    }
+}
+
+#[test]
+fn no_overwrites_or_paths_inside_the_workspace() {
+    let tmp = Temp::new();
+    let root = tmp.0.join("src");
+    fs::create_dir(&root).unwrap();
+    assert!(destination(&root, Path::new("dest")).is_err());
+    assert!(destination(&root, &tmp.0).is_err());
+    let alias = tmp.0.join("link");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    assert!(destination(&root, &alias.join("dest")).is_err());
+    assert_eq!(
+        destination(&root, Path::new("../dest")).unwrap(),
+        tmp.0.join("dest")
+    );
+}
+
+#[test]
+fn bazel_selects_files_and_preserves_exported_and_runtime_edges() {
+    let tmp = Temp::new();
+    fs::write(tmp.0.join("Demo.kt"), "class Demo").unwrap();
+    let rule = |name: &str, attrs: Value| json!({"target":{"rule":{"name":name,"ruleClass":"kt_jvm_library","attribute":attrs}}});
+    let mut data = json!({"results":[
+        rule("//:demo",json!([
+            {"name":"srcs","type":"LABEL_LIST","stringListValue":["//:Demo.kt"],"explicitlySpecified":true},
+            {"name":"exports","type":"LABEL_LIST","stringListValue":["//api:api"],"explicitlySpecified":true},
+            {"name":"runtime_deps","type":"LABEL_LIST","stringListValue":["@m//:lib"],"explicitlySpecified":true},
+            {"name":"generator_name","type":"STRING","stringValue":"demo","explicitlySpecified":true}
+        ])),
+        rule("//api:api",json!([])),
+        {"target":{"sourceFile":{"name":"//:Demo.kt"}}}
+    ]});
+    let opt = parse("--bazel //:demo --dry-run --maven @m//:lib=g:a:1").unwrap();
+    let make = |v: Value| convert::plan(&tmp.0, &query::bazel(v).unwrap(), &opt, None);
+    let plan = make(data.clone()).unwrap();
+    assert_eq!(plan.sources.len(), 1);
+    assert!(plan.xdl["demo/tandoor.xdl"].contains("api [:projects.api]"));
+    assert!(plan.xdl["demo/tandoor.xdl"].contains("runtimeOnly [\"g:a:1\"]"));
+    data["results"][2] = json!({"target":{"generatedFile":{"name":"//:Demo.kt"}}});
+    assert!(make(data).is_err());
+}
+
+#[test]
+fn buck_rejects_foreign_generated_and_ambiguous_sources() {
+    let tmp = Temp::new();
+    fs::write(tmp.0.join("A.java"), "class A {}").unwrap();
+    std::os::unix::fs::symlink("A.java", tmp.0.join("Link.java")).unwrap();
+    let opt = parse("--buck2 //:lib --dry-run").unwrap();
+    let plan = |data| convert::plan(&tmp.0, &query::buck(data, "app").unwrap(), &opt, None);
+    let rule = |s: &str| json!({"buck.type":"java_library","srcs":[s]});
+    for value in [
+        "other//A.java",
+        "app//:gen (cfg)",
+        "app//../A.java",
+        "app//Link.java",
+        "app//X.jar",
+    ] {
+        assert!(
+            plan(json!({"app//:lib (a)":rule(value)})).is_err(),
+            "{value}"
+        );
+    }
+    let r = rule("app//A.java");
+    assert!(plan(json!({"app//:lib (a)":r})).is_ok());
+    assert!(plan(json!({"app//:lib (a)":r,"app//:lib (b)":r})).is_ok());
+    assert!(plan(json!({"app//:lib (a)":r,"app//:lib (b)":rule("app//B.java")})).is_err());
+}
+
+#[test]
+fn buck_resolves_local_dependencies_and_rejects_collisions() {
+    let opt = parse("--buck2 //:demo --dry-run").unwrap();
+    let mut data = json!({
+        "cell//:demo (cfg)":{"buck.type":"kotlin_library","deps":["cell//:a-b (cfg)"]},
+        "cell//:a-b (cfg)":{"buck.type":"java_library"},
+        "cell//:a_b (cfg)":{"buck.type":"java_library"},
+        "cell//:unused (cfg)":{"buck.type":"genrule"}
+    });
+    let plan = |v| convert::plan(Path::new("."), &query::buck(v, "cell").unwrap(), &opt, None);
+    let p = plan(data.clone()).unwrap();
+    assert_eq!(p.modules.len(), 2);
+    assert!(p.xdl["demo/tandoor.xdl"].contains("implementation [:projects.a_b]"));
+    data["cell//:demo (cfg)"]["deps"] = json!(["cell//:a-b (cfg)", "cell//:a_b (cfg)"]);
+    assert!(plan(data).is_err());
+}
+
+/// A Bazel graph in the format of `cquery --output=jsonproto`, from rules and the files that they name.
+fn bazel(rules: Value) -> query::Graph {
+    let mut results = vec![];
+    for (name, attrs) in rules.as_object().unwrap() {
+        let mut list = vec![];
+        for (key, v) in attrs.as_object().unwrap() {
+            let (kind, field) = match v {
+                Value::Array(_) => ("STRING_LIST", "stringListValue"),
+                Value::Bool(_) => ("BOOLEAN", "booleanValue"),
+                Value::Object(_) => ("STRING_DICT", "stringDictValue"),
+                _ => ("STRING", "stringValue"),
+            };
+            for file in v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|_| matches!(key.as_str(), "srcs" | "resources"))
+            {
+                results.push(json!({"target":{"sourceFile":{"name":file}}}));
+            }
+            let v = if v.is_object() { json!([]) } else { v.clone() };
+            list.push(json!({"name":key,"type":kind,field:v,"explicitlySpecified":true}));
+        }
+        results.push(json!({"target":{"rule":{"name":name,"ruleClass":attrs["kind"],"attribute":list.into_iter().filter(|a| a["name"] != "kind").collect::<Vec<_>>()}}}));
+    }
+    query::bazel(json!({"results": results})).unwrap()
+}
+
+fn workspace(files: &[&str]) -> Temp {
+    let tmp = Temp::new();
+    for f in files {
+        files::write(&tmp.0.join(f), b"").unwrap();
+    }
+    tmp
+}
+
+#[test]
+fn bazel_libraries_from_maven_need_no_mapping_and_keep_their_versions() {
+    let tmp = Temp::new();
+    let opt = parse("--bazel //:lib --dry-run").unwrap();
+    let jar = |c: &str, deps: &[&str]| json!({"kind":"jvm_import","deps":deps,"tags":[format!("maven_coordinates={c}"),"maven_repository=https://repo1.maven.org/maven2"]});
+    let g = bazel(json!({
+        "//:lib": {"kind":"java_library","deps":["//third:guava"],"exports":["@tools//:wrapper"]},
+        "//third:guava": {"kind":"alias","actual":"@maven//:guava"},
+        "@tools//:wrapper": {"kind":"java_library","exports":["@maven//:truth"],"runtime_deps":["@maven//:run"]},
+        "@maven//:guava": jar("com.google.guava:guava:33.0", &["@maven//:failure"]),
+        "@maven//:failure": jar("com.google.guava:failureaccess:1.0.2", &[]),
+        "@maven//:truth": jar("com.google.truth:truth:1.4", &[]),
+        "@maven//:run": jar("a:run:1", &[]),
+    }));
+    let p = convert::plan(&tmp.0, &g, &opt, Some(11)).unwrap();
+    let lib = &p.xdl["lib/tandoor.xdl"];
+    assert!(
+        lib.contains("java 11") && lib.contains("addStdlib false"),
+        "{lib}"
+    );
+    assert!(
+        lib.contains("com.google.guava:guava:33.0") && lib.contains("com.google.truth:truth:1.4"),
+        "{lib}"
+    );
+    assert!(lib.contains("runtimeOnly [\"a:run:1\"]"), "{lib}");
+    // The library below guava has no line of its own in a module, and still cannot move.
+    assert!(!lib.contains("failureaccess"));
+    assert!(p.xdl["tandoor.xdl"].contains("com.google.guava:failureaccess:1.0.2"));
+}
+
+#[test]
+fn processors_built_in_the_workspace_become_modules() {
+    let tmp = workspace(&["p/P.java", "A.java", "B.kt"]);
+    let opt = parse("--bazel //:lib --dry-run").unwrap();
+    let rules = |src: &str| {
+        bazel(json!({
+            "//:lib": {"kind":"java_library","srcs":[src],"deps":["//:api"]},
+            "//:api": {"kind":"java_library","exported_plugins":["//p:proc", "//:check"]},
+            "//p:proc": {"kind":"java_plugin","srcs":["//p:P.java"],"processor_class":"p.P"},
+            "//:check": {"kind":"java_plugin"},
+        }))
+    };
+    let p = convert::plan(&tmp.0, &rules("//:A.java"), &opt, None).unwrap();
+    assert!(p.xdl["lib/tandoor.xdl"].contains("annotationProcessor [:projects.p.proc]"));
+    let service =
+        "p/proc/src/main/resources/META-INF/services/javax.annotation.processing.Processor";
+    assert_eq!(p.generated[Path::new(service)], "p.P\n");
+    assert!(p.notes.iter().any(|n| n.starts_with("//:check")));
+    assert!(convert::plan(&tmp.0, &rules("//:B.kt"), &opt, None).is_err());
+}
+
+#[test]
+fn compiler_flags_are_mapped_reported_or_refused() {
+    let tmp = Temp::new();
+    let make = |args: &str, flags: &[&str]| {
+        let g = bazel(json!({"//:lib": {"kind":"java_library","javacopts":flags,"env":{}}}));
+        convert::plan(&tmp.0, &g, &parse(args).unwrap(), Some(21))
+    };
+    let p = make(
+        "--bazel //:lib --dry-run",
+        &["-source 8 -target 8", "-Xlint:all", "-Akey=v"],
+    )
+    .unwrap();
+    let lib = &p.xdl["lib/tandoor.xdl"];
+    assert!(
+        lib.contains("java 8") && lib.contains("\"key\": \"v\""),
+        "{lib}"
+    );
+    assert!(p.notes.iter().any(|n| n.contains("-Xlint:all")));
+    let p = make(
+        "--bazel //:lib --dry-run --java 17",
+        &["-source 8 -target 8"],
+    )
+    .unwrap();
+    assert!(p.xdl["lib/tandoor.xdl"].contains("java 17"));
+    assert!(p.notes.iter().any(|n| n.contains("instead of 8")));
+    assert!(make(
+        "--bazel //:lib --dry-run",
+        &["--add-exports=a/b=ALL-UNNAMED"]
+    )
+    .is_err());
+    let action = json!({
+        "configuration":[{"id":1,"isTool":true},{"id":2}],
+        "actions":[{"configurationId":1,"arguments":["-source","25"]},
+            {"configurationId":2,"arguments":["java","--javacopts","-source","11","-source","8"]}]
+    });
+    assert_eq!(query::level(&action), Some(11));
+    assert_eq!(query::level(&json!({})), None);
+}
+
+#[test]
+fn resources_go_where_bazel_puts_them() {
+    let tmp = workspace(&[
+        "a/src/main/resources/x/r.txt",
+        "java/com/r.txt",
+        "plain/r.txt",
+        "java/x/src/r.txt",
+    ]);
+    let opt = parse("--bazel //:lib --dry-run").unwrap();
+    let make = |file: &str, strip: &str| {
+        let g = bazel(
+            json!({"//:lib": {"kind":"java_library","resources":[file],"resource_strip_prefix":strip}}),
+        );
+        convert::plan(&tmp.0, &g, &opt, None)
+            .map(|p| p.sources.keys().next().unwrap().display().to_string())
+    };
+    for (file, strip, want) in [
+        ("//a:src/main/resources/x/r.txt", "", "x/r.txt"),
+        ("//java/com:r.txt", "", "com/r.txt"),
+        ("//plain:r.txt", "", "plain/r.txt"),
+        ("//plain:r.txt", "plain", "r.txt"),
+    ] {
+        assert_eq!(
+            make(file, strip).unwrap(),
+            format!("lib/src/main/resources/{want}")
+        );
+    }
+    assert!(make("//java/x:src/r.txt", "").is_err());
+    assert!(make("//plain:r.txt", "other").is_err());
+}
+
+#[test]
+fn a_bazel_test_runs_the_class_that_bazel_starts() {
+    let tmp = workspace(&["ATest.java", "BTest.java"]);
+    let opt = parse("--bazel //:lib --test-target //:t/a --dry-run").unwrap();
+    let make = |class: &str, flag: &str| {
+        let g = bazel(json!({
+            "//:lib": {"kind":"java_library"},
+            "//:t/a": {"kind":"java_test","srcs":["//:ATest.java","//:BTest.java"],"deps":["//:lib"],"test_class":class,"jvm_flags":[flag]},
+        }));
+        convert::plan(&tmp.0, &g, &opt, None).map(|p| p.xdl["lib/tandoor.xdl"].clone())
+    };
+    let lib = make("ATest", "-Da=b").unwrap();
+    assert!(
+        lib.contains("includeTests [\"ATest\"]") && lib.contains("jvmArguments [\"-Da=b\"]"),
+        "{lib}"
+    );
+    assert!(!make("other.AllTests", "-Da=b")
+        .unwrap()
+        .contains("includeTests"));
+    assert!(make("ATest", "-Da=$(location //:x)").is_err());
+}
+
+#[test]
+fn buck_libraries_come_from_their_download_and_bring_nothing_else() {
+    let tmp = workspace(&["p/A.kt", "p/res/a.txt"]);
+    let opt = parse("--buck2 //p:lib --dry-run --query-arg=--target-platforms=x//:y").unwrap();
+    assert_eq!(opt.query, ["--target-platforms=x//:y"]);
+    let g = query::buck(
+        json!({
+            "c//p:lib (x)": {"buck.type":"kotlin_library","srcs":["c//p/A.kt"],"deps":["c//t:j (x)"],"java_version":"11",
+                "resources":["c//p/res/a.txt"],"resources_root":"res","extra_kotlinc_arguments":["-Xopt-in=a.B"]},
+            "c//t:j (x)": {"buck.type":"prebuilt_jar","binary_jar":"c//t:j-remote (x)","deps":["c//t:k (x)"]},
+            "c//t:j-remote (x)": {"buck.type":"remote_file","url":"mvn:g:j:jar:1"},
+            "c//t:k (x)": {"buck.type":"prebuilt_jar","binary_jar":"c//t:k-remote (x)"},
+            "c//t:k-remote (x)": {"buck.type":"remote_file","url":"mvn:g:k:jar:2"},
+        }),
+        "c",
+    )
+    .unwrap();
+    let p = convert::plan(&tmp.0, &g, &opt, None).unwrap();
+    let lib = &p.xdl["p/lib/tandoor.xdl"];
+    for want in [
+        "java 11",
+        "moduleName \"p.lib\"",
+        "optIn [\"a.B\"]",
+        "library \"g:j:1\"",
+        "library \"g:k:2\"",
+        "transitive false",
+    ] {
+        assert!(lib.contains(want), "{want} in {lib}");
+    }
+    assert!(p
+        .sources
+        .contains_key(Path::new("p/lib/src/main/resources/a.txt")));
+}
