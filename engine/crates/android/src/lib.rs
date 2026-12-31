@@ -116,3 +116,14 @@ pub(crate) fn walk(dir: &Path, skip: &dyn Fn(&str, bool) -> bool) -> Result<Vec<
     }
     Ok(out)
 }
+
+/// Throwaway timing.
+pub fn mark(what: &str) {
+    use std::io::Write;
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut l = LAST.lock().unwrap();
+    let d = l.map_or(0.0, |l| (now - l).as_secs_f64() * 1000.0);
+    if let Ok(mut f) = std::fs::File::options().append(true).create(true).open("/tmp/apk-trace.txt") { let _ = writeln!(f, "%% {d:9.1} ms {what}"); }
+    *l = Some(std::time::Instant::now());
+}

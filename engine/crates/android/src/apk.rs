@@ -212,9 +212,9 @@ pub fn write_with_version_deflate(out: &Path, mut entries: Vec<Entry>, o: &Optio
     check_names(out, &entries)?;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
     let keys = par_map(&entries, o.threads, |e| key(e, o.level, started, deflate_versions))?;
-    let last = o.state.zip(o.signer).and_then(|(s, signer)| Last::open(out, s, signer.alg));
+crate::mark("names and keys");     let last = o.state.zip(o.signer).and_then(|(s, signer)| Last::open(out, s, signer.alg));
 
-    let temp = temp_beside(out);
+crate::mark("open last");     let temp = temp_beside(out);
     let file = File::options().read(true).write(true).create_new(true).open(&temp).at(&temp)?;
     let written = write_to(&file, &temp, &entries, &keys, last.as_ref(), o, deflate_versions);
     let (report, olds, chunks) = match written.and_then(|w| std::fs::rename(&temp, out).at(out).map(|()| w)) {
@@ -224,7 +224,7 @@ pub fn write_with_version_deflate(out: &Path, mut entries: Vec<Entry>, o: &Optio
             return Err(e);
         }
     };
-    if let Some((path, signer)) = o.state.zip(o.signer) {
+crate::mark("renamed");     if let Some((path, signer)) = o.state.zip(o.signer) {
         let s = Stamp::of(&file).at(out)?; // after the rename, which changes the change time
         let chunks = chunks.iter().map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect();
         let state = State { version: STATE_VERSION, len: s.len, mtime: s.mtime_ns, ctime: s.ctime_ns, ino: s.ino, alg: signer.alg.name().into(), entries: olds, chunks };
@@ -400,7 +400,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
         if n != same_until {
             return Err(Error::at(temp, "the last APK became shorter while it was read"));
         }
-        out.pos = same_until;
+crate::mark(&format!("copied unmoved {unmoved} of {} entries, {} MB", entries.len(), same_until >> 20));         out.pos = same_until;
     }
     let mut report = Report { entries: entries.len(), unmoved, reused: unmoved, ..Default::default() };
 
@@ -446,12 +446,12 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
         }
         Ok(())
     })?;
-    if out.pos >= u32::MAX as u64 {
+crate::mark(&format!("rest: packed {} reused {} to {} MB; stored dex {}", report.packed, report.reused, out.pos >> 20, entries.iter().filter(|e| e.stored && e.name.ends_with(".dex")).count()));     if out.pos >= u32::MAX as u64 {
         return Err(Error::at(temp, NO_ZIP64));
     }
     out.flush()?;
     let chunks = finish(&mut out, &olds, last.map_or(&[][..], |l| &l.chunks[..l.chunks.len().min((same_until / CHUNK) as usize)]), o)?;
-    report.bytes = out.pos;
+crate::mark("signed");     report.bytes = out.pos;
     Ok((report, olds, chunks))
 }
 

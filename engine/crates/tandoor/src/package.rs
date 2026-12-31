@@ -1214,7 +1214,7 @@ impl Engine {
     }
     /// Puts everything together: as an APK (or per-ABI split APKs) for devices, or as a bundle for a store.
     pub fn pack(&self, app: &Module, bundle: bool) -> Res {
-        let at = self.at(&app.path); let a = self.a(app)?;
+        tandoor_android::mark("== before pack"); let at = self.at(&app.path); let a = self.a(app)?;
         let abis = a.abis_for(&self.variant(app));
         let abi_splits = !bundle && app.kind == ModuleKind::AndroidApplication && a.splits.abi.enable;
         let split_abis = if abi_splits { a.splits.abi.abis() } else { vec![] };
@@ -1236,11 +1236,11 @@ impl Engine {
         self.check_features(app, bundle)?; let features = if bundle { self.features(app)? } else { vec![] }; let parts = features.iter().map(|f| self.feature_part(app, f)).collect::<Res<Vec<_>>>()?; k.extend(parts.iter().map(|p| p.key.clone())); k.extend(self.packs_key(app)?);
         if bundle { for (m, _) in self.packs(app)? { k.push(self.hashes.of(&self.at(&m.path).join("bundle.ap_"))?.to_hex().to_string()); } } else { self.note_packs(app)?; }
         for f in &features { classes.push(self.at(&f.path).join("R-all.jar")); for l in self.parts(f)?.1 { classes.extend(self.library(l)?.0.iter().cloned()); } }
-        let layers = self.asset_layers(app)?; let rest = small.then(|| at.join("r8/java.jar")).filter(|f| f.is_file()); if let Some(f) = &rest { k.push(self.hashes.of(f)?.to_hex().to_string()); }
+        tandoor_android::mark("inputs and dex list"); let layers = self.asset_layers(app)?; let rest = small.then(|| at.join("r8/java.jar")).filter(|f| f.is_file()); if let Some(f) = &rest { k.push(self.hashes.of(f)?.to_hex().to_string()); }
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) || d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
-        for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
-        k.push(format!("abis {abis:?} splits {split_abis:?} {}", abi_splits && a.splits.abi.universal_apk));
+tandoor_android::mark("asset keys");         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
+tandoor_android::mark("dex keys");         k.push(format!("abis {abis:?} splits {split_abis:?} {}", abi_splits && a.splits.abi.universal_apk));
         if !bundle {
             k.push(format!("{splits:?}"));
             if splits.density.enable || !splits.abi.version_names.is_empty() {
@@ -1256,7 +1256,7 @@ impl Engine {
                 self.notes.lock().unwrap().insert(note);
             }
         }
-        // Android's signer also supports JCEKS stores, irrespective of the filename.
+tandoor_android::mark("symbols key");         // Android's signer also supports JCEKS stores, irrespective of the filename.
         let signed_apk = !bundle && !self.unsigned(app);
         // Read configured release stores with the JDK just as Gradle does. Debug
         // bundles keep the native signer except for the existing JCEKS case.
@@ -1284,10 +1284,10 @@ impl Engine {
             outputs.push(archive.as_path());
         }
         self.keyed(&step, id, &outputs, || {
-            self.keyed(&format!("{} duplicates", app.path), { let mut k: Vec<String> = libs.iter().map(|l| self.sum(l)).chain([self.hashes.of(&rj)?.to_hex().to_string()]).collect(); for f in &features { k.push(self.hashes.of(&self.at(&f.path).join("R-all.jar"))?.to_hex().to_string()); k.extend(self.parts(f)?.1.iter().map(|l| self.sum(l))); } hash(k) }, &[], || {
+tandoor_android::mark("rest of key");             self.keyed(&format!("{} duplicates", app.path), { let mut k: Vec<String> = libs.iter().map(|l| self.sum(l)).chain([self.hashes.of(&rj)?.to_hex().to_string()]).collect(); for f in &features { k.push(self.hashes.of(&self.at(&f.path).join("R-all.jar"))?.to_hex().to_string()); k.extend(self.parts(f)?.1.iter().map(|l| self.sum(l))); } hash(k) }, &[], || {
                 let l = android(tandoor_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
-            let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
+tandoor_android::mark("duplicates");             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
             let merge_abis: &[String] = if abi_splits && !a.splits.abi.universal_apk {
                 &split_abis
             } else {
@@ -1303,18 +1303,18 @@ impl Engine {
                 self.notes.lock().unwrap().extend(j.warnings);
                 (n, j.entries)
             };
-            let mut native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
+tandoor_android::mark(&format!("native and java merge: {} native {} java inputs {}+{}", n.entries.len(), resources.len(), natives.len(), java.len()));             let mut native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
             if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
                 n.warnings.push(format!("{}: Tandoor does not upload native symbols to Crashlytics", app.path));
             }
-            let mut base = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut base { x.stored |= tandoor_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
+tandoor_android::mark("symbols process");             let mut base = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut base { x.stored |= tandoor_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
             let resource_count = base.len();
             if small { if let Some(f) = &rest { base.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: tandoor_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { base.extend(resources); }
-            base.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); base.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
+tandoor_android::mark("linked resources");             base.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); base.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { base.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
             base.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?);
-            let signer = (!jdk_bundle && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
+tandoor_android::mark("assets and dex list");             let signer = (!jdk_bundle && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
             if !bundle { let more = self.packs_in_apk(app, &base)?; base.extend(more); }
             if bundle {
                 base.extend(n.entries);
@@ -1364,7 +1364,7 @@ impl Engine {
             }
             let level = if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL };
             let min_sdk = self.min_sdk(app) as u32;
-            for output in &apk_targets {
+tandoor_android::mark("signer and cleanup");             for output in &apk_targets {
                 let (tag, target_out) = (&output.tag, &output.path);
                 let (abi, density) = (output.abi.as_ref(), output.density.as_ref());
                 let name = density.and_then(|d| splits.density.version_names.get(d))
@@ -1398,7 +1398,7 @@ impl Engine {
                     android(apk::write_with_version_deflate(target_out, entries, &options, self.deflate_versions()))?;
                 }
             }
-            Ok(n.warnings)
+tandoor_android::mark("apk written");             Ok(n.warnings)
         })?;
         if let Some(rec) = self.rec(&step) {
             self.notes.lock().unwrap().extend(rec.gives.into_iter().filter(|s| s != crate::symbols::ARCHIVE));
