@@ -1,4 +1,6 @@
 """The steps of the action `engine` that are neither engine/install_prebuilt.py nor actions/cache."""
+import fcntl
+import json
 import os
 from pathlib import Path
 import platform
@@ -16,8 +18,27 @@ def env(name):
     return os.environ.get(name, "").strip()
 
 
+def started():
+    """What `start` leaves for `finish`."""
+    return Path(env("RUNNER_TEMP")) / "tandoor-engine/started.json"
+
+
+def output(values):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        print(*(f"{name}={value}" for name, value in values.items()), sep="\n", file=out)
+
+
 def pin():
     """Which binary, and where it comes from. Only an exact pin is accepted: a branch or a tag can move."""
+    if env("STEP") not in ("", "start", "finish"):
+        sys.exit("step is start, finish or nothing")
+    if env("STEP") == "finish":
+        if env("COMMIT") or env("SHA256") or env("PIN_FILE"):
+            sys.exit("step: finish takes the engine that step: start began to fetch, so give the pin only there")
+        if not started().is_file():
+            sys.exit("step: finish needs an earlier step: start in the same job")
+        output(json.loads(started().read_text()))
+        return started().unlink()
     commit, sha256, file = env("COMMIT"), env("SHA256"), env("PIN_FILE")
     if file:
         if commit or sha256:
@@ -35,9 +56,41 @@ def pin():
     # The runner image is part of the key, because the program uses its C library.
     image = "-".join((env("ImageOS") or machine[0], machine[1]))
     program = Path(env("RUNNER_TEMP")) / "tandoor-engine" / commit / "tandoor"
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        print(f"commit={commit}", f"sha256={sha256}", f"path={program}", f"from={'prebuilt' if published else 'source'}",
-              f"cache-key=tandoor-engine-v1-{image}-{commit}", sep="\n", file=out)
+    values = {"commit": commit, "sha256": sha256, "path": str(program), "from": "prebuilt" if published else "source",
+              "cache-key": f"tandoor-engine-v1-{image}-{commit}", "arriving": env("ARRIVING")}
+    output(values)
+    if env("STEP") == "start":
+        started().parent.mkdir(parents=True, exist_ok=True)
+        started().write_text(json.dumps(values))
+
+
+def fetch():
+    """install_prebuilt.py in a process of its own. As in engine/sdk_packages.py, it holds a lock until it has ended."""
+    program = Path(env("PROGRAM"))
+    program.parent.mkdir(parents=True, exist_ok=True)
+    # Nothing that an earlier step left there can pass for the program that this one checks.
+    program.unlink(missing_ok=True)
+    state = os.open(program.with_name("state"), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    fcntl.flock(state, fcntl.LOCK_EX)
+    with open(program.with_name("log"), "wb") as log:
+        subprocess.Popen([sys.executable, "-I", "-B", __file__, "fetching", str(state)], pass_fds=[state], stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=log, start_new_session=True)
+
+
+def fetching():
+    installer = Path(__file__).resolve().parents[2] / "engine/install_prebuilt.py"
+    r = subprocess.run([sys.executable, "-I", "-B", str(installer), env("COMMIT"), "--sha256", env("SHA256"), "--to", env("PROGRAM")])
+    os.write(int(sys.argv[2]), b"installed" if r.returncode == 0 else b"failed")
+
+
+def fetched():
+    program = Path(env("PROGRAM"))
+    with open(program.with_name("state"), encoding="utf-8") as state:
+        fcntl.flock(state, fcntl.LOCK_SH)
+        said = state.read()
+    print(program.with_name("log").read_text(errors="replace"), end="", flush=True)
+    if said != "installed":
+        sys.exit("the engine could not be installed")
 
 
 def compile_():
@@ -93,4 +146,4 @@ def packages():
 
 
 if __name__ == "__main__":
-    {"pin": pin, "compile": compile_, "ready": ready, "packages": packages}[sys.argv[1]]()
+    {"pin": pin, "fetch": fetch, "fetching": fetching, "fetched": fetched, "compile": compile_, "ready": ready, "packages": packages}[sys.argv[1]]()

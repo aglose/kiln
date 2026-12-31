@@ -19,7 +19,7 @@ def finish(setup, pair, cache):
     marks = [("steps", time.time() - start)]
     def mark(name): marks.append((name, time.time() - start - sum(t for _, t in marks)))
     app, case, *_ = race.config()
-    if setup != NEW:
+    if setup == "old":
         # What actions/engine did on main: the engine, then sdkmanager.
         commit, digest = (race.HERE / "ci_actions.pin").read_text().strip().split(":")
         race.run(race.HERE, dict(os.environ), [sys.executable, race.HERE.parent / "install_prebuilt.py", commit, "--sha256", digest, "--to", race.RACE / "tool/tandoor"], "engine")
@@ -48,19 +48,25 @@ def finish(setup, pair, cache):
     if len({r["result"] for r in rows["samples"]}) > 1:
         raise race.Failed("two builds differ")
 
+def seed():
+    """The cache that the default branch leaves for Tandoor: downloads, and what it derives from libraries."""
+    race.TOOLS = ("tandoor",)
+    race.seed()
+
 def report(folder):
     print("|App|Case|Runner|Cache|Pair|Before s|After s|Change|Before|After|MiB|CPU s|\n|---|---|---|---|---|---:|---:|---:|---|---|---|---|")
     for m in sorted((json.loads(p.read_text()) for p in Path(folder).rglob("metrics.json")), key=lambda m: (m["app"], m["case"], m["runner"])):
         found = {}
         for r in m["samples"]: found.setdefault((r["cache"], r["pair"]), {})[r["setup"]] = r
         for (cache, pair), p in sorted(found.items()):
-            if len(p) < 2: continue
-            a, b = p["old"], p["new"]
+          for name in p:
+            if name == "old" or "old" not in p: continue
+            a, b = p["old"], p[name]
             text = lambda r: ", ".join(f"{k} {v}" for k, v in r["parts"].items())
-            print(f"|{m['app']}|{m['case']}|{m['runner']} {m['cpu']}|{cache}|{pair}|{a['seconds']:.1f}|{b['seconds']:.1f}|{100 * (b['seconds'] / a['seconds'] - 1):+.1f}%|{text(a)}|{text(b)}|{a['used_mib']} / {b['used_mib']}|{a['cpu_seconds']} / {b['cpu_seconds']}|")
+            print(f"|{m['app']}|{m['case']}|{m['runner']} {m['cpu']}|{cache}, {name}|{pair}|{a['seconds']:.1f}|{b['seconds']:.1f}|{100 * (b['seconds'] / a['seconds'] - 1):+.1f}%|{text(a)}|{text(b)}|{a['used_mib']} / {b['used_mib']}|{a['cpu_seconds']} / {b['cpu_seconds']}|")
 
 if __name__ == "__main__":
     try:
-        {"begin": begin, "finish": finish, "report": report}[sys.argv[1]](*sys.argv[2:])
+        {"begin": begin, "finish": finish, "report": report, "seed": seed}[sys.argv[1]](*sys.argv[2:])
     except race.Failed as error:
         sys.exit(f"Failed: {error}")

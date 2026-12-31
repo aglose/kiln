@@ -173,7 +173,8 @@ class Steps(unittest.TestCase):
             self.assertNotIn("${{", script)
 
     def test_a_token_goes_only_where_it_is_used(self):
-        self.assertEqual([("install_prebuilt.py" in s) for s in steps("engine") if "inputs.token" in s], [True])
+        self.assertEqual([re.search(r'install_prebuilt.py|engine.py" \w+', s)[0] for s in steps("engine") if "inputs.token" in s],
+                         ["install_prebuilt.py", 'engine.py" fetch'])
         self.assertEqual([('compiled_outputs.py" delete' in s) for s in steps("compiled-outputs") if "inputs.token" in s], [True])
 
 
@@ -414,19 +415,57 @@ class Engine(Runner):
         self.assertEqual(self.pin(COMMIT=COMMIT, SHA256=DIGEST, SOURCE="true")["from"], "prebuilt", "a published binary comes first")
         # Nothing takes the place of a published binary that fails its checks: the steps that compile do not look at that one's result.
         installs = [s for s in steps("engine") if "install_prebuilt.py" in s]
-        self.assertEqual([condition(s) for s in installs], ["steps.pin.outputs.from == 'prebuilt'"])
+        self.assertEqual([condition(s) for s in installs], ["steps.pin.outputs.from == 'prebuilt' && inputs.step == ''"])
         self.assertNotIn("continue-on-error", installs[0])
         for step in steps("engine"):
             if "actions/cache" in step or '" compile' in step:
-                self.assertFalse(evaluate(condition(step), {"steps.pin.outputs.from": "prebuilt", "steps.saved.outputs.cache-hit": "", "github.ref": "refs/heads/main",
+                self.assertFalse(evaluate(condition(step), {"steps.pin.outputs.from": "prebuilt", "inputs.step": "", "steps.saved.outputs.cache-hit": "", "github.ref": "refs/heads/main",
                                           "github.event_name": "push", "github.event.repository.default_branch": "main"}))
 
     def test_strangers_cannot_save_a_program_for_the_default_branch(self):
         save, = [s for s in steps("engine") if "actions/cache/save@" in s]
         for event, ref in itertools.product([e for e in EVENTS if e != "schedule"], REFS):
-            values = {"steps.pin.outputs.from": "source", "steps.saved.outputs.cache-hit": "", "github.ref": ref, "github.event_name": event,
+            values = {"steps.pin.outputs.from": "source", "inputs.step": "", "steps.saved.outputs.cache-hit": "", "github.ref": ref, "github.event_name": event,
                       "github.event.repository.default_branch": "main"}
             self.assertEqual(evaluate(condition(save), values), ref != "refs/heads/main" or event in ("push", "workflow_dispatch"), (event, ref))
+
+    def test_start_and_finish_do_together_what_one_step_does(self):
+        def runs(step, source, sdk=True):
+            values = {"inputs.step": step, "inputs.sdk-packages": "a" if sdk and step != "finish" else "", "steps.pin.outputs.from": source,
+                      "steps.pin.outputs.arriving": "folder" if sdk else "", "steps.saved.outputs.cache-hit": "", "github.ref": "refs/heads/x",
+                      "github.event_name": "push", "github.event.repository.default_branch": "main"}
+            return [m[1] if (m := re.search(r'(?:engine|sdk_packages|install_prebuilt)\.py" (?:--)?([\w$"]+)', s)) else re.search(r"cache/\w+", s)[0]
+                    for s in steps("engine") if evaluate(condition(s), values)]
+        self.assertEqual(runs("", "prebuilt"), ["start", "pin", '"$COMMIT"', "ready", "packages"])
+        self.assertEqual(runs("start", "prebuilt"), ["start", "pin", "fetch"])
+        self.assertEqual(runs("finish", "prebuilt"), ["pin", "fetched", "ready", "packages"])
+        self.assertEqual(runs("start", "source") + runs("finish", "source")[1:], runs("", "source"))
+        self.assertEqual(runs("finish", "prebuilt", sdk=False), ["pin", "fetched", "ready"])
+
+    def test_finish_takes_what_start_began(self):
+        began = self.pin(COMMIT=COMMIT, SHA256=DIGEST, STEP="start", ARRIVING="/sdk")
+        self.pin(ok=False, COMMIT=COMMIT, SHA256=DIGEST, STEP="finish")
+        self.assertEqual(self.pin(STEP="finish"), began)
+        self.pin(ok=False, STEP="finish")
+        self.pin(ok=False, COMMIT=COMMIT, SHA256=DIGEST, STEP="end")
+
+    def test_a_program_that_fails_its_checks_beside_other_steps_is_an_error(self):
+        root = self.home / "tandoor"
+        (root / "actions/engine").mkdir(parents=True)
+        (root / "engine").mkdir()
+        shutil.copy(ACTIONS / "engine/engine.py", root / "actions/engine")
+        program = self.home / "made/tandoor"
+        program.parent.mkdir()
+        for status, code in (("0", "open(sys.argv[-1], 'w').write(sys.argv[1])"), ("1", "sys.exit('mismatch')"), ("1", "import os, signal; os.kill(os.getppid(), signal.SIGKILL)")):
+            with self.subTest(code):
+                program.write_text("from an earlier step")
+                (root / "engine/install_prebuilt.py").write_text("import sys\n" + code + "\n")
+                env = {**self.base, "PROGRAM": str(program), "COMMIT": COMMIT, "SHA256": DIGEST}
+                r = [subprocess.run([sys.executable, root / "actions/engine/engine.py", name], env=env, capture_output=True, text=True, timeout=30) for name in ("fetch", "fetched")]
+                self.assertEqual([str(x.returncode) for x in r], ["0", status], r[1].stderr)
+                self.assertEqual(program.exists(), status == "0")
+                if status == "0":
+                    self.assertEqual(program.read_text(), COMMIT)
 
     def test_only_an_engine_that_knows_of_late_packages_gets_the_ndk_later(self):
         folder = self.home / "sdk/packages"
