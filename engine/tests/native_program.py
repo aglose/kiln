@@ -33,6 +33,7 @@ done
         "good": good,
         "broken": "exit 1",
         "dies": ping + "exit 9",
+        "warns": ping + r"""printf 'id\t%s\nok\ttrue\nlog\tw: native-only diagnostic\n\n' "$id" """,
         "refuses": ping + r"""printf 'id\t%s\nok\tfalse\nlog\te: rejected\n\n' "$id" """,
         "changed": good,
     }.items():
@@ -50,6 +51,8 @@ done
         assert marker.exists() == (name != "changed"), name
         if name == "good":
             native.used(stats)
+        elif name == "warns":
+            assert stats["warningRetries"] == 1, stats
         else:
             assert stats["fallback"], name
     print("Private D8, fallback and tampering checks passed.")

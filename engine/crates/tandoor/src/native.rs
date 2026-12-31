@@ -88,12 +88,17 @@ pub struct Program {
     worker: OnceLock<Option<Worker>>,
     failed: AtomicBool,
     done: AtomicUsize,
+    warning_retries: AtomicUsize,
 }
 
 impl Program {
     pub fn stats(&self) -> Option<serde_json::Value> {
         let worker = self.worker.get()?;
-        Some(serde_json::json!({"completed": self.done.load(Relaxed), "fallback": worker.is_none() || self.failed.load(Relaxed)}))
+        Some(serde_json::json!({
+            "completed": self.done.load(Relaxed),
+            "warningRetries": self.warning_retries.load(Relaxed),
+            "fallback": worker.is_none() || self.failed.load(Relaxed),
+        }))
     }
 
     pub fn call(&self, e: &Engine, m: &Msg, dirs: &Mutex<BTreeSet<PathBuf>>) -> Res<Option<Answer>> {
@@ -102,6 +107,13 @@ impl Program {
         if !fresh(m) { return Ok(None); }
         let Some(worker) = self.worker.get_or_init(|| start(e, &dir, dirs)) else { return Ok(None) };
         match worker.bounded(m.clone(), 300) {
+            // D8 includes runtime-specific exception details in some diagnostics.
+            // Never combine a JVM warning with outputs from a different invocation.
+            Ok(a) if !a.notes.is_empty() => {
+                self.warning_retries.fetch_add(1, Relaxed);
+                discard(m)?;
+                Ok(None)
+            }
             Ok(a) => { self.done.fetch_add(1, Relaxed); Ok(Some(a)) }
             Err(_) => {
                 self.failed.store(true, Relaxed);
