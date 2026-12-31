@@ -39,6 +39,8 @@ HOME, STORE, NOTHING, APP, OUT = (RACE / n for n in ("home", "store", "nothing",
 TOOLS = ("gradle", "tandoor")
 PAIRS = {"offline": 3, "job": 2}
 CACHES = ("none", "usual")
+# What Tandoor's store has from libraries: downloads by checksum, unpacked, or converted. The rest can come from the app's own modules.
+LIBRARIES = ("files", "aar", "aapt2", "resources", "dex", "synthetics", "desugaring", "desugared", "library-r", "compiler-plugins", "worker")
 HOMESAFE, KOTLINCONF = "homesafe", "kotlinconf"
 
 # Case: Gradle's task, Tandoor's variant, whether R8 runs.
@@ -766,8 +768,9 @@ def finish(tool, pair, cache):
 
 
 def seed():
-    """Both caches as the default branch would leave them after all cases of one app: what their builds read, and no output of a build."""
-    files = Path("/home/runner/seed-files")
+    """Both caches as the default branch would leave them after all cases of one app. Gradle's holds downloads and what it derives
+    from libraries, so Tandoor's does too. Neither has anything made from the app's own modules."""
+    kept = Path("/home/runner/seed-store")
     for case in os.environ["CASES"].split(","):
         os.environ["CASE"] = case
         prepare()
@@ -776,13 +779,17 @@ def seed():
             print("Filling the cache of", tool, "with", case, flush=True)
             build(tool, False)
             stop_all()
-        # The same checksum is the same file, whatever case it is from.
-        subprocess.run(["cp", "-Rn", STORE / "files" / ".", files], check=True)
+        # The same name is the same content, whatever case it is from.
+        for folder in LIBRARIES:
+            if (STORE / folder).is_dir():
+                (kept / folder).mkdir(parents=True, exist_ok=True)
+                subprocess.run(["cp", "-Rn", STORE / folder / ".", kept / folder], check=True)
+        print("Left out:", *sorted(p.name for p in STORE.iterdir() if p.name not in LIBRARIES))
         wipe(RACE)
-    STORE.mkdir(parents=True)
-    files.rename(STORE / "files")
-    for name, folder in (("Gradle's home", gradle_home()), ("Tandoor's files", STORE / "files")):
-        print(name, "has", sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()) // 2**20, "MiB", flush=True)
+    RACE.mkdir()
+    kept.rename(STORE)
+    for folder in (gradle_home(), *(STORE / n for n in LIBRARIES)):
+        print(folder.name, "has", sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()) // 2**20, "MiB", flush=True)
 
 
 # ---- results
@@ -828,7 +835,7 @@ def group(metrics):
 
 
 KIND_TITLES = {"offline": "Downloads present, nothing else: pure build speed",
-               "none": "A fresh CI job without a cache", "usual": "A fresh CI job with the usual cache of downloads"}
+               "none": "A fresh CI job without a cache", "usual": "A fresh CI job with a cache of downloads and converted libraries"}
 
 
 def summary(metrics):

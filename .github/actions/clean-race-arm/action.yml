@@ -3,7 +3,7 @@ description: A build as a fresh CI job would do it. Only for .github/workflows/e
 inputs:
   tool: { description: gradle or tandoor, required: true }
   pair: { description: Number of the pair, required: true }
-  cache: { description: "none, or usual: setup-gradle for Gradle, the downloaded files for Tandoor", required: true }
+  cache: { description: "none, or usual: setup-gradle for Gradle, the downloads and converted libraries of its store for Tandoor", required: true }
   token: { description: Reads the attestation of the published engine, required: false, default: "${{ github.token }}" }
 runs:
   using: composite
@@ -16,7 +16,7 @@ runs:
       with: { cache-read-only: true, add-job-summary: never }
     - if: inputs.cache == 'usual' && inputs.tool == 'tandoor'
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-      with: { path: /home/runner/race/store/files, key: "clean-race-${{ env.APP }}-${{ github.run_id }}", fail-on-cache-miss: true }
+      with: { path: /home/runner/race/store, key: "clean-race-${{ env.APP }}-${{ github.run_id }}", fail-on-cache-miss: true }
     - shell: bash
       env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", CACHE: "${{ inputs.cache }}", GH_TOKEN: "${{ inputs.token }}" }
       run: python3 -Bu harness/engine/tests/clean_race.py finish "$TOOL" "$PAIR" "$CACHE"

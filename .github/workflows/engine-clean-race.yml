@@ -129,7 +129,7 @@ jobs:
           chmod +x "$RUNNER_TEMP"/engine/*
           python3 -Bu harness/engine/tests/clean_race.py seed
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with: { path: /home/runner/race/store/files, key: "clean-race-${{ matrix.app }}-${{ github.run_id }}" }
+        with: { path: /home/runner/race/store, key: "clean-race-${{ matrix.app }}-${{ github.run_id }}" }
 
   job:
     name: ${{ matrix.app }} ${{ matrix.case }}, fresh job (${{ matrix.runner }})
