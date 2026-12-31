@@ -265,7 +265,7 @@ fn flags_of_the_workspace_come_from_the_compile_action() {
     let action = |id: u32, target: u32, flags: &[&str]| {
         let mut words = vec!["java", "--javacopts"];
         words.extend(flags);
-        words.extend(["--", "--other"]);
+        words.extend(["--", "--processors", "p.P", "--other"]);
         json!({"configurationId":id,"targetId":target,"arguments":words})
     };
     let mut data = json!({
@@ -275,18 +275,26 @@ fn flags_of_the_workspace_come_from_the_compile_action() {
             action(2, 7, &["-source","11","-target","11","-parameters","-Xmaxwarns","-1","--should-stop=ifError=FLOW","-Xep:A:OFF","-source","17","-target","17","-Ak=v"])]
     });
     let tmp = Temp::new();
-    let make = |data: &Value, args: &str| {
+    let run = |data: &Value, args: &str, plugin: &str| {
         let javac = query::javac(data)?;
         let level = query::level(&javac, "//:lib");
         assert_eq!(level, Some(11));
-        let g = bazel(json!({"//:lib": {"kind":"java_library"}})).with_javac(javac);
+        let g = bazel(json!({
+            "//:lib": {"kind":"java_library","plugins":[plugin]},
+            "//:p": {"kind":"java_plugin","processor_class":"p.P"},
+            "//:q": {"kind":"java_plugin","processor_class":"p.Q"},
+        }))
+        .with_javac(javac);
         convert::plan(&tmp.0, &g, &parse(args).unwrap(), level)
     };
+    let make = |data: &Value, args: &str| run(data, args, "//:p");
     let lib = make(&data, "--bazel //:lib --dry-run").unwrap().xdl["lib/tandoor.xdl"].clone();
     assert!(
         lib.contains("java 17") && lib.contains("\"k\": \"v\""),
         "{lib}"
     );
+    // Another processor comes from --plugin.
+    assert!(run(&data, "--bazel //:lib --dry-run", "//:q").is_err());
     // --java only raises.
     assert!(make(&data, "--bazel //:lib --dry-run --java 11")
         .unwrap()
@@ -346,7 +354,11 @@ fn a_bazel_test_runs_the_class_that_bazel_starts() {
     let tmp = workspace(&["K.kt"]);
     for (file, text) in [
         ("ATest.java", "package p.q;\nclass ATest {}"),
-        ("BTest.java", "class BTest {}"),
+        (
+            "BTest.java",
+            "@RunWith(org.junit.runners.JUnit4.class) class BTest {}",
+        ),
+        ("E.java", "@RunWith(Enclosed.class) class E {}"),
         (
             "S.java",
             "import x;\n@RunWith(Suite.class) @SuiteClasses({ATest.class}) class S {}",
@@ -369,12 +381,12 @@ fn a_bazel_test_runs_the_class_that_bazel_starts() {
     };
     let lib = make(
         "//:t/a",
-        json!({"test_class":"p.q.ATest","jvm_flags":["-Da=b '-Dc=d e'"]}),
+        json!({"test_class":"p.q.ATest","jvm_flags":["-Da=b '-Dc=d e'", "-Dr=\"\\d+\\\\\""]}),
     )
     .unwrap();
     assert!(
         lib.contains("includeTests [\"p.q.ATest\"]")
-            && lib.contains("jvmArguments [\"-Da=b\", \"-Dc=d e\"]"),
+            && lib.contains(r#""-Da=b", "-Dc=d e", "-Dr=\\d+\\""#),
         "{lib}"
     );
     // Without `test_class`, the source with the name of the target.
@@ -385,6 +397,8 @@ fn a_bazel_test_runs_the_class_that_bazel_starts() {
         ("//:t", json!({})),
         ("//:t", json!({"test_class":"other.AllTests"})),
         ("//:t", json!({"test_class":"S"})),
+        ("//:E", json!({"srcs":["//:E.java"]})),
+        ("//:BTest", json!({"jvm_flags":["-Da=$$HOME"]})),
         ("//:BTest", json!({"use_testrunner":false})),
         ("//:BTest", json!({"jvm_flags":["-Da=$(location //:x)"]})),
     ] {
@@ -436,6 +450,13 @@ fn compile_only_replaced_and_mapped_libraries_keep_their_meaning() {
         api.contains("h:http:2") && api.contains(":projects.codec"),
         "{lib}"
     );
+    // The source code of another module is not the library that it says it is published as.
+    let mut source = rules.clone();
+    source["@m//:http"] =
+        json!({"kind":"java_library","srcs":["@m//:H.java"],"tags":["maven_coordinates=h:http:2"]});
+    assert!(make(&source, "").err().unwrap().contains("needs --maven"));
+    let own = make(&rules, "--repository https://own.example/m2").unwrap();
+    assert!(own.xdl["tandoor.xdl"].contains("repositories [\"https://own.example/m2\", :google"));
     let mut two = rules.clone();
     two["//:codec"]["deps"] = json!(["@m//:other"]);
     let clash = make(&two, "--maven @m//:other=h:http:1").err().unwrap();
@@ -497,7 +518,11 @@ fn buck_flags_groups_and_processors_are_not_guessed() {
         }
         convert::plan(&tmp.0, &query::buck(data, "c").unwrap(), &opt, None)
     };
+    // The flags of the library would also count for its test.
     let flag = json!({"extra_kotlinc_arguments":["-Xa=b//c (d)"]});
+    assert!(make(flag.clone(), json!({})).is_err());
+    let opt_in = json!({"extra_kotlinc_arguments":["-opt-in=a.B"]});
+    assert!(make(opt_in, json!({"_build_only_native_code":true})).is_ok());
     let p = make(flag.clone(), flag.clone()).unwrap();
     assert!(p.xdl["p/lib/tandoor.xdl"].contains("-Xa=b//c (d)"));
     assert!(make(json!({}), flag).is_err());

@@ -13,6 +13,8 @@ pub(super) struct Artifact {
     pub kind: String,
     /// Its repository, unless Tandoor looks there anyway.
     pub repository: Option<String>,
+    /// The graph only names the first repository that the original asks, not the one that has the file.
+    pub guess: bool,
     pub sha256: Option<String>,
 }
 
@@ -116,6 +118,7 @@ impl Artifact {
         coordinates: &str,
         url: Option<&str>,
         repository: Option<&str>,
+        file: Option<&str>,
     ) -> Option<Self> {
         let place = repository.map(|r| r.trim_end_matches('/'));
         let found = place
@@ -130,9 +133,24 @@ impl Artifact {
             })?;
         coordinates
             .starts_with(&format!("{}:{}:", found.group, found.name))
-            .then(|| Self {
-                repository: place.and_then(other),
-                ..found
+            .then(|| {
+                // `v1/https/host/path/group/name/version/file` in the name of a downloaded file is where it came from.
+                let folder = format!(
+                    "/{}/{}/{}/",
+                    found.group.replace('.', "/"),
+                    found.name,
+                    found.version
+                );
+                let from = file.and_then(|f| {
+                    let (scheme, rest) = f.split_once("v1/")?.1.split_once('/')?;
+                    let host = rest.split_once(&folder)?.0;
+                    matches!(scheme, "http" | "https").then(|| format!("{scheme}://{host}"))
+                });
+                Self {
+                    guess: from.is_none(),
+                    repository: from.as_deref().or(place).and_then(other),
+                    ..found
+                }
             })
     }
 
@@ -169,6 +187,10 @@ pub(super) struct Pins {
     sums: BTreeMap<String, BTreeSet<String>>,
     /// `group:name:version` by the repository that alone may serve it.
     repositories: BTreeMap<String, BTreeSet<String>>,
+    /// Repositories that are asked first, without a word on what they have.
+    offered: BTreeSet<String>,
+    /// Checksums by coordinate and classifier.
+    files: BTreeMap<String, BTreeSet<String>>,
     /// The versions that the user chose with --maven.
     mapped: BTreeMap<String, String>,
 }
@@ -180,17 +202,28 @@ impl Pins {
             .or_default()
             .insert(a.version.clone());
         if let Some(sum) = &a.sha256 {
+            let file = format!("{} {}", a.at(), a.classifier.as_deref().unwrap_or(""));
+            self.files
+                .entry(file.trim_end().into())
+                .or_default()
+                .insert(sum.to_lowercase());
             self.sums
                 .entry(a.at())
                 .or_default()
                 .insert(sum.to_lowercase());
         }
-        if let Some(r) = &a.repository {
+        if let Some(r) = a.repository.as_ref().filter(|_| a.guess) {
+            self.offered.insert(r.clone());
+        } else if let Some(r) = &a.repository {
             self.repositories
                 .entry(r.clone())
                 .or_default()
                 .insert(a.at());
         }
+    }
+
+    pub fn offer(&mut self, repository: &str) {
+        self.offered.extend(other(repository));
     }
 
     pub fn map(&mut self, coordinate: &str) {
@@ -222,15 +255,21 @@ impl Pins {
                     v.iter().cloned().collect::<Vec<_>>().join(", ")
                 )
             })
+            .chain(
+                self.files
+                    .iter()
+                    .filter(|(_, sums)| sums.len() > 1)
+                    .map(|(file, _)| format!("{file} (different files)")),
+            )
             .collect()
     }
 
     pub fn xdl(&self) -> String {
         use tandoor_xdl::syntax::quote;
         let mut text = String::new();
-        if !self.repositories.is_empty() {
+        if !self.repositories.is_empty() || !self.offered.is_empty() {
             // The last entries are for the parent POMs that such libraries have in the same place.
-            let own: Vec<_> = self
+            let mut all: Vec<_> = self
                 .repositories
                 .iter()
                 .map(|(url, only)| {
@@ -242,12 +281,14 @@ impl Pins {
                     )
                 })
                 .collect();
-            let rest: Vec<_> = self.repositories.keys().map(|r| quote(r)).collect();
-            text += &format!(
-                "repositories [{}, :google, :mavenCentral, {}]\n",
-                own.join(", "),
-                rest.join(", ")
-            );
+            all.extend(self.offered.iter().map(|r| quote(r)));
+            all.extend([":google".into(), ":mavenCentral".into()]);
+            let left = self
+                .repositories
+                .keys()
+                .filter(|r| !self.offered.contains(*r));
+            all.extend(left.map(|r| quote(r)));
+            text += &format!("repositories [{}]\n", all.join(", "));
         }
         let force: Vec<_> = self
             .versions
@@ -268,8 +309,9 @@ impl Pins {
             .iter()
             .filter(|(k, _)| {
                 k.split_once(' ').is_some_and(|(kind, of)| {
-                    of.starts_with(':') && kind.to_ascii_lowercase().ends_with("time")
-                        || of.starts_with(':') && kind.to_ascii_lowercase().ends_with("compile")
+                    let kind = kind.to_ascii_lowercase();
+                    of.starts_with(':')
+                        && (kind.ends_with("time") || kind.ends_with("compile") || kind == "apt")
                 })
             })
             .flat_map(|(_, l)| l)
@@ -307,7 +349,8 @@ impl Pins {
             .filter(|id| !seen.contains(*id))
             .collect();
         json!({"sameVersion": same, "sameChecksum": bytes, "differentChecksum": differ,
-               "differentVersion": changed, "added": added, "notUsed": missing})
+               "differentVersion": changed, "added": added, "notUsed": missing,
+               "conflicts": self.conflicts()})
     }
 }
 
@@ -354,13 +397,32 @@ mod tests {
             "g.h:n:1.4:native",
             Some(&format!("{repo}/g/h/n/1.4/n-1.4-native.jar")),
             Some(repo),
+            None,
         );
         assert_eq!(native.unwrap().classifier.as_deref(), Some("native"));
-        assert!(Artifact::from_bazel("g:n:1.4:native", None, None).is_none());
-        assert!(
-            Artifact::from_bazel("x:n:1", Some(&format!("{repo}/g/n/1/n-1.jar")), Some(repo))
-                .is_none()
-        );
+        assert!(Artifact::from_bazel("g:n:1.4:native", None, None, None).is_none());
+        assert!(Artifact::from_bazel(
+            "x:n:1",
+            Some(&format!("{repo}/g/n/1/n-1.jar")),
+            Some(repo),
+            None
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn only_the_name_of_a_download_proves_its_repository() {
+        let own = "https://own.example/m2";
+        let at = |file| {
+            let url = format!("{own}/g/h/n/1/n-1.jar");
+            let a = Artifact::from_bazel("g.h:n:1", Some(&url), Some(own), file).unwrap();
+            (a.repository, a.guess)
+        };
+        assert_eq!(at(None), (Some(own.into()), true));
+        let central = "@@m//:v1/https/repo1.maven.org/maven2/g/h/n/1/n-1.jar";
+        assert_eq!(at(Some(central)), (None, false));
+        let other = "@@m//:v1/https/a.example/x/g/h/n/1/n-1.jar";
+        assert_eq!(at(Some(other)), (Some("https://a.example/x".into()), false));
     }
 
     #[test]

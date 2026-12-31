@@ -21,6 +21,7 @@ struct Options {
     test: Option<String>,
     maven: BTreeMap<String, String>,
     query: Vec<String>,
+    repositories: Vec<String>,
     output: Option<PathBuf>,
     /// The lowest Java level of any module, if the user wants one.
     java: Option<u32>,
@@ -57,7 +58,7 @@ fn options(args: &[String]) -> Res<Options> {
             opt.query.push(v.into());
             continue;
         }
-        if flag != "--maven" && !seen.insert(flag) {
+        if !matches!(flag.as_str(), "--maven" | "--repository") && !seen.insert(flag) {
             return Err(format!("pass {flag} once"));
         }
         let mut value = || {
@@ -98,6 +99,13 @@ fn options(args: &[String]) -> Res<Options> {
                 if opt.maven.insert(label.into(), coord.into()).is_some() {
                     return Err(format!("duplicate mapping for {label}"));
                 }
+            }
+            "--repository" => {
+                let url = value()?;
+                if !url.starts_with("https://") && !url.starts_with("file://") {
+                    return Err("use a Maven repository such as https://example.com/maven".into());
+                }
+                opt.repositories.push(url.clone());
             }
             "--output" => opt.output = Some(value()?.into()),
             "--kotlin" => {
@@ -186,9 +194,14 @@ fn publish(dest: &Path, plan: &convert::Plan, out: &Out) -> Res<serde_json::Valu
         };
         crate::with_tests(&mut p);
         let lock = crate::write_lock(&stage, &mut p, &Lock::default(), targets, &how, out)?;
+        let libraries = plan.pins.compare(&lock);
+        // The original refuses such a file too.
+        if let Some(l) = libraries["differentChecksum"][0].as_str() {
+            return Err(format!("{l} has another checksum than in the original. If it comes from a repository of your own, add --repository URL"));
+        }
         renameat_with(CWD, &stage, CWD, dest, RenameFlags::NOREPLACE)
             .map_err(|e| format!("publish {}: {e}", dest.display()))?;
-        Ok(plan.pins.compare(&lock))
+        Ok(libraries)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&stage);
@@ -218,10 +231,6 @@ pub fn run(args: &[String], out: &Out) -> Res {
         (
             "differentVersion",
             "has another version than in the original",
-        ),
-        (
-            "differentChecksum",
-            "has another checksum than the file of the original. Check where it comes from",
         ),
         ("added", "is not in the original graph"),
     ] {

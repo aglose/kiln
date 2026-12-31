@@ -22,7 +22,15 @@ pub(super) struct Graph {
     sources: BTreeSet<String>,
     cell: Option<String>,
     /// What Bazel really passes to javac, with the flags of the toolchain, of `--javacopt` and of the rule.
-    javac: BTreeMap<String, Vec<String>>,
+    javac: BTreeMap<String, Javac>,
+}
+
+/// One Java compilation as Bazel runs it.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Javac {
+    pub flags: Vec<String>,
+    /// The annotation processors, also those that `--plugin` adds everywhere.
+    pub processors: Vec<String>,
 }
 
 fn query(tool: &str, args: &[&str], extra: &[String]) -> Res<Value> {
@@ -121,7 +129,7 @@ pub(super) fn actions(opt: &Options) -> Res<Value> {
 }
 
 /// The javac flags by target. Tools of the build, such as annotation processors, are compiled in another configuration.
-pub(super) fn javac(actions: &Value) -> Res<BTreeMap<String, Vec<String>>> {
+pub(super) fn javac(actions: &Value) -> Res<BTreeMap<String, Javac>> {
     let list = |key: &str| actions[key].as_array().into_iter().flatten();
     let tools: Vec<_> = list("configuration")
         .filter(|c| c["isTool"] == true)
@@ -144,12 +152,18 @@ pub(super) fn javac(actions: &Value) -> Res<BTreeMap<String, Vec<String>>> {
                 .flatten()
                 .filter_map(Value::as_str)
         };
-        let flags: Vec<String> = words()
-            .skip_while(|w| *w != "--javacopts")
-            .skip(1)
-            .take_while(|w| *w != "--")
-            .map(Into::into)
-            .collect();
+        let after = |option: &str, end: fn(&str) -> bool| -> Vec<String> {
+            words()
+                .skip_while(|w| *w != option)
+                .skip(1)
+                .take_while(|w| !end(w))
+                .map(Into::into)
+                .collect()
+        };
+        let flags = Javac {
+            flags: after("--javacopts", |w| w == "--"),
+            processors: after("--processors", |w| w.starts_with("--")),
+        };
         if let Some(old) = all.insert(label.to_string(), flags) {
             if old != all[label] {
                 return Err(format!("{label} is compiled with different flags in different configurations. Import one configuration at a time"));
@@ -160,12 +174,12 @@ pub(super) fn javac(actions: &Value) -> Res<BTreeMap<String, Vec<String>>> {
 }
 
 /// The level of the toolchain, which comes before the flags of a rule: for modules that compile no Java themselves.
-pub(super) fn level(javac: &BTreeMap<String, Vec<String>>, target: &str) -> Option<u32> {
+pub(super) fn level(javac: &BTreeMap<String, Javac>, target: &str) -> Option<u32> {
     let flags = javac.get(target).or_else(|| {
         let mut own = javac.iter().filter(|(l, _)| l.starts_with("//"));
         own.next().map(|(_, f)| f)
     })?;
-    let mut words = flags.iter();
+    let mut words = flags.flags.iter();
     words.find(|w| matches!(w.as_str(), "-source" | "--source" | "--release"))?;
     words.next()?.trim_start_matches("1.").parse().ok()
 }
@@ -180,11 +194,11 @@ impl Graph {
         }
     }
 
-    pub fn with_javac(self, javac: BTreeMap<String, Vec<String>>) -> Self {
+    pub fn with_javac(self, javac: BTreeMap<String, Javac>) -> Self {
         Self { javac, ..self }
     }
 
-    pub fn javac(&self, label: &str) -> Option<&Vec<String>> {
+    pub fn javac(&self, label: &str) -> Option<&Javac> {
         self.javac.get(label)
     }
 
@@ -236,7 +250,24 @@ impl Graph {
         let Some(coordinates) = tag("maven_coordinates") else {
             return Ok(None);
         };
-        Artifact::from_bazel(coordinates, tag("maven_url"), tag("maven_repository"))
+        // The same goes for the source code of another module.
+        let sources = rule
+            .attrs
+            .get("srcs")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty());
+        let download = rule.kind.contains("import")
+            || tag("maven_url").is_some()
+            || tag("maven_repository").is_some();
+        if sources || !download {
+            return Ok(None);
+        }
+        let files = ["jar", "jars", "aar"].iter().filter_map(|k| {
+            let v = rule.attrs.get(*k)?;
+            v.as_str().or_else(|| v.as_array()?.first()?.as_str())
+        });
+        let file = files.into_iter().next();
+        Artifact::from_bazel(coordinates, tag("maven_url"), tag("maven_repository"), file)
             .map(|a| {
                 Some(Artifact {
                     sha256: tag("maven_sha256").map(Into::into),
@@ -257,7 +288,11 @@ impl Graph {
 
     pub fn label(&self, value: &str) -> String {
         if let Some(cell) = &self.cell {
-            let label = value.split_once(" (").map_or(value, |(s, _)| s);
+            // Only targets have a configuration. In the name of a file, this is part of the name.
+            let label = value
+                .split_once(" (")
+                .filter(|(s, _)| s.contains(':'))
+                .map_or(value, |(s, _)| s);
             if let Some((name, rest)) = label.split_once("//") {
                 if name == cell {
                     return format!("//{rest}");
@@ -299,6 +334,7 @@ fn plain(graph: &Graph, value: &Value) -> Value {
     let label = |s: &str| {
         let name = s.split_once(" (").map_or(s, |(name, _)| name);
         name.contains("//")
+            && name.contains(':')
             && !name.contains("://")
             && !name.starts_with('-')
             && !name.contains(['$', '=', '"', ' '])
@@ -354,6 +390,8 @@ pub(super) fn buck(data: Value, cell: &str) -> Res<Graph> {
                     Value::Object(o) => {
                         let mut o: Map<_, _> = o
                             .iter()
+                            // What the rules keep for themselves, which also differs between the processors of an app.
+                            .filter(|(k, _)| !k.starts_with('_'))
                             .map(|(k, v)| {
                                 let flags = k.ends_with("arguments") || k.ends_with("args");
                                 (k.clone(), if flags { v.clone() } else { plain(&graph, v) })

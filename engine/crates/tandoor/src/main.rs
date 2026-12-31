@@ -129,6 +129,7 @@ tandoor import (--bazel | --buck2) //package:target (--output NEW_DIR | --dry-ru
       copy one configured JVM or Android target and its local dependencies to a standalone project.
       --test-target //package:test adds host tests. Libraries from Maven are found in the graph and pinned. Repeat
       --maven LABEL=group:name:version for others, and --query-arg=FLAG for flags of the original tool's queries.
+      --repository URL adds a Maven repository, which is asked first.
       --kotlin VERSION selects the compiler (default 2.3.0), --java N the lowest Java level. Android requires --compile-sdk N.
       The query runs your workspace's rules. Compare the result with the original build before switching CI.
 tandoor import [--android-only] [--variant NAME] [--accept-gaps]

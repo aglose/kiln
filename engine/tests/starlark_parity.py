@@ -9,7 +9,8 @@ because javac's output changes between versions.
 
 "sameBytes" classes are identical files. "sameCode" classes differ only in the order of the constant pool, in debug data
 or in MethodParameters, which Bazel asks for with -parameters. Everything else that `javap -v` shows has to match: code,
-constants, annotations, signatures, flags and the class file version. Resources have to match byte for byte.
+constants, annotations, signatures, flags and the class file version. Resources have to match byte for byte, and manifests
+except for the lines that each tool writes about itself.
 
 Exits with 1 when anything is missing, added or different, or when there is nothing to compare.
 """
@@ -25,6 +26,9 @@ from zipfile import ZipFile
 
 # Data for debuggers and -parameters. Each is a heading with more deeply indented lines below it.
 IGNORED = re.compile(r"\s*(LineNumberTable|LocalVariableTable|LocalVariableTypeTable|MethodParameters):|SourceFile: ")
+HEADER = re.compile(r"Classfile |  Last modified |  SHA-256 |  MD5 |  Compiled from |  this_class:|  super_class:")
+# Instructions and attributes that name an entry of the constant pool, with its value after `//`.
+INDEXED = re.compile(r"\s+\d+: [a-z]\w* |\s*(Signature|EnclosingMethod): #|\s+([a-z]+ )*#\d+(= #\d+)?( of #\d+)?;")
 BATCH = 100
 
 
@@ -77,29 +81,80 @@ def entries(jars):
 
 
 def plain(text):
-    """`javap -v` without the numbers of the constant pool. The values that they stand for are in the comments."""
-    out, skipped, pool = [], None, False
-    for line in text.splitlines():
-        depth = len(line) - len(line.lstrip())
+    """`javap -v` without the numbers of the constant pool. The values that they stand for are printed beside them.
+
+    Only the places where javap prints such a number change. Constants and annotations can hold text like "#12" themselves."""
+    lines, skipped, pool = [], None, False
+    # Not splitlines: a string can hold other characters that end a line.
+    for line in text.split("\n"):
+        depth = len(line) - len(line.lstrip(" "))
         if pool:
             pool = line != "{"
             continue
         if skipped is not None and depth > skipped:
             continue
         skipped = depth if IGNORED.match(line) else None
-        if skipped is not None or re.match(r"(Classfile |  Last modified |  SHA-256 |  MD5 |  Compiled from )|\s*this_class:|\s*super_class:", line):
+        if skipped is not None or HEADER.match(line):
             continue
         if line == "Constant pool:":
             pool = True
             continue
-        if re.match(r"  interfaces: \d+, fields: ", line):
-            line = re.sub(r"attributes: \d+", "", line)
+        lines.append(line)
+    # A call site names its entry in this table by position. Put the entry there, so that the order does not count.
+    table = {}
+    if "BootstrapMethods:" in lines:
+        start = end = lines.index("BootstrapMethods:") + 1
+        while end < len(lines) and lines[end].startswith("  "):
+            entry = re.match(r"  (\d+): #\d+ (.*)", lines[end])
+            if entry:
+                last = entry[1]
+                table[last] = entry[2]
+            else:
+                table[last] += "\n" + re.sub(r"^\s+#\d+ ", "", lines[end])
+            end += 1
+        del lines[start - 1:end]
+    out = []
+    for line in lines:
         value, comment, meaning = line.partition(" // ")
-        # A string can hold such a number itself, so only what javap adds goes.
-        value = re.sub(r"^(\s*)#\d+ ", r"\1", value) if re.match(r"\s*#\d+ \S", value) and not comment else re.sub(r"#\d+", "#", value)
-        meaning = re.sub(r"^((?:Invoke)?Dynamic) #\d+:", r"\1 ", meaning)
-        out.append(" ".join((value + comment + meaning).split(" ")).rstrip())
-    return "\n".join(re.sub(r"\s{2,}", " ", line) for line in out)
+        if comment and INDEXED.match(line):
+            value = " ".join(re.sub(r"#\d+", "#", value).split())
+            meaning = re.sub(r"^((?:Invoke)?Dynamic) #(\d+):", lambda m: f"{m[1]} {table.get(m[2], m[2])}:", meaning)
+            line = value + comment + meaning
+        elif re.match(r"\s+\d+: #\d+\(|\s+default_value: ", line):
+            line = re.sub(r"#\d+", "#", line)
+        elif line.startswith("  interfaces: "):
+            line = re.sub(r"attributes: \d+", "", line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def manifest(jars):
+    """What the main part of the manifests says, without what each tool writes about itself."""
+    found = {}
+    for jar in jars:
+        with ZipFile(jar) as archive:
+            if "META-INF/MANIFEST.MF" in archive.namelist():
+                text = archive.read("META-INF/MANIFEST.MF").decode().replace("\r\n", "\n").replace("\n ", "")
+                found.update(line.split(": ", 1) for line in text.split("\n\n")[0].split("\n") if ": " in line)
+    return {k: v for k, v in found.items() if k not in ("Manifest-Version", "Created-By", "Target-Label", "Injecting-Rule-Kind")}
+
+
+def strings(data):
+    """The string constants of a class file. javap leaves out spaces at their end."""
+    wide = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+    count, at, index, text, used = int.from_bytes(data[8:10], "big"), 10, 1, {}, []
+    while index < count:
+        tag = data[at]
+        value = int.from_bytes(data[at + 1:at + 3], "big")
+        if tag == 1:
+            text[index] = data[at + 3:at + 3 + value]
+            at += 3 + value
+        else:
+            if tag == 8:
+                used.append(value)
+            at += 1 + wide[tag]
+        index += 2 if tag in (5, 6) else 1
+    return sorted(text[i] for i in used)
 
 
 def code(files):
@@ -117,7 +172,7 @@ def code(files):
         with ThreadPoolExecutor(4) as pool:
             texts = [plain(t) for part in pool.map(some, range(0, len(paths), BATCH)) for t in part]
     assert len(texts) == len(files), "javap left out a class"
-    return texts
+    return list(zip(texts, map(strings, files)))
 
 
 def main():
@@ -142,6 +197,8 @@ def main():
             # Bazel names the processor on the command line. The copy has a file for it.
             if f"{folder}/src/main/resources/{name}" not in generated:
                 extra.append(f"{label} {name}")
+        if manifest(originals.get(label, [])) != manifest([jar] if jar.exists() else []):
+            different.append(f"{label} META-INF/MANIFEST.MF")
         for name, data in theirs.items():
             total += name.endswith(".class")
             resources += not name.endswith(".class")
@@ -165,7 +222,7 @@ def main():
     }, indent=2))
     if not total:
         sys.exit("the original JARs hold no classes, so nothing was compared")
-    odd = [k for k in ("differentChecksum", "differentVersion", "added", "notUsed") if libraries[k]]
+    odd = [k for k in ("differentChecksum", "differentVersion", "added", "notUsed", "conflicts") if libraries[k]]
     return bool(different or missing or extra or odd)
 
 

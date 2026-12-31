@@ -20,7 +20,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "Java 17 is assumed where a target names no level. Set --java N to change it"
@@ -44,7 +45,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "Bazel compiles Java with -parameters. Tandoor does not, so reflection finds no parameter names"
@@ -246,7 +248,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "//toolchains/android/src/com/facebook/buck/android/apk/sdk:apk_builder: Java 17 instead of 11, because of --java",
@@ -308,7 +311,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "//java/com/google/copybara/action:action: compiler check -Xlint:unchecked is left out",
@@ -376,7 +380,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "Bazel compiles Java with -parameters. Tandoor does not, so reflection finds no parameter names"
@@ -407,7 +412,8 @@
     "org.jetbrains.kotlin:kotlin-stdlib:2.3.0",
     "org.jetbrains:annotations:13.0"
    ],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "Bazel compiles Java with -parameters. Tandoor does not, so reflection finds no parameter names",
@@ -434,7 +440,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "//dagger-producers/main/java/dagger/producers:producers: compiler check -Xdoclint:html,syntax is left out",
@@ -465,7 +472,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "Java 17 is assumed where a target names no level. Set --java N to change it"
@@ -492,7 +500,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "Java 17 is assumed where a target names no level. Set --java N to change it"
@@ -516,7 +525,8 @@
    "differentChecksum": [],
    "differentVersion": [],
    "added": [],
-   "notUsed": []
+   "notUsed": [],
+   "conflicts": []
   },
   "notes": [
    "//dagger-runtime/main/java/dagger:core: compiler check -Xdoclint:html,syntax is left out",

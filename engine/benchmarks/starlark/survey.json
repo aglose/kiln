@@ -370,36 +370,36 @@
   "revision": "5513545",
   "converted": 23,
   "targets": {
-   "//dagger-compiler:binding": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
+   "//dagger-compiler:binding": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
    "//dagger-compiler:javac": "//dagger-compiler/main/java/dagger/internal/codegen/javac:javac: unsupported java_library attribute add_exports. Port its behavior manually",
-   "//dagger-compiler:model": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler:processor": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler:validation": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler:xprocessing": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler:xprocessing-testing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing: @maven//:com_google_devtools_ksp_symbol_processing: cannot read Maven coordinates com.google.devtools.ksp:symbol-processing:2.3.12@pom. Map it with --maven @maven//:com_google",
+   "//dagger-compiler:model": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:processor": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:validation": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:xprocessing": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler:xprocessing-testing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing-jar: unsupported rule java_import. Port it manually or map a pinned library with --maven",
    "//dagger-compiler/main/java/dagger/internal/codegen:package_info": {
     "modules": 2,
     "files": 1
    },
-   "//dagger-compiler/main/java/dagger/internal/codegen:processor": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/base:base": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen:processor": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/base:base": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
    "//dagger-compiler/main/java/dagger/internal/codegen/base:shared": {
     "modules": 1,
     "files": 1
    },
-   "//dagger-compiler/main/java/dagger/internal/codegen/binding:binding": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/bindinggraphvalidation:bindinggraphvalidation": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/compileroption:compileroption": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/componentgenerator:componentgenerator": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/binding:binding": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/bindinggraphvalidation:bindinggraphvalidation": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/compileroption:compileroption": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/componentgenerator:componentgenerator": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
    "//dagger-compiler/main/java/dagger/internal/codegen/javac:javac": "//dagger-compiler/main/java/dagger/internal/codegen/javac:javac: unsupported java_library attribute add_exports. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/model:model": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/processingstep:processingstep": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/validation:validation": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/writing:writing": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:nullability": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xpoet": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing: unsupported javac flag -proc:none. Port its behavior manually",
-   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing: @maven//:com_google_devtools_ksp_symbol_processing: cannot read Maven coordinates com.google.devtools.ksp:symbol-processing:2.3.12@pom. Map it with --maven @maven//:com_google",
+   "//dagger-compiler/main/java/dagger/internal/codegen/model:model": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/processingstep:processingstep": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/validation:validation": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/writing:writing": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:nullability": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xpoet": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
+   "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing": "//dagger-compiler/main/java/dagger/internal/codegen/xprocessing:xprocessing-testing-jar: unsupported rule java_import. Port it manually or map a pinned library with --maven",
    "//dagger-producers/main/java/dagger/producers:producers": {
     "modules": 4,
     "files": 102
@@ -408,7 +408,7 @@
     "modules": 1,
     "files": 62
    },
-   "//dagger-spi:dagger-spi": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
+   "//dagger-spi:dagger-spi": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
    "//dagger-spi/main/java/dagger/internal/codegen/extension:extension": {
     "modules": 2,
     "files": 5
@@ -421,7 +421,7 @@
     "modules": 12,
     "files": 79
    },
-   "//dagger-spi/main/java/dagger/spi/model:model": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
+   "//dagger-spi/main/java/dagger/spi/model:model": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
    "//third_party/java/androidx/annotation:annotation": {
     "modules": 1,
     "files": 0
@@ -444,7 +444,7 @@
     "modules": 6,
     "files": 0
    },
-   "//third_party/java/dagger:compiler": "//dagger-spi/main/java/dagger/spi/model:model: unsupported javac flag -proc:none. Port its behavior manually",
+   "//third_party/java/dagger:compiler": "//dagger-spi/main/java/dagger/spi/model:model: annotation processors on Kotlin sources need kapt or KSP. Port them manually",
    "//third_party/java/dagger:dagger": {
     "modules": 2,
     "files": 62

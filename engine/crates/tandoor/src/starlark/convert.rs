@@ -205,7 +205,12 @@ fn words(flags: &[&str]) -> Res<Vec<String>> {
                 (Some(q), c) if c == q => quote = None,
                 (None, '\'' | '"') => (quote, open) = (Some(c), true),
                 (Some('"') | None, '\\') => {
-                    word.push(chars.next().ok_or_else(bad)?);
+                    let next = chars.next().ok_or_else(bad)?;
+                    // Between double quotes it only escapes these.
+                    if quote.is_some() && !matches!(next, '"' | '\\') {
+                        word.push('\\');
+                    }
+                    word.push(next);
                     open = true;
                 }
                 (None, c) if c.is_whitespace() => {
@@ -263,7 +268,7 @@ fn javac(
         words(&strings(r, "javacopts")?)?
     };
     // The command line of Bazel also has the flags of the toolchain and of the workspace.
-    let flags = g.javac(label).unwrap_or(&own);
+    let flags = g.javac(label).map_or(&own, |j| &j.flags);
     let mut options = Pairs::new();
     let mut flags = flags.iter().map(String::as_str);
     while let Some(f) = flags.next() {
@@ -493,6 +498,7 @@ impl Plan {
                 .to_str()
                 .ok_or("invalid resource name")?;
             let text = |key: &str| r.attrs.get(key).and_then(Value::as_str);
+            let kotlin = r.kind.starts_with("kt_");
             let path = if g.buck() {
                 text("resources_root")
                     .map(|at| below(label, at))
@@ -500,11 +506,15 @@ impl Plan {
                     .and_then(|at| Some(Path::new(rel).strip_prefix(at).ok()?.to_str()?.to_string()))
                     .ok_or_else(|| format!("resource {value} depends on the src_roots of the workspace. Port it manually"))?
             } else {
-                resource_path(
-                    rel,
-                    text("resource_strip_prefix").filter(|s| !s.is_empty()),
-                    r.kind.starts_with("kt_"),
-                )?
+                // For rules_kotlin the prefix is the label of a folder.
+                let strip =
+                    text("resource_strip_prefix")
+                        .filter(|s| !s.is_empty())
+                        .map(|s| match s.strip_prefix("//") {
+                            Some(l) if kotlin => l.replace(':', "/").trim_start_matches('/').into(),
+                            _ => s.to_string(),
+                        });
+                resource_path(rel, strip.as_deref(), kotlin)?
             };
             if path.split('/').any(|p| p.starts_with('.')) {
                 return Err(format!(
@@ -633,6 +643,8 @@ struct Deps<'a> {
     todo: Vec<String>,
     mapped: BTreeSet<String>,
     pins: Pins,
+    /// The processors that the graph explains.
+    classes: BTreeSet<String>,
 }
 
 impl Deps<'_> {
@@ -773,6 +785,7 @@ impl Deps<'_> {
         plugins.sort();
         plugins.dedup();
         let mut out = vec![];
+        self.classes.clear();
         for name in plugins {
             let mut label = graph.label(&name);
             while let Some(actual) = graph
@@ -804,6 +817,7 @@ impl Deps<'_> {
                 ));
                 continue;
             };
+            self.classes.insert(class.into());
             // A module of its own names the one class to run, which a JAR from elsewhere need not declare itself.
             let mut deps = vec![];
             if label.starts_with("//") {
@@ -828,6 +842,11 @@ impl Deps<'_> {
             notes.insert(format!(
                 "{label}: runs {class} and any other processor that the same libraries declare"
             ));
+        }
+        for class in graph.javac(own).map_or(&vec![], |j| &j.processors) {
+            if !self.classes.contains(class) {
+                return Err(format!("Bazel also runs the annotation processor {class}, which --plugin or the toolchain adds. Port it manually"));
+            }
         }
         Ok(out)
     }
@@ -916,6 +935,32 @@ fn java_only(g: &Graph, r: &Rule, processors: &[String]) -> Res {
 
 const KOTLIN: &str = "2.3.0";
 
+/// Whether the results of a test class carry its own name. Suites report other classes.
+fn reports_itself(text: &str) -> bool {
+    const RUNNERS: [&str; 10] = [
+        "JUnit4",
+        "BlockJUnit4ClassRunner",
+        "Parameterized",
+        "Theories",
+        "TestParameterInjector",
+        "JUnitParamsRunner",
+        "MockitoJUnitRunner",
+        "RobolectricTestRunner",
+        "ParameterizedRobolectricTestRunner",
+        "AndroidJUnit4",
+    ];
+    let known = text.split("RunWith(").skip(1).all(|rest| {
+        let runner = rest.split(')').next().unwrap_or_default();
+        runner
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| RUNNERS.contains(&word))
+    });
+    known
+        && !["SuiteClasses", "TestSuite", "@Suite", "Test suite("]
+            .iter()
+            .any(|s| text.contains(s))
+}
+
 /// The one class that Bazel starts for a test: `test_class`, or the source with the name of the target.
 fn started(root: &Path, g: &Graph, label: &str, test: &Rule) -> Res<String> {
     let given = test
@@ -943,17 +988,8 @@ fn started(root: &Path, g: &Graph, label: &str, test: &Rule) -> Res<String> {
         if given.is_some_and(|g| g != class) {
             continue;
         }
-        if [
-            "SuiteClasses",
-            "TestSuite",
-            "Suite.class",
-            "AllTests.class",
-            "@Suite",
-        ]
-        .iter()
-        .any(|s| text.contains(s))
-        {
-            return Err(format!("{label}: {class} is a suite, which chooses other classes. Import a test for each of them or port it manually"));
+        if !reports_itself(&text) {
+            return Err(format!("{label}: {class} is a suite or has a runner that can choose other classes. Import a test for each of them or port it manually"));
         }
         return Ok(class);
     }
@@ -981,6 +1017,7 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
         todo: vec![opt.target.clone()],
         mapped: BTreeSet::new(),
         pins: Pins::default(),
+        classes: BTreeSet::new(),
     };
     while let Some(label) = deps.todo.pop() {
         if result.modules.contains_key(&label) {
@@ -1066,11 +1103,21 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                 check(test, "test").map_err(|e| format!("{t}: {e}"))?;
                 result.sources(root, g, t, test, &dir, "test")?;
                 let (level, more) = javac(g, test, t, &mut result.notes)?;
-                if level.is_some_and(|l| l > java) {
-                    return Err(format!(
-                        "{t}: the test needs Java {} and its library another level",
-                        level.unwrap()
-                    ));
+                match level {
+                    Some(l) if l > java => {
+                        return Err(format!(
+                            "{t}: the test needs Java {l} and its library has {java}"
+                        ))
+                    }
+                    Some(l) if l < java => {
+                        result.notes.insert(format!(
+                            "{t}: compiled for Java {java} like its library, instead of {l}"
+                        ));
+                    }
+                    None if own.is_some() => {
+                        result.notes.insert(format!("{t}: compiled for Java {java} like its library. The original uses the level of its toolchain"));
+                    }
+                    _ => {}
                 }
                 let processors = deps.processors(t, test, &mut result.notes)?;
                 java_only(g, test, &processors)?;
@@ -1081,12 +1128,20 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                 if !more.is_empty() {
                     options = more;
                 }
-                let kotlinc = |r: &Rule| r.attrs.get("extra_kotlinc_arguments").cloned();
+                let kotlinc = |r: &Rule| -> Res<(BTreeSet<String>, Vec<String>)> {
+                    let all = strings(r, "extra_kotlinc_arguments")?;
+                    let (opt, other): (Vec<&str>, _) = all
+                        .into_iter()
+                        .partition(|f| f.starts_with("-opt-in=") || f.starts_with("-Xopt-in="));
+                    Ok((
+                        opt.into_iter().map(Into::into).collect(),
+                        other.into_iter().map(Into::into).collect(),
+                    ))
+                };
                 let test_kotlin = kotlin(test)?;
-                if test_kotlin
-                    && kotlinc(test).is_some_and(|f| f != serde_json::json!([]))
-                    && kotlinc(test) != kotlinc(r)
-                {
+                let ((opt_in, flags), (more, others)) = (kotlinc(r)?, kotlinc(test)?);
+                // An opt-in that only the library needs changes nothing for the test.
+                if test_kotlin && (flags != others || !more.is_subset(&opt_in)) {
                     return Err(format!("{t}: extra_kotlinc_arguments differ from those of {label}. Port them manually"));
                 }
                 // The library stays without Kotlin when only its test needs it.
@@ -1095,9 +1150,12 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                     quote(&format!("org.jetbrains.kotlin:kotlin-stdlib:{version}"))
                 });
                 body.push_str(&deps.block(test, true, processors, stdlib)?);
-                if strings(test, "jvm_flags")?.iter().any(|f| f.contains("$(")) {
+                if strings(test, "jvm_flags")?
+                    .iter()
+                    .any(|f| f.contains(['$', '`']))
+                {
                     return Err(format!(
-                        "{t}: jvm_flags name files of the build. Port them manually"
+                        "{t}: jvm_flags name files or variables of the build. Port them manually"
                     ));
                 }
                 let flags: Vec<_> = words(&strings(test, "jvm_flags")?)?
@@ -1109,6 +1167,7 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                     settings.push_str(&format!("jvmArguments [{}]\n", flags.join(", ")));
                 }
                 if !g.buck() {
+                    result.notes.insert(format!("{t}: test settings from .bazelrc, such as --jvmopt and --test_env, are left out"));
                     let class = started(root, g, t, test)?;
                     settings.push_str(&format!("includeTests [{}]\n", quote(&class)));
                 }
@@ -1147,6 +1206,9 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
         result.notes.insert(format!("Kotlin {kotlin} is assumed. The toolchain of the original sets its own version and Java level. Set --kotlin and --java to match it"));
     }
     deps.pins.check()?;
+    for r in &opt.repositories {
+        deps.pins.offer(r);
+    }
     let project = format!(
         "project {{\nname {}\n{}tools {{ kotlin {} }}\n}}\n",
         quote(&module(&opt.target)?.replace('/', "-")),
