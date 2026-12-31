@@ -42,7 +42,7 @@ def session(arm, revision):
             row["ic_before"] = ic_before
             if (folder/"profile.txt").exists():
                 values = (folder/"profile.txt").read_text().split()
-                keys = "chain_loaded chain_compiled chain_ic ic changes same sources modified tracked snapshots plugins kmp loaded_classes chain_ms prepare_ms session_ms operation_ms close_ms lookup_ms".split()
+                keys = "prior_metro other_compiler chain_loaded chain_compiled chain_ic ic changes same sources modified tracked snapshots plugins kmp loaded_classes chain_ms prepare_ms session_ms operation_ms close_ms lookup_ms".split()
                 row["compiler"] = {key: int(v) if v.isdigit() else v for key,v in zip(keys,values,strict=True)}
             print("test profile", row)
         return row
@@ -91,11 +91,12 @@ def session(arm, revision):
                 compare("reset")
             if revision == 3:
                 good = edits.test.read_text()
-                for label, broken in [("assertion",good.replace("check(", "check(false == ")),
+                for label, broken in [("assertion",good.replace("check(", "check(!(").replace(")\n    }", "))\n    }")),
                                       ("compile",good.replace("check(", "noSuchMethodForProbe("))]:
                     edits.test.write_text(broken)
                     result = subprocess.run(race.command(arm.project,arm.tool,arm.setting,True,True), cwd=arm.root,env=arm.env,capture_output=True,timeout=600)
                     d=json.loads(result.stdout)
+                    print(label, result.returncode, d["failed"], len(d["broken"]))
                     assert result.returncode and not d["ok"]
                     if label=="assertion":
                         assert d["failed"]==1 and d["failures"][0]["name"]==f"revision{other}"

@@ -90,6 +90,7 @@ final class Kotlin {
         }
     }
     /** With `ic`, compiles only what the changed files and changed classes of the libraries reach. `changes` is `known` (then `modified` and `removed` are complete) or `unknown` (then everything is compiled). */
+    static final Set<KotlinToolchains> METRO = ConcurrentHashMap.newKeySet();
     static final Set<KotlinToolchains> COMPILED = ConcurrentHashMap.newKeySet();
     static final Set<KotlinToolchains> USED_IC = ConcurrentHashMap.newKeySet();
     static void compile(Msg in, Msg out, Log log) throws Exception {
@@ -103,6 +104,8 @@ final class Kotlin {
         boolean compiled = !COMPILED.add(kt);
         boolean ic = in.m.containsKey("ic"), icWarm = USED_IC.contains(kt);
         if (ic) USED_IC.add(kt);
+        if (in.all("plugin-option").stream().anyMatch(v -> v.contains("dev.zacsweers.metro")) ||
+                in.all("plugin").stream().anyMatch(v -> Path.of(v).getFileName().toString().contains("metro"))) METRO.add(kt);
         long chained = System.nanoTime();
         var args = new ArrayList<String>(in.all("arg"));
         // K2 reports expect/actual classes as beta unless explicitly enabled.
@@ -131,7 +134,10 @@ final class Kotlin {
                 out.put("metro-verified", "true");
         }
         if (in.opt("module-out", "").endsWith("@test")) {
-            var data = String.join(" ", ""+loaded, ""+compiled, ""+icWarm, ""+ic, in.one("changes"), in.one("libs-same"),
+            boolean priorMetro = CHAINS.entrySet().stream().anyMatch(e -> METRO.contains(e.getValue()) && COMPILED.contains(e.getValue())
+                    && e.getKey().size() > exact.size() && e.getKey().subList(0, exact.size()).equals(exact));
+            boolean otherCompiler = CHAINS.entrySet().stream().anyMatch(e -> e.getValue() != kt && !METRO.contains(e.getValue()) && COMPILED.contains(e.getValue()));
+            var data = String.join(" ", ""+priorMetro, ""+otherCompiler, ""+loaded, ""+compiled, ""+icWarm, ""+ic, in.one("changes"), in.one("libs-same"),
                 ""+in.all("source").size(), ""+in.all("modified").size(), ""+touched, ""+in.all("snapshot").size(),
                 ""+in.all("plugin").size(), ""+args.contains("-Xmulti-platform"), ""+(bean.getTotalLoadedClassCount()-count),
                 ""+(chained-start)/1000000, ""+(prepared-chained)/1000000, ""+(phase[0]-prepared)/1000000,
