@@ -916,7 +916,18 @@ impl Engine {
             self.publish_warnings(&answer);
             notes.extend(answer.notes);
         }
-        if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
+        if joined { fs::create_dir_all(&out).map_err(err(&out))?; }
+        if joined && !r.files.is_empty() {
+            let (mut q, settings) = self.d8("dex-merge", app)?;
+            // Keep only merges of an edited debug application on the local server.
+            if m.path == self.app && app.path == self.app && self.v.build_type == "debug" && old.is_some() && !seeded
+                && self.cache_enabled() && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) {
+                q = q.with("remember", settings);
+            }
+            let answer = self.call(q.with("in", s(&each)).with("out", s(&out)))?;
+            if answer.msg.get("restored") == Some("true") { why.push_str(", restored previous dex merge"); }
+            notes.extend(answer.notes);
+        }
         // A local seed can populate an exact action entry. Its diagnostics
         // include unchanged classes as well as those D8 just checked.
         self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text).chain(retained));

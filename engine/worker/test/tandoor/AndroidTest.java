@@ -20,7 +20,7 @@ public final class AndroidTest {
         test("Kotlin compilation fanout", AndroidTest::fanout);
         test("Metro reference edits", AndroidTest::referenceEdits);
         test("transform", AndroidTest::transform); test("transform again", AndroidTest::transformAgain); test("transform a jar", AndroidTest::transformJar); test("hilt", AndroidTest::hilt);
-        test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
+        test("dex history", AndroidTest::dexHistory); test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
         test("library manifest", AndroidTest::libraryManifest); test("application manifest", AndroidTest::appManifest);
         test("profileable manifest", AndroidTest::profileableManifest);
         System.out.println(passed + " checks passed, " + failed + " failed"); System.exit(failed == 0 ? 0 : 1);
@@ -321,10 +321,29 @@ public final class AndroidTest {
             "b/Nest.java", "package b; public class Nest { private int x; static class In { int f(Nest n) { return n.x; } } }");
     }
     static Object[] dexing(Path in, String out, int min) { return new Object[] { "in", in, "out", work.resolve(out), "perClass", true, "debug", true, "minSdk", min, "library", android, "d8", list("builder"), "globals", "universal", "graph", work.resolve(out + ".graph") }; }
+    static void dexHistory() {
+        var key = new Tools.DexMerge.Key(AndroidTest.class, "test", 24, "inputs");
+        var history = new Tools.DexMerge();
+        var block = new byte[1 << 20];
+        var names = new HashSet<String>();
+        for (int i = 0; i < 24; i++) {
+            var name = "part" + i;
+            history.remember(name, block); names.add(name);
+        }
+        history.save(key, Set.of("part0"));
+        check("incomplete output not saved", history.lookup(key) == null);
+        history.save(key, names);
+        check("complete result fits", history.lookup(key).size() == 24);
+        var large = new Tools.DexMerge.Key(AndroidTest.class, "test", 24, "larger");
+        history.remember("more", new byte[1]); names.add("more"); history.save(large, names);
+        var next = new Tools.DexMerge();
+        check("over budget drops all parts", next.lookup(large) == null && next.lookup(key).size() == 24);
+    }
     static void dexAgain() throws Exception {
         for (int min : new int[] { 21, 24 }) {
             var name = "d" + min; var in = shapes(name, "Hello", "a"); var all = dexing(in, name + ".out", min); var out = work.resolve(name + ".out");
             var r = ok(Dex::run, all); check(min + ": one file for each class", r.all("wrote").size() == 5 && r.one("full").equals("true"));
+            var firstUser = Files.readAllBytes(out.resolve("b/User.dex"));
             r = ok(Dex::run, plus(all, "changed", "b/User.class")); check(min + ": nothing new", r.one("classes").equals("1") && r.all("wrote").isEmpty());
             shapes(name, "Good day", "b"); r = ok(Dex::run, plus(all, "changed", "b/Greeter.class", "changed", "b/User.class"));
             // Below 24 a class that implements an interface carries bridges to its default methods.
@@ -332,6 +351,56 @@ public final class AndroidTest {
             r = ok(Dex::run, dexing(in, name + ".again", min)); check(min + ": as if all were done", equal(changed, tree(work.resolve(name + ".again"))));
             Files.delete(in.resolve("b/Tom.class")); r = ok(Dex::run, plus(all, "changed", "b/Tom.class")); check(min + ": a class that is gone", r.all("wrote").equals(List.of("b/Tom.dex")) && !Files.exists(out.resolve("b/Tom.dex")));
             var merged = work.resolve(name + ".merged"); ok(Tools.step("tandoor.D8Tool$Merge", "d8"), "in", out, "out", merged, "debug", true, "minSdk", min, "d8", list("builder")); check(min + ": merged into one", tree(merged).keySet().equals(Set.of("classes.dex")));
+            var merge = Tools.step("tandoor.D8Tool$Merge", "d8");
+            var base = new Object[] { "in", out, "out", merged, "d8", list("builder") };
+            var inputs = plus(base, "remember", "settings");
+            var request = plus(inputs, "debug", true, "minSdk", min);
+            var original = tree(merged);
+            check("ordinary merge did not seed history", ok(merge, request).all("restored").isEmpty());
+            Files.write(out.resolve("b/Tom.dex"), changed.get("b/Tom.dex"));
+            check("extra class is a miss", ok(merge, request).all("restored").isEmpty());
+            var alternative = tree(merged);
+            check("different merge", !equal(original, alternative));
+            Files.delete(out.resolve("b/Tom.dex"));
+            Files.write(merged.resolve("classes.dex"), new byte[original.get("classes.dex").length]);
+            Files.write(merged.resolve("classes2.dex"), new byte[1]);
+            check("undo replaces every output", ok(merge, request).one("restored").equals("true") && equal(original, tree(merged)));
+            Files.write(out.resolve("b/Tom.dex"), changed.get("b/Tom.dex"));
+            check("redo restores second merge", ok(merge, request).one("restored").equals("true") && equal(alternative, tree(merged)));
+            Files.delete(merged.resolve("classes.dex"));
+            check("a hit repairs a missing file", ok(merge, request).all("wrote").equals(List.of("classes.dex")) && equal(alternative, tree(merged)));
+            check("unchanged output is left alone", ok(merge, request).all("wrote").isEmpty());
+            check("release never restores", ok(merge, plus(inputs, "debug", false, "minSdk", min)).all("restored").isEmpty());
+            var metadata = work.resolve(name + ".json");
+            check("metadata still written", ok(merge, plus(request, "about", metadata)).all("restored").isEmpty() && Files.size(metadata) > 0);
+            check("global inputs bypass history", ok(merge, plus(request, "globals", Files.createDirectories(work.resolve("empty")))).all("restored").isEmpty());
+            no("must be a number", merge, plus(request, "threads", "invalid"));
+            check("without opt-in", ok(merge, "in", out, "out", merged, "d8", list("builder"), "debug", true, "minSdk", min).all("restored").isEmpty());
+            check("different min SDK", ok(merge, plus(inputs, "debug", true, "minSdk", min + 1)).all("restored").isEmpty());
+            var other = plus(base, "remember", "other settings", "debug", true, "minSdk", min);
+            check("locked inputs changed", ok(merge, other).all("restored").isEmpty());
+            check("third merge evicted first", ok(merge, request).all("restored").isEmpty());
+            check("another D8 loader", ok(merge, plus(request, "d8", list("builder"))).all("restored").isEmpty());
+            check("original loader still hits", ok(merge, request).on("restored"));
+            Files.move(out.resolve("b/Tom.dex"), out.resolve("b/Renamed.dex"));
+            check("different input origins", ok(merge, request).all("restored").isEmpty());
+            Files.move(out.resolve("b/Renamed.dex"), out.resolve("b/Tom.dex"));
+            check("return to original origins", ok(merge, request).on("restored"));
+            Files.write(out.resolve("b/User.dex"), firstUser);
+            check("same paths, different bytes", ok(merge, request).all("restored").isEmpty() && !equal(alternative, tree(merged)));
+            Files.write(out.resolve("b/User.dex"), new byte[firstUser.length]);
+            no("D8 failed", merge, request);
+            Files.write(out.resolve("b/User.dex"), firstUser);
+            check("failure kept prior good result", ok(merge, request).on("restored"));
+            // The pinned D8 reports a warning for an unsupported API level.
+            String first = null;
+            for (int i = 0; i < 2; i++) {
+                var log = new Log(); var result = new Msg();
+                merge.run(msg(plus(inputs, "debug", true, "minSdk", 1000)), result, log);
+                var text = log.text.toString();
+                check("warnings survive repeat", !result.on("restored") && text.contains("w: ") && (first == null || first.equals(text)));
+                first = text;
+            }
         }
     }
     static void dexOld() throws Exception {

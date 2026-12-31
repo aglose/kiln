@@ -44,14 +44,14 @@ public final class D8Tool implements Tools.Dexer {
      */
     public static final class Merge implements Tools.Run {
         @Override public void run(Map<String, List<String>> in, BiConsumer<String, String> out, BiConsumer<String, String> log) throws Exception {
-            boolean debug = Tools.on(in, "debug"); int min = Tools.num(in, "minSdk", null); var to = Path.of(Tools.one(in, "out")); var say = new Say(log); var files = new Output(to, out);
+            boolean debug = Tools.on(in, "debug"); int min = Tools.num(in, "minSdk", null); var to = Path.of(Tools.one(in, "out")); var files = new Output(to, out); var say = mergeDiagnostics(in, debug, files, log);
             if (min < 21) throw new Tools.No("minSdk " + min + ": below 21 Android loads only the first dex file itself, and choosing the classes for it is not supported");
             var b = D8Command.builder(say).setDisableDesugaring(true).setEnableVerboseSyntheticNames(true).setIncludeClassesChecksum(debug).setMode(debug ? CompilationMode.DEBUG : CompilationMode.RELEASE).setMinApiLevel(min).setIntermediate(false).setProgramConsumer(files.indexed(0));
-            var parts = all(Tools.all(in, "in"), ".dex"); for (var f : parts) b.addDexProgramData(Files.readAllBytes(f), new PathOrigin(f));
+            var parts = all(Tools.all(in, "in"), ".dex"); if (addOrRestore(b, parts, files, min, in)) return;
             var globals = all(Tools.all(in, "globals"), ".globals"); b.addGlobalSyntheticsFiles(globals);
             if (parts.isEmpty() && globals.isEmpty()) throw new Tools.No("nothing to merge into " + to);
             var about = Tools.opt(in, "about", null); if (about != null) b.setBuildMetadataConsumer(m -> { try { Files.writeString(Path.of(about), m.toJson()); } catch (IOException e) { throw new UncheckedIOException("cannot write " + about, e); } });
-            go(say, "D8", () -> D8.run(b.build(), pool(in)), in); files.stale();
+            go(say, "D8", () -> D8.run(b.build(), pool(in)), in); files.stale(); if (files.key != null) files.history.save(files.key, files.all);
         }
         private static List<Path> all(List<String> in, String end) throws IOException {
             var r = new ArrayList<Path>();
@@ -142,7 +142,7 @@ public final class D8Tool implements Tools.Dexer {
 
     /** Writes dex files into a folder and remembers which. Files with the same content stay as they are. */
     static final class Output {
-        private final Path to; private final BiConsumer<String, String> out; private final Set<String> all = ConcurrentHashMap.newKeySet(); private volatile IOException broke;
+        private final Path to; private final BiConsumer<String, String> out; private final Set<String> all = ConcurrentHashMap.newKeySet(); private volatile IOException broke; private Tools.DexMerge history; private Tools.DexMerge.Key key;
         Output(Path to, BiConsumer<String, String> out) { this.to = to; this.out = out; }
         DexFilePerClassFileConsumer perClass() {
             return new DexFilePerClassFileConsumer() {
@@ -161,7 +161,7 @@ public final class D8Tool implements Tools.Dexer {
             try { write(to, name, data, this); } catch (UncheckedIOException e) { broke = e.getCause(); }
         }
         static void write(Path to, String name, ByteDataView data, Output of) {
-            try { if (ClassFiles.write(to.resolve(name), data.copyByteData()) && of != null) synchronized (of.out) { of.out.accept("wrote", name); } } catch (IOException e) { throw new UncheckedIOException("cannot write " + to.resolve(name), e); }
+            try { if (ClassFiles.write(to.resolve(name), copy(of, name, data)) && of != null) synchronized (of.out) { of.out.accept("wrote", name); } } catch (IOException e) { throw new UncheckedIOException("cannot write " + to.resolve(name), e); }
         }
         void check() throws IOException { if (broke != null) throw broke; for (var n : all) out.accept("file", n); }
         /** For steps that always write all their files: removes what an earlier run left. */
@@ -223,5 +223,45 @@ public final class D8Tool implements Tools.Dexer {
             @Override public boolean awaitTermination(long t, TimeUnit u) { return true; }
         };
         POOL.set(p); return p;
+    }
+
+    // Keep these helpers after the diagnostic call sites. D8 includes their
+    // source lines in the stack traces of Kotlin metadata warnings.
+    private static final Set<String> PLAIN = Set.of("step", "id", "d8", "debug", "minSdk", "in", "out", "remember");
+    private static Say mergeDiagnostics(Map<String, List<String>> in, boolean debug, Output files, BiConsumer<String, String> log) {
+        // Only opt in for plain debug app edits. Metadata, globals, explicit
+        // threading and any new options go through D8 until accounted for.
+        if (!debug || !in.containsKey("remember") || !PLAIN.containsAll(in.keySet())) return new Say(log);
+        files.history = new Tools.DexMerge();
+        return new Say((level, message) -> { files.history.discard(); log.accept(level, message); });
+    }
+    private static void field(java.security.MessageDigest hash, byte[] data) {
+        for (int n = 24; n >= 0; n -= 8) hash.update((byte) (data.length >>> n));
+        hash.update(data);
+    }
+    private static boolean addOrRestore(D8Command.Builder b, List<Path> parts, Output files, int min, Map<String, List<String>> in) throws Exception {
+        var hash = files.history == null ? null : java.security.MessageDigest.getInstance("SHA-256");
+        for (var f : parts) {
+            var data = Files.readAllBytes(f);
+            if (hash != null) { field(hash, f.toString().getBytes(StandardCharsets.UTF_8)); field(hash, data); }
+            b.addDexProgramData(data, new PathOrigin(f));
+        }
+        if (hash == null || parts.isEmpty()) return false;
+        files.key = new Tools.DexMerge.Key(Merge.class, Tools.one(in, "remember"), min, HexFormat.of().formatHex(hash.digest()));
+        var previous = files.history.lookup(files.key);
+        if (previous == null) return false;
+        for (var entry : previous.entrySet()) {
+            var name = entry.getKey();
+            files.all.add(name);
+            if (ClassFiles.write(files.to.resolve(name), entry.getValue())) files.out.accept("wrote", name);
+        }
+        files.stale();
+        files.out.accept("restored", "true");
+        return true;
+    }
+    private static byte[] copy(Output files, String name, ByteDataView data) {
+        var bytes = data.copyByteData();
+        if (files != null && files.history != null) files.history.remember(name, bytes);
+        return bytes;
     }
 }
