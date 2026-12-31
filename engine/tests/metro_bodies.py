@@ -86,6 +86,7 @@ fun title(x: String): String {
     reference = "incremental Kotlin for Metro reference change"
     retry = "full compilation after Metro lookup check"
     full = "full compilation for module-wide Metro lookups"
+    outside = "incremental Kotlin for an edit outside Metro"
 
     def build(label, text, expect=None):
         if isinstance(text, tuple):
@@ -159,7 +160,7 @@ fun title(x: String): String {
              ("redirect alias", redirect, reference), ("wildcard", star, reference),
              ("switch wildcard", shift, reference), ("second wildcard", stars, reference),
              ("wildcard and rename", changed_stars, reference), ("explicit", explicit, reference),
-             ("signature", explicit.replace("count(x: Int)", "count(x: Int = 1)"), full)]
+             ("signature", explicit.replace("count(x: Int)", "count(x: Int = 1)"), outside)]
     results = [(label, text, build(label, text, accept)) for label, text, accept in edits]
     for label, text, outputs in results:
         shutil.rmtree(out)

@@ -1099,7 +1099,8 @@ impl Engine {
         let mut metro_edit = old.as_ref().zip(metro_inputs.as_ref())
             .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
         // Changes that Metro does not let through still require a whole
-        // compile, which wrappers make long. Keep an exact result for undo in the same bounded history as the application.
+        // compile, which wrappers make long. Keep an exact result for undo in the same
+        // bounded history as the application.
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
         let together = if old.is_some() || delegated_library || can_seed {
             ksp::delegated_sources(&at.join("ksp"), &r)?
