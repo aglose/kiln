@@ -17,7 +17,7 @@ RACE = Path("/home/runner/race")
 REC = RACE / "recorded"
 WORK = Path("/home/runner/ahead")
 JAVA21 = Path(os.environ["JAVA_HOME"])
-RESULTS = []
+RESULTS, FIRST = [], {}
 
 
 def say(**row):
@@ -137,7 +137,11 @@ def outputs(message):
             p = Path(v)
             for f in sorted(p.rglob("*")) if p.is_dir() else [p]:
                 if f.is_file() and not f.name.endswith(".args"):
-                    rows.append((name, str(f.relative_to(p)), sha256(f.read_bytes()).hexdigest()))
+                    rows.append((name, str(f.relative_to(p)), sha256(b"\n".join(sorted(f.read_bytes().split(b"\n"))) if f.name == "seeds.txt" else f.read_bytes()).hexdigest()))
+    # Tandoor sorts seeds.txt itself, whose order R8's threads make.
+    first = FIRST or FIRST.update({r[:2]: r[2] for r in rows}) or FIRST
+    if changed := [r[1] for r in rows if first.get(r[:2]) != r[2]]:
+        print("DIFFERENT", changed[:9], flush=True)
     return sha256(repr(rows).encode()).hexdigest()[:16], len(rows)
 
 
@@ -289,15 +293,18 @@ def native():
     cp, options, request, m = tools()
     plain = [o for o in options if not o.startswith("--add-exports")]
     run = ["-cp", cp, "tandoor.Direct", request, "1"]
-    homes = {"ce": download("https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25.0.5.1_linux-x64_bin.tar.gz", "ce"),
+    homes = {"ce": download("https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25i6-25.0.5.1_linux-x64_bin.tar.gz", "ce"),
              "oracle": download("https://download.oracle.com/graalvm/25/latest/graalvm-jdk-25_linux-x64_bin.tar.gz", "oracle")}
     config = WORK / "config"
+    for name, home in homes.items():
+        r = subprocess.run([home / "bin/native-image", "--expert-options-all"], capture_output=True, text=True)
+        print(name, [l.strip()[:160] for l in r.stdout.split("\n") if re.search("gc=|SupportedGCs|Parallel.*GC|--pgo", l)][:20], flush=True)
     timed("tracing agent", [homes["ce"] / "bin/java", f"-agentlib:native-image-agent=config-output-dir={config}", *plain, *run], m)
     print(subprocess.run([homes["oracle"] / "bin/native-image", "--version"], capture_output=True, text=True).stdout, flush=True)
 
     def build(name, home, *flags):
         start, exe = time.monotonic(), WORK / name
-        r = subprocess.run(list(map(str, [homes[home] / "bin/native-image", "-cp", cp, "--no-fallback", f"-H:ConfigurationFileDirectories={config}", "-march=x86-64-v3", *flags, "-o", exe, "tandoor.Direct"])), capture_output=True, text=True, cwd=WORK)
+        r = subprocess.run(list(map(str, [homes[home] / "bin/native-image", "-cp", cp, "--no-fallback", "-H:+UnlockExperimentalVMOptions", f"-H:ConfigurationFileDirectories={config}", "-march=x86-64-v3", *flags, "-o", exe, "tandoor.Direct"])), capture_output=True, text=True, cwd=WORK)
         tail = (r.stdout + r.stderr)[-1500:] if r.returncode else re.findall(r"Peak RSS[^\n]*", r.stdout)
         say(what="image", setting=name, seconds=round(time.monotonic() - start, 1), code=r.returncode, mb=round(exe.stat().st_size / 1e6, 1) if exe.exists() else None, text=tail)
         return exe if r.returncode == 0 else None

@@ -1,2 +1,2 @@
-parts=["ceiling","aot","native"]
-from=
+parts=["native"]
+from=52926453258
