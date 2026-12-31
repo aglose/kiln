@@ -37,6 +37,8 @@ def check(tmp):
             [ "$step" = ping ] && ok=true || ok=false; printf 'id\t%s\nok\t%s\nlog\te: no\n\n' "$id" $ok; done"""),
         "dies": native_program.script(tmp / "dies", note + r"""read -r _ id; read -r _ step; read -r _; printf 'id\t%s\nok\ttrue\n\n' "$id"; read -r _; exit 9"""),
     }
+    listed = {r["type"] for r in native_program.records(native_program.on_disk(project, "d8"))["reflection"]}
+    assert "com.android.tools.r8.metadata.R8BuildMetadata" in listed and len(listed) > 30, listed
     made = {}
 
     def build(name, variant):
