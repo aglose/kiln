@@ -1,0 +1,79 @@
+"""KotlinConf only. Inspect per-module evidence and compare every low edit."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+from zipfile import ZipFile
+import local_race as race
+import local_structure as edits
+
+assert os.environ["APP"] == "kotlinconf"
+temp = Path(os.environ["RUNNER_TEMP"])
+arm = race.prepare_projects("kotlinconf", temp, True)["main"]
+out = Path(arm.env["TANDOOR_OUT"])
+failures = []
+
+def names(file, base):
+    data = file.read_bytes()
+    rows = {}
+    while data:
+        n, = struct.unpack_from(">H", data)
+        key = data[2:n+2].replace(bytes(base), b"@out")
+        count, = struct.unpack_from(">i", data, n+2)
+        end = n+6+8*max(count,0)
+        rows[key] = (count, data[n+6:end])
+        data = data[end:]
+    return rows
+
+def summarize(root, data):
+    apk = Path(data["apk"])
+    assert data["signed"]
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    with ZipFile(apk) as z:
+        entries = {n: sha(z.read(n)) for n in z.namelist()}
+    classes = {str(f.relative_to(root)): sha(f.read_bytes()) for f in root.glob("debug/**/kotlin/**/*.class")}
+    lookups = {(str(f.relative_to(root)), key): value for f in root.glob("debug/**/names") if f.is_file()
+               for key,value in names(f, root).items()}
+    messages = {n['message'].replace(str(root), '@out'):1 for n in data["warnings"]}
+    print("summary", sha(apk.read_bytes()), len(classes), len(lookups), len(messages))
+    return dict(apk={sha(apk.read_bytes()):1}, entries=entries, classes=classes, lookups=lookups, warnings=messages)
+
+def compare(case, warm):
+    clean = temp / "copy-out"
+    env = dict(arm.env, TANDOOR_CACHE="off", TANDOOR_OUT=str(clean))
+    args = race.command(arm.project, "main", "project", False, True)
+    output, _ = race.run(arm.root, env, args + ["--once"])
+    full = summarize(clean, json.loads(output))
+    for label, a in warm.items():
+        b = full[label]
+        diff = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+        print(case, label, len(diff), [str(n)[:220] for n in diff[:10]])
+        if diff: failures.append((case,label))
+    shutil.rmtree(clean)
+
+arm.warm()
+try:
+    arm.build("restart", 1)
+    arm.edits.change("app-body", 51)
+    arm.build("warm", 1)
+    arm.build("unchanged", 1, same="warm")
+    for case in edits.CASES:
+        arm.edits.structure.change(case, 1)
+        print("edit", case)
+        output, timing = race.run(arm.root, arm.env, race.command(arm.project, "main", "project", False, True))
+        data = json.loads(output)
+        print(timing)
+        for s in data["steps"]:
+            if "kotlin" in s["step"] or "dex" in s["step"]: print(str(s)[:540])
+        report = json.loads((out / "why.json").read_bytes())
+        for group in report["modules"].values():
+            for v in group:
+                p = v.get("lookup_prediction")
+                if p: print(v["step"], v["ran"], v["why"], p["sources"], len(p["directReaders"]), p["directReaders"][:3], len(p["unknown"]), p["unknown"][:3])
+        if case.startswith(("low-", "compose-")):
+            compare(case, summarize(out, data))
+finally:
+    arm.stop()
+assert not failures, failures
