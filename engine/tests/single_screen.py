@@ -26,7 +26,7 @@ def main():
     data = json.loads(out)
     assert data["reused"] == 0
     print(stats, race.keep("tandoor", out), "before", round(split-start, 3), "after", round(time.time()-split, 3))
-    jobs = sorted((root / ".tandoor/debug").glob("*/lint/arguments"))
+    jobs = sorted((root / ".tandoor/debug").rglob("lint/arguments"))
     assert len(jobs) == len(data["reports"]) == 1
     expected = tune.reports(jobs)
     print("input bytes", tune.size(jobs[0]), "output files", len(expected))
