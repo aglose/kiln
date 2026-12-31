@@ -80,8 +80,9 @@ inline fun label(f: (String) -> String) = f("initial")
             args = ["build", ":app", "--locked"]
             if not initial:
                 args.append("--offline")
-            if clean:
-                args.append("--once")
+            # The output path identifies a separate server. Only its JVM
+            # survives. Remove the entire output tree, including state and
+            # compiler caches, and forbid action-cache restores.
             report = tandoor(root, *args, ok=ok)
         finally:
             os.environ.pop("TANDOOR_OUT", None)
@@ -93,6 +94,8 @@ inline fun label(f: (String) -> String) = f("initial")
             return None, errors
         assert report["signed"]
         step, = [s for s in report["steps"] if s["step"] == ":shared kotlin"]
+        if clean:
+            assert step["why"].startswith("first time"), step
         classes = current / "debug/shared/kotlin"
         files = {p.relative_to(classes): sha(p) for p in classes.rglob("*") if p.is_file()}
         assert files and Path("sample/BannerKt.class") in files
@@ -204,3 +207,5 @@ if __name__ == "__main__":
             check(project)
         finally:
             subprocess.run([TANDOOR, "stop"], cwd=project, check=True)
+            subprocess.run([TANDOOR, "stop"], cwd=project, check=True,
+                           env=dict(os.environ, TANDOOR_OUT=str(project / "reference"), TANDOOR_CACHE="off"))
