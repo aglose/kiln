@@ -217,7 +217,7 @@ pub fn write_with_version_deflate(out: &Path, mut entries: Vec<Entry>, o: &Optio
     let temp = temp_beside(out);
     let file = File::options().read(true).write(true).create_new(true).open(&temp).at(&temp)?;
     let written = write_to(&file, &temp, &entries, &keys, last.as_ref(), o, deflate_versions);
-    let (report, olds, chunks) = match written.and_then(|w| std::fs::rename(&temp, out).at(out).map(|()| w)) {
+    let (report, olds, chunks) = match written.and_then(|w| crate::replace(&temp, &file, out).at(out).map(|()| w)) {
         Ok(w) => w,
         Err(e) => {
             let _ = std::fs::remove_file(&temp);
