@@ -391,9 +391,7 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if shrink { self.finish_compiler_plan(); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
-            o.push(flag.into());
-        }
+        o.extend(worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()).iter().map(|flag| flag.to_string()));
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
         for dir in self.compiler.dirs.lock().unwrap().iter() {
@@ -705,21 +703,24 @@ fn only_large_builds_with_both_kinds_of_module_share_kotlin() {
 
 /// R8 and long Kotlin compiles benefit from different hot inlining
 /// limits. Shorter tasks finish sooner without waiting for C2.
-fn worker_jit(stays: bool, shrink: bool, long: bool) -> Option<&'static str> {
-    if stays { return None; }
-    if shrink { return Some("-XX:FreqInlineSize=100"); }
-    Some(if long { "-XX:FreqInlineSize=40" } else { "-XX:TieredStopAtLevel=1" })
+fn worker_jit(stays: bool, shrink: bool, long: bool) -> &'static [&'static str] {
+    if stays { return &[]; }
+    if shrink { return &R8_JIT; }
+    if long { &["-XX:FreqInlineSize=40"] } else { &["-XX:TieredStopAtLevel=1"] }
 }
+/// One run of R8 ends before much of what C2 compiles has paid for itself, and C2 takes the processors from R8's own threads.
+/// So a method has to be 16 times as hot as usual before C2 gets it.
+const R8_JIT: [&str; 5] = ["-XX:FreqInlineSize=100", "-XX:Tier4InvocationThreshold=80000", "-XX:Tier4MinInvocationThreshold=9600", "-XX:Tier4CompileThreshold=240000", "-XX:Tier4BackEdgeThreshold=640000"];
 
 #[test]
 fn one_shot_workers_choose_jit_by_job() {
     for long in [true, false] {
-        assert_eq!(worker_jit(false, true, long), Some("-XX:FreqInlineSize=100"));
-        assert_eq!(worker_jit(true, true, long), None);
-        assert_eq!(worker_jit(true, false, long), None);
+        assert_eq!(worker_jit(false, true, long), R8_JIT);
+        assert!(worker_jit(true, true, long).is_empty());
+        assert!(worker_jit(true, false, long).is_empty());
     }
-    assert_eq!(worker_jit(false, false, true), Some("-XX:FreqInlineSize=40"));
-    assert_eq!(worker_jit(false, false, false), Some("-XX:TieredStopAtLevel=1"));
+    assert_eq!(worker_jit(false, false, true), ["-XX:FreqInlineSize=40"]);
+    assert_eq!(worker_jit(false, false, false), ["-XX:TieredStopAtLevel=1"]);
 }
 
 /// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one
