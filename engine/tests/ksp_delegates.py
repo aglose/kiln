@@ -135,6 +135,8 @@ def build(root, label):
     files = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in out.rglob("*.class") if "/lib/kotlin/" in str(p)}
     assert any(p.endswith("/Wrapper.class") for p in files), sorted(files)
+    names, = out.glob("*/lib/names")
+    files["names"] = hashlib.sha256(names.read_bytes()).hexdigest()
     return why, files
 
 

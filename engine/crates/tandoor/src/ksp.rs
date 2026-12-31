@@ -64,7 +64,7 @@ pub struct Delegation {
 impl Delegation {
     pub fn is_empty(&self) -> bool { self.wrappers.is_empty() }
     pub fn sources(&self, interfaces_only: bool) -> impl Iterator<Item = &String> {
-        self.wrappers.iter().filter(move |_| !interfaces_only).chain(self.interfaces.difference(&self.wrappers))
+        self.wrappers.difference(&self.interfaces).filter(move |_| !interfaces_only).chain(&self.interfaces)
     }
 }
 
@@ -373,6 +373,12 @@ mod tests {
         put(&mut inputs, "src/Real.kt", "interface Real");
         put(&mut inputs, "src/Other.kt", "interface Other");
         assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Api.kt", "src/Base.kt", "src/Real.kt", "src/Root.kt"]);
+        // The generated file may itself declare the delegated interface.
+        let mut combined = inputs.clone();
+        put(&mut combined, "ksp/kotlin/Wrapper.kt", "interface Local\nclass Wrapper(x: Local) : Local by x");
+        let combined = delegated_sources(&output, &combined).unwrap().unwrap();
+        assert_eq!(combined.sources(true).count(), 1);
+        assert_eq!(combined.sources(false).count(), 1);
         // Not understood, or changed since it was hashed.
         let good = inputs.clone();
         put(&mut inputs, "ksp/kotlin/Wrapper.kt", "class Wrapper(x: Api<Int>) : Api<Int> by x");
