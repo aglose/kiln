@@ -6,7 +6,7 @@ use crate::{
     shape,
     worker::{Answer, Msg},
 };
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, fs, path::Path};
+use std::{collections::{BTreeMap, HashSet}, fs, path::Path};
 
 /// In Rec.files order. Keep the ordinary content hash for generated sources,
 /// Java, and everything outside the small grammar in shape::metro_bodies.
@@ -123,7 +123,7 @@ pub fn eligible(old: &Rec, new: &Rec, keys: &[String]) -> Option<Edit> {
 impl Engine {
     /// The same sources, with changes in ordinary functions only, and
     /// dependencies in which no name changed that a plugin may have read.
-    pub fn outside_metro(&self, at: &Path, m: &str, old: &Rec, new: &Rec, taken: &BTreeSet<String>) -> Res<Option<Edit>> {
+    pub fn outside_metro(&self, at: &Path, m: &str, old: &Rec, new: &Rec, delegation: &crate::ksp::Delegation) -> Res<Option<Edit>> {
         let changed: Vec<&String> = new.files.iter().filter(|(f, h)| old.files.get(*f) != Some(*h)).map(|x| x.0).collect();
         if old.key != new.key || !old.files.keys().eq(new.files.keys())
             || changed.iter().any(|f| !new.frames.contains_key(*f) || old.frames.get(*f) != new.frames.get(*f)) { return Ok(None); }
@@ -137,11 +137,14 @@ impl Engine {
         // The smallest ones that nothing in this edit concerns.
         let mut calm: Vec<(usize, &String)> = rows.iter().filter_map(|(file, row)| {
             let row = row.as_ref().filter(|row| !row.is_empty())?;
-            (file.ends_with(".kt") && new.files.contains_key(file) && !changed.contains(&file) && !taken.contains(file)
+            (file.ends_with(".kt") && new.files.contains_key(file) && !changed.contains(&file) && !delegation.sources(false).any(|f| f == file)
                 && !row.iter().any(|h| diff.contains(h))).then_some((row.len(), file))
         }).collect();
         calm.sort_unstable();
-        let witnesses: Vec<String> = calm.into_iter().take(2).map(|x| x.1.clone()).collect();
+        // Metro generates nothing for a file without annotations. What it
+        // generated for a witness would count as changed, see compile.rs.
+        let plain = |file: &str| fs::read(file).is_ok_and(|text| !text.contains(&b'@'));
+        let witnesses: Vec<String> = calm.into_iter().map(|x| x.1).filter(|f| plain(f)).take(2).cloned().collect();
         if witnesses.is_empty() { return Ok(None); }
         Ok(Some(Edit { files: vec![], outside: Some(Outside { every: names.every.clone(), witnesses }) }))
     }

@@ -41,7 +41,7 @@ class Provider : SymbolProcessorProvider {
             if (!done) {
                 val name = resolver.getAllFiles().first().packageName.asString()
                 environment.codeGenerator.createNewFile(Dependencies(false), name, "Wrapper").bufferedWriter().use {
-                    it.write("package $name\\n@IMPORT@class Wrapper(x: Api, val helper: Helper) : Api by x\\n")
+                    it.write("package $name\\n@IMPORT@@METRO@class Wrapper(x: @TYPE@, val helper: Helper) : Api by x { fun v(): Int { return helper.value().toInt() } }\\n")
                 }
                 done = true
             }
@@ -51,17 +51,33 @@ class Provider : SymbolProcessorProvider {
 }
 """
 
+# Kotlin takes what Metro generates for a file it has to compile for changed.
+INJECTED = "@dev.zacsweers.metro.Inject "
+CONTRIBUTED = "@dev.zacsweers.metro.ContributesIntoSet(dev.zacsweers.metro.AppScope::class) " + INJECTED
+REAL = """package edits.lib
+@dev.zacsweers.metro.Inject class Real : @API@ {
+    override fun zebra(): String = ""
+    override val middle: Int = 1
+    override fun apple(x: @X@): Int = 1
+    override var yak: String = ""
+    override val banana: Long = 1
+    override fun walnut(): Int = 1
+    override val cherry: String = ""
+    override fun almond(): Int = 1
+}
+"""
+
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
-def helper(value=1, more=""):
-    return f"package edits.lib\nclass Helper {{\n    fun value(): Int {{ return {value} }}\n{more}}}\n"
+def helper(value=1, more="", type="Int"):
+    return f"package edits.lib\nclass Helper {{\n    fun value(): {type} {{ return {value} }}\n{more}}}\n"
 
 
-def project(root, metro, external):
+def project(root, metro, external, contributed=True):
     write(root / "tandoor.xdl", """project {
   name "delegates"
   tools { kotlin "2.4.21", ksp "2.3.12" }
@@ -83,18 +99,24 @@ def project(root, metro, external):
     write(root / "codegen/src/main/resources/META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider",
           "custom.Provider\n")
     write(root / "codegen/src/main/kotlin/Provider.kt",
-          PROVIDER.replace("@IMPORT@", "import edits.`api`.Api\\n" if external else ""))
+          PROVIDER.replace("@IMPORT@", "import edits.`api`.Api\\n" if external else "")
+          .replace("@METRO@", (CONTRIBUTED if contributed else INJECTED) if metro else "").replace("@TYPE@", "Real" if metro else "Api"))
     src = root / "lib/src/main/kotlin"
     write(src / "Helper.kt", helper())
     write(src / "Other.kt", "package edits.lib\nclass Other { fun text(): String = \"other\" }\n")
+    # Something without annotations that no edit concerns.
+    write(src / "Plain.kt", "package edits.lib\nclass Plain { fun size(): Int { return listOf(1).size } }\n")
     if metro:
         write(src / "Other.kt", (src / "Other.kt").read_text().replace("class Other", "@dev.zacsweers.metro.Inject class Other"))
         write(src / "Graph.kt", """package edits.lib
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Inject
 @Inject class Greeting
-@DependencyGraph interface AppGraph { val greeting: Greeting }
-""")
+@DependencyGraph(dev.zacsweers.metro.AppScope::class) interface AppGraph { val greeting: Greeting; val all: @ALL@
+    @dev.zacsweers.metro.Provides fun helper(): Helper = Helper() }
+""".replace("@ALL@", "Set<@API@>" if contributed else "Wrapper").replace("@API@", "edits.api.Api" if external else "Api"))
+        write(src / "Real.kt", REAL.replace("@API@", "edits.api.Api" if external else "Api")
+              .replace("@X@", "Int" if external else "Helper"))
     if external:
         api = root / "api/src/main/kotlin"
         write(root / "api/tandoor.xdl", "jvmLibrary {}\n")
@@ -120,9 +142,13 @@ def build(root, label):
     return why, files
 
 
-def check(root, metro, external):
-    src, api = project(root, metro, external)
-    name = ("metro" if metro else "plain") + (" external" if external else " local")
+def graph_time(root):
+    return [p.stat().st_mtime_ns for p in root.glob(".tandoor/**/AppGraph.class")]
+
+
+def check(root, metro, external, contributed=True):
+    src, api = project(root, metro, external, contributed)
+    name = ("metro" if metro else "plain") + (" external" if external else " local") + ("" if contributed else " injected")
     build(root, name)
     reordered = api.read_text().replace("    fun zebra(): String\n", "").replace(
         "    val banana: Long\n", "    val banana: Long\n    fun zebra(): String\n")
@@ -130,7 +156,9 @@ def check(root, metro, external):
              ("body again", src / "Helper.kt", helper(3))]
     # The wrapper mentions this class, so Kotlin compiles it again.
     edits.append(("signature", src / "Helper.kt", helper(3, "    fun more(): Int { return 1 }\n")))
-    if metro:
+    # Kotlin finds out that the wrapper is affected after a first round without it.
+    edits.append(("signature the wrapper uses", src / "Helper.kt", helper(3, type="Long")))
+    if metro and contributed:
         graph = src / "Graph.kt"
         edits += [("signature again", src / "Helper.kt", helper(4, "    fun more(x: Int): Int { return x }\n")),
                   ("graph", graph, graph.read_text().replace("class Greeting", "class Greeting(val other: Other) { }")),
@@ -146,9 +174,12 @@ def check(root, metro, external):
     done = []
     for label, file, text in edits:
         write(file, text)
+        before = graph_time(root)
         why, files = build(root, f"{name}, {label}")
         reason = why.get(":lib kotlin")
         assert reason, why
+        if metro and label.startswith("body"):
+            assert graph_time(root) == before, "a body edit reached the graph"
         if label.startswith(("body", "signature", "injected")) or not metro:
             assert "full compilation" not in reason, reason
         done.append((label, {f: f.read_text() for f in root.glob("*/src/main/kotlin/*.kt")}, files))
@@ -167,14 +198,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         base = args.keep or Path(temp)
-        for metro in (False, True):
-            for external in (False, True):
-                root = base / f"{int(metro)}{int(external)}"
-                root.mkdir(parents=True)
-                try:
-                    check(root, metro, external)
-                finally:
-                    subprocess.run(["tandoor", "stop"], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for case in ((False, False), (False, True), (True, False), (True, True), (True, False, False)):
+            root = base / "".join(str(int(x)) for x in case)
+            root.mkdir(parents=True)
+            try:
+                check(root, *case)
+            finally:
+                subprocess.run(["tandoor", "stop"], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 main()

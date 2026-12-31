@@ -1104,7 +1104,7 @@ impl Engine {
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
         let together = if old.is_some() || delegated_library || can_seed {
             ksp::delegated_sources(&at.join("ksp"), &r)?
-        } else { Ok(BTreeSet::new()) };
+        } else { Ok(ksp::Delegation::default()) };
         let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
         if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
             metro_edit = self.outside_metro(&at, &m.path, o, &r, files)?;
@@ -1125,9 +1125,13 @@ impl Engine {
             }
             other => other,
         };
+        // Kotlin takes whatever a plugin generated for a file it is told to
+        // compile for changed. With Metro that includes the graph. There it
+        // compiles contributed wrappers in any case, so name the interfaces only.
+        let own = metro_edit.is_some() && old.is_some();
         let include = |modified: &mut Vec<String>| {
             let witnesses = metro_edit.iter().filter_map(|e| e.outside.as_ref()).flat_map(|o| &o.witnesses);
-            let more: Vec<String> = together.iter().flatten().chain(witnesses).filter(|f| !modified.contains(f)).cloned().collect();
+            let more: Vec<String> = together.iter().flat_map(|files| files.sources(own)).chain(witnesses).filter(|f| !modified.contains(f)).cloned().collect();
             modified.extend(more);
         };
         if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }
