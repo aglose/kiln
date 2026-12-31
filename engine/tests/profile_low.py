@@ -34,8 +34,9 @@ def summarize(root, data):
     sha = lambda b: hashlib.sha256(b).hexdigest()
     with ZipFile(apk) as z:
         entries = {n: sha(z.read(n)) for n in z.namelist()}
-    classes = {str(f.relative_to(root)): sha(f.read_bytes()) for f in root.glob("debug/**/kotlin/**/*.class")}
-    lookups = {(str(f.relative_to(root)), key): value for f in root.glob("debug/**/names") if f.is_file()
+    production = lambda f: not any(part.endswith("@test") for part in f.relative_to(root).parts)
+    classes = {str(f.relative_to(root)): sha(f.read_bytes()) for f in root.glob("debug/**/kotlin/**/*.class") if production(f)}
+    lookups = {(str(f.relative_to(root)), key): value for f in root.glob("debug/**/names") if f.is_file() and production(f)
                for key,value in names(f, root).items()}
     ordered = [json.dumps(n, sort_keys=True).replace(str(root), '@out') for n in data["warnings"]]
     messages = Counter(ordered)
@@ -79,7 +80,9 @@ try:
         for group in report["modules"].values():
             for v in group:
                 p = v.get("lookup_prediction")
-                if p: print(v["step"], v["ran"], v["why"], p["sources"], len(p["directReaders"]), p["directReaders"][:3], len(p["unknown"]), p["unknown"][:3])
+                if p and "sources" not in p:
+                    print(v["step"], "prediction unavailable", p)
+                elif p: print(v["step"], v["ran"], v["why"], p["sources"], len(p["directReaders"]), p["directReaders"][:3], len(p["unknown"]), p["unknown"][:3])
         if case.startswith(("middle-statements", "low-", "compose-")):
             compare(case, summarize(out, data))
 finally:
