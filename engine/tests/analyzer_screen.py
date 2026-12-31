@@ -70,7 +70,15 @@ def control(case):
     print('Control comparison passed, other differences:', len(differences))
 
 
-def replay():
+def replay(resolution=False):
+    if resolution:
+        race.prepare()
+        race.fresh('tandoor')
+        race.build('tandoor', False)
+        race.stop_all()
+        output, stats = race.clean('tandoor')
+        race.stop_all()
+        print(stats, race.keep('tandoor', output))
     env = race.environment('tandoor')
     home = Path(env['ANDROID_HOME']) / 'cmdline-tools' / env['TANDOOR_CMDLINE_TOOLS']
     launcher, = race.APP.glob('.tandoor/*/LintJobs.java')
@@ -88,7 +96,20 @@ def replay():
         "inline hash reads": ["-XX:CompileCommand=quiet", "-XX:CompileCommand=inline,java.util.HashMap::getNode",
                               "-XX:CompileCommand=inline,java.util.concurrent.ConcurrentHashMap::get"],
     }
-    for name in [*settings, *reversed(settings), "profile"]:
+    order = [*settings, *reversed(settings), "profile"]
+    if resolution:
+        code = launcher.read_text()
+        marker = 'application.registerService(service, new LintMemo(lint));'
+        assert code.count(marker) == 1 and code.count('System.exit(0);') == 1
+        candidate = code.replace(marker, marker + ' CallResolution.install(application);')
+        candidate = candidate.replace('System.exit(0);', 'CallResolution.done(); System.exit(0);')
+        candidate += (HERE/'CallResolution.java').read_text()
+        counts = race.RACE/'resolution.stats'
+        settings = {'current': [], 'verify': ['-Dverify.calls=true', f'-Dcall.stats={counts}'], 'memo': []}
+        order = ['verify', 'current', 'memo', 'memo', 'current']
+    for name in order:
+        if resolution:
+            launcher.write_text(code if name == 'current' else candidate)
         for job in jobs:
             for f in (*job.parent.glob("results.*"), job.with_suffix(".text"), job.with_suffix(".code")):
                 f.unlink(missing_ok=True)
@@ -114,7 +135,13 @@ def replay():
         assert not p.returncode
         assert outputs() == expected, "reports, messages, exit codes or baselines changed"
         print(name, 'seconds', round(seconds, 2), 'CPU', round(race.cpu()-busy, 1), 'MiB', before-low, 'identical files', len(expected))
-    analyze()
+        if name == 'verify':
+            requests, hits, changes = map(int, counts.read_text().split())
+            print('requests', requests, 'repeated', hits, 'identity changed', changes)
+            if changes or not hits:
+                raise race.Failed("Repeated lookup unsuitable")
+    if not resolution:
+        analyze()
 
 
 if __name__ == '__main__':
@@ -124,7 +151,7 @@ if __name__ == '__main__':
         if sys.argv[1] == 'control':
             control(os.environ['CASE'])
         else:
-            replay()
+            replay(sys.argv[1] == "resolution")
     except Exception as error:
         frame = error.__traceback__
         while frame.tb_next:

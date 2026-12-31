@@ -225,14 +225,18 @@ jobs:
           cp harness/engine/target/release/tandoor "$RUNNER_TEMP/engine/"
           cat /sys/kernel/mm/transparent_hugepage/enabled
       - name: Clean lint with Gradle and Tandoor
-        if: inputs.cases != 'stability'
+        if: inputs.cases != 'stability' && inputs.cases != 'resolution'
         env: { CASE: lint }
         run: python3 -Bu harness/engine/tests/analyzer_screen.py control
       - name: Replay SDK lint
-        if: inputs.cases != 'stability'
+        if: inputs.cases != 'stability' && inputs.cases != 'resolution'
         env: { CASE: lint }
         run: python3 -Bu harness/engine/tests/analyzer_screen.py replay
       - name: Clean stability with Gradle and Tandoor
-        if: "!cancelled() && inputs.cases != 'lint'"
+        if: "!cancelled() && inputs.cases != 'lint' && inputs.cases != 'resolution'"
         env: { CASE: stability }
         run: python3 -Bu harness/engine/tests/analyzer_screen.py control
+      - name: Repeated UAST resolutions
+        if: inputs.cases == 'resolution'
+        env: { CASE: lint }
+        run: python3 -Bu harness/engine/tests/analyzer_screen.py resolution
