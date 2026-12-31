@@ -21,6 +21,7 @@ def outputs(output):
     stability = race.RACE / "stability"
     results = dict(apk=sha256((race.APP / data["apk"]).read_bytes()).hexdigest(),
                    classes=digest([f for f in files if f.suffix == ".class"], root),
+                   lookups=digest([f for f in files if f.name=="names"], root),
                    metadata=digest([f for f in files if f.suffix in (".kotlin_module", ".kotlin_builtins")], root),
                    dex=digest([f for f in files if f.suffix == ".dex"], root),
                    warnings=(len(data["warnings"]), sha256(json.dumps(data["warnings"], sort_keys=True).encode()).hexdigest()),
@@ -45,11 +46,6 @@ def samples(done, threads):
             pass
 
 
-def t3(factor):
-    return " ".join(f"-XX:Tier3{name}Threshold={int(factor*n)}" for name,n in
-                    (("Invocation",200),("MinInvocation",100),("Compile",2000),("BackEdge",60000)))
-
-
 def main():
     race.prepare()
     race.fresh("tandoor")
@@ -59,19 +55,7 @@ def main():
     normal = race.environment
     rows = []
     for trial, opts in [
-        ("main", ""), ("later C1", t3(4)), ("earlier C1", t3(.25)),
-        ("fewer profiles", "-XX:TypeProfileLevel=0"),
-        ("shallow C2", "-XX:MaxInlineLevel=4"),
-        ("lighter C1", "-XX:C1MaxInlineSize=15"),
-        ("lighter profiling", "-XX:-C1ProfileInlinedCalls"),
-        ("shorter C2 queue", "-XX:Tier4LoadFeedback=1"),
-        ("longer C2 queue", "-XX:Tier4LoadFeedback=12"),
-        ("main", "")]:
-        if opts:
-            import subprocess
-            if subprocess.run(["java", *opts.split(), "-version"], capture_output=True).returncode:
-                print("unsupported", trial)
-                continue
+        ("main",""), *(("C1 "+str(n), "-XX:C1MaxInlineSize="+str(n)) for n in [15, 8, 20, 4, 12, 15]), ("main","")]:
         race.environment = lambda tool: dict(normal(tool), TANDOOR_JAVA_OPTIONS=opts)
         print(trial,flush=True)
         done, threads = Event(), {}

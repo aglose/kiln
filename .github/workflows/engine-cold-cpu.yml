@@ -1,14 +1,14 @@
-name: Cold compiler CPU screen
+name: KotlinConf C1 screen
 on:
-  push: { branches: [bench/cold-compiler-cpu] }
+  push: { branches: [bench/cold-kconf-c1] }
 permissions: { contents: read }
 jobs:
   samples:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      APP: homesafe
-      CASE: stability
+      APP: kotlinconf
+      CASE: debug
       RUNNER_INDEX: 0
       GRADLE_USER_HOME: /home/runner/gradle-cold
     steps:
@@ -16,8 +16,8 @@ jobs:
         with: { persist-credentials: false, path: harness }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: codeAbode87/HomeSafe
-          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
           path: source
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
