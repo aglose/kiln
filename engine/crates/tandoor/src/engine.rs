@@ -16,6 +16,7 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub saw: Vec<(String, Ver)>, /// Kotlin: the snapshots at the last compile, which `saw` may be ahead of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub dex_warnings: Option<Box<crate::dex_warnings::Metadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
 /// and the class index (empty for compile-only jars, which processors never see).
@@ -439,20 +440,25 @@ impl Engine {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
+        let a = self.call_unpublished(m)?;
+        self.publish_warnings(&a);
+        Ok(a)
+    }
+    pub(crate) fn call_unpublished(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         if !stays {
-            let native = if m.get("step") == Some("shrink") {
-                self.native_r8().call(self, &m, &self.compiler.workers, &self.compiler.dirs)?
-            } else {
-                self.native_d8().call(self, &m, &self.compiler.dirs)?
-            };
-            if let Some(a) = native {
-                self.publish_warnings(&a);
+            if m.get("step") == Some("shrink") {
+                if let Some(a) = self.native_r8().call(self, &m, &self.compiler.workers, &self.compiler.dirs)? {
+                    return Ok(a);
+                }
+            } else if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
+                // A warning always forced a JVM retry. Only clean answers reach here.
+                debug_assert!(a.notes.is_empty());
                 return Ok(a);
             }
         }
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
-            Ok(a) => { self.publish_warnings(&a); Ok(a) }
+            Ok(a) => Ok(a),
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
     }

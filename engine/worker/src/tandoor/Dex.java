@@ -62,6 +62,7 @@ final class Dex {
             var b = new StringBuilder(); shapes.forEach((k, v) -> b.append(k).append('\t').append(v).append('\n')); for (var e : edges) b.append("> ").append(e).append('\n');
             ClassFiles.write(graph, b.toString().getBytes("UTF-8"));
         }
+        if (!full && in.on("trackWarnings")) for (var c : only) out.put("rechecked", c);
         out.put("classes", "" + classes.size()).put("full", "" + full);
     }
 

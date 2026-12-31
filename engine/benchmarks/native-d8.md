@@ -84,6 +84,22 @@ files matched in each round. All warnings matched. No worker failed.
 | HomeSafe | 137.961 | 122.260 | 10.7–11.7% | 268 / 0 | 1,107.71 | 71 |
 | KotlinConf | 44.770 | 36.698 | 13.7–18.7% | 217 / 5 | 663.77 | 83 |
 
+## Worker changes after timing
+
+The [worker refresh](https://github.com/aglose/tandoor/actions/runs/53033228144/job/164214540657)
+tested the metadata replay change from `9386118` together with the proposed
+`Tools.java` and `D8Tool.java` changes from `73b68c1`. It used the same locked
+D8 9.3.28 throughout. It substituted the old `Dex.java`, `Tools.java` and
+`D8Tool.java` source fingerprints one at a time. Each stale program was refused
+before launch and the JVM made the expected files and warnings. A fresh
+project-built image completed four requests, retried Kotlin metadata warnings
+on the JVM and matched all 24 fixture files and warnings. The failure and
+tampering checks passed again.
+
+This integration check includes a deadline for blocked writes to a native
+worker. The earlier timed rows predate that change and the source updates.
+Those rows do not measure performance on the refreshed worker.
+
 ## What failed validation
 
 An [earlier worker](https://github.com/aglose/tandoor/actions/runs/53000131679)
