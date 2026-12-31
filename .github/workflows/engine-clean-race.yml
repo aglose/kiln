@@ -1,0 +1,96 @@
+name: Dex comparisons
+run-name: Dex pairs ${{ inputs.app }} ${{ inputs.case }} ${{ inputs.candidate }}
+on:
+  workflow_dispatch:
+    inputs:
+      app: { type: choice, options: [homesafe, kotlinconf], required: true }
+      case: { type: choice, options: [debug, bundle, optimized], required: true }
+      candidate: { type: string, required: true }
+      control: { type: string, default: '438a8a04d29d61833f8da212d80cd06910f5c8b5' }
+      runners: { type: string, default: '[0]' }
+      pairs: { type: string, default: '1' }
+permissions: { contents: read }
+jobs:
+  pairs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    strategy:
+      max-parallel: 3
+      fail-fast: false
+      matrix:
+        app: ["${{ inputs.app }}"]
+        runner: ${{ fromJSON(inputs.runners) }}
+    env:
+      APP: ${{ inputs.app }}
+      CASE: ${{ inputs.case }}
+      PAIRS: ${{ inputs.pairs }}
+      RUNNER_INDEX: ${{ matrix.runner }}
+      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: tandoor, ref: "${{ inputs.tandoor }}" }
+      - id: plan
+        env: { APPS: "${{ inputs.app }}", CASES: "${{ inputs.cases }}", KIND: "${{ inputs.kind }}", RUNNERS: "${{ inputs.runners }}" }
+        run: python3 -B harness/engine/tests/clean_race.py plan | tee -a "$GITHUB_OUTPUT"
+      # The race runs the engine as it is. The second one also writes down which step waits for which, for one build after the race.
+      - id: build
+        run: |
+          mkdir engine
+          build() { cargo build --release --locked -p tandoor --manifest-path tandoor/engine/Cargo.toml && cp tandoor/engine/target/release/tandoor "engine/$1"; }
+          build tandoor
+          python3 -B harness/engine/tests/clean_race.py probe tandoor
+          build probed
+          echo "commit=$(git -C tandoor rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: engine, path: engine, if-no-files-found: error, retention-days: 7 }
+
+  race:
+    name: ${{ matrix.app }} ${{ matrix.case }}, ${{ matrix.kind }} (${{ matrix.runner }})
+    needs: engine
+    if: needs.engine.outputs.race != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      matrix: { include: "${{ fromJSON(needs.engine.outputs.race) }}" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env: &environment
+      APP: ${{ matrix.app }}
+      CASE: ${{ matrix.case }}
+      RUNNER_INDEX: ${{ matrix.runner }}
+      ENGINE_COMMIT: ${{ needs.engine.outputs.commit }}
+      # A folder of its own for each app and run: setup-gradle then finds no entry of another one.
+      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
+    steps:
+      - &harness
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      # Public revisions that both tools can build. HomeSafe's is the last one with its Android app in Gradle.
+      - &source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
+          ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
+          path: source
+          persist-credentials: false
+      - &java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: control, ref: "${{ inputs.control }}" }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: trial, ref: "${{ inputs.candidate }}" }
+      - run: |
+          mkdir "$RUNNER_TEMP/engine"
+          cd control
+          build() {
+            cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
+            cp engine/target/release/tandoor "$RUNNER_TEMP/engine/$1"
+          }
+          build tandoor
+          rsync -aci --delete --exclude=target/ ../trial/engine/ engine/
+          build candidate
+          cd ..
+          python3 -Bu harness/engine/tests/dex_pairs.py
