@@ -14,8 +14,9 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
 /// wrappers go together with the sources of their interfaces and of everything
 /// these could inherit from. An interface of a dependency is a class file in a
 /// clean build, too, but its order may change without a change of its ABI.
-/// `None`: something is not understood, only a compile of the whole module is safe.
-pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Option<BTreeSet<String>>> {
+/// `Err` in it: the file that is not understood. Only a compile of the whole module is safe then.
+pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Result<BTreeSet<String>, String>> {
+    let unclear = |file: &str| Ok(Err(file.rsplit('/').next().unwrap().to_string()));
     let read = |name: &str, digest: &str| -> Res<Option<String>> {
         let bytes = fs::read(name).map_err(err(Path::new(name)))?;
         Ok(String::from_utf8(bytes).ok().filter(|text| &blake3::hash(text.as_bytes()).to_hex()[..32] == digest))
@@ -23,16 +24,16 @@ pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Option<BTreeSet<St
     let (mut together, mut names) = (BTreeSet::new(), BTreeSet::new());
     for (name, digest) in &current.files {
         if !Path::new(name).starts_with(output) || !name.ends_with(".kt") { continue; }
-        let Some(text) = read(name, digest)? else { return Ok(None) };
+        let Some(text) = read(name, digest)? else { return unclear(name) };
         if !text.contains("by") { continue; }
-        let Some(types) = shape::delegates(&text) else { return Ok(None) };
+        let Some(types) = shape::delegates(&text) else { return unclear(name) };
         if !types.is_empty() { together.insert(name.clone()); }
         names.extend(types.into_iter().map(|t| t.0));
     }
-    if names.is_empty() { return Ok(Some(together)); }
+    if names.is_empty() { return Ok(Ok(together)); }
     let mut texts = Vec::with_capacity(current.files.len());
     for (name, digest) in &current.files {
-        let Some(text) = read(name, digest)? else { return Ok(None) };
+        let Some(text) = read(name, digest)? else { return unclear(name) };
         texts.push((name, text));
     }
     let mut declared: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -46,11 +47,11 @@ pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Option<BTreeSet<St
             let (file, text) = &texts[i];
             // Kotlin reads Java from its source in every compile.
             if file.ends_with(".kt") { together.insert(file.to_string()); }
-            let Some(more) = shape::header_names(text, &name) else { return Ok(None) };
+            let Some(more) = shape::header_names(text, &name) else { return unclear(file) };
             todo.extend(more.into_iter().filter(|n| names.insert(n.to_string())).map(str::to_string));
         }
     }
-    Ok(Some(together))
+    Ok(Ok(together))
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -356,8 +357,8 @@ mod tests {
         // Not understood, or changed since it was hashed.
         let good = inputs.clone();
         put(&mut inputs, "ksp/kotlin/Wrapper.kt", "class Wrapper(x: Api<Int>) : Api<Int> by x");
-        assert!(of(&inputs).is_none());
-        assert!(of(&good).is_none());
+        assert_eq!(of(&inputs).unwrap_err(), "Wrapper.kt");
+        assert_eq!(of(&good).unwrap_err(), "Wrapper.kt");
         files::remove(&root).unwrap();
     }
 

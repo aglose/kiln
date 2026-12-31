@@ -79,7 +79,7 @@ fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
 /// compilation. Keep punctuation so expressions cannot join tokens.
 pub fn delegates(text: &str) -> Option<Vec<(String, Option<String>)>> {
     let tokens = tokens(text)?;
-    if tokens.iter().any(|t| t.starts_with('"') && t.contains("${") && t.contains("by")) { return None; }
+    if tokens.iter().any(|t| t.starts_with('"') && t.contains("${") && t.as_bytes().split(|&c| !is_word(c)).any(|w| w == b"by")) { return None; }
     let mut delegated = Vec::new();
     for (i, &token) in tokens.iter().enumerate() {
         if token != "by" { continue; }
