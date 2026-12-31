@@ -126,7 +126,26 @@ def reports(jobs):
 def replay(root, home, jobs, setting, folder, log):
     java = Path(os.environ["JAVA_HOME"]) / "bin/java"
     launcher = folder / "LintJobs.java"
-    launcher.write_text(instrumented(setting["memo"]))
+    source = instrumented(setting["memo"])
+    if setting.get("compile") == "meanwhile":
+        assert source.count("jobs.poll()") == 1
+        source = source.replace("jobs.poll()", "take(jobs)").replace("public final class LintJobs {", """public final class LintJobs {
+    private static String take(ConcurrentLinkedQueue<String> jobs) {
+        Path copy = Path.of("../copy/.tandoor/debug");
+        long deadline = System.nanoTime() + 600_000_000_000L;
+        while (!jobs.isEmpty()) {
+            if (System.nanoTime() > deadline) Runtime.getRuntime().halt(1);
+            if (Files.exists(copy.resolve("manifest-ready"))) {
+                for (String name : jobs) {
+                    var module = Path.of(name).getParent().getParent().getFileName();
+                    if (Files.exists(copy.resolve(module).resolve("ready")) && jobs.remove(name)) return name;
+                }
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(10000000L);
+        }
+        return null;
+    }""")
+    launcher.write_text(source)
     archive, options = folder / "lint.jsa", []
     main = ["-cp", str(home / "lib/lint-classpath.jar"), str(launcher)]
     if setting.get("archive"):
@@ -157,7 +176,7 @@ def replay(root, home, jobs, setting, folder, log):
     seconds = monotonic() - start
     p.stdin.close()
     if p.returncode:
-        sys.exit(f"lint ended with {p.returncode}: {log.read_text(errors='replace')[-1500:]}")
+        sys.exit(f"lint ended with {p.returncode}")
     text = log.read_text(errors="replace")
     ran = [(int(a), int(b), Path(j).parts[-3]) for a, b, j in re.findall(r"^JOB (\d+) (\d+) (.*)$", text, re.M)]
     began = int(re.search(r"^MAIN (\d+)$", text, re.M)[1])
@@ -236,6 +255,13 @@ def main():
             for name in turn:
                 if pair == 2 and settings[name].get("profile"):
                     continue
+                from clean_race import available, cpu
+                memory, used = available(), cpu()
+                low, done = [memory], Event()
+                def sample():
+                    while not done.wait(0.25):
+                        low[0] = min(low[0], available())
+                Thread(target=sample, daemon=True).start()
                 start = monotonic()
                 process = compile.start() if compile else None
                 if settings[name].get("compile") == "before":
@@ -248,6 +274,8 @@ def main():
                     if settings[name]["compile"] == "meanwhile":
                         compile.end(process)
                     r = dict(r, lint=r["seconds"], seconds=round(monotonic() - start, 2))
+                done.set()
+                r.update(used_mib=memory-low[0], total_cpu=round(cpu()-used,1))
                 same = reports(jobs) == expected
                 print(json.dumps(dict(setting=name, pair=pair, same=same, **r)), flush=True)
                 rows.append(dict(setting=name, pair=pair, same=same, **r))
@@ -255,13 +283,7 @@ def main():
                     now = reports(jobs)
                     kinds = Counter(("missing " if k not in now else "") + Path(k).name for k, v in expected.items() if now.get(k) != v)
                     print("DIFFERENT", dict(kinds), flush=True)
-                    broken = Counter(m[:400] for f in root.glob(".tandoor/*/*/lint/results.xml") for m in re.findall(r'id="LintError".*?message="(.*?)"', f.read_text(), re.S))
-                    # What lint says beside its findings: neither paths nor anything that looks like a source.
-                    talk = Counter(re.sub(r"\S*/\S*", "PATH", line)[:200] for j in jobs
-                                   for line in unified_diff(said[j], j.with_suffix(".text").read_text(errors="replace").splitlines(), lineterm="", n=0)
-                                   if not re.search(r"[{}();=<>]|^(---|\+\+\+|@@)", line))
-                    print("SAID", talk.most_common(12), flush=True)
-                    print("BROKEN", broken.most_common(4), flush=True)
+                    sys.exit("different reports")
                 if settings[name].get("profile"):
                     subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/java", "-Xmx3g", HERE / "LintProfile.java", temp / "lint.jfr"], check=True)
                     thrown = Counter()

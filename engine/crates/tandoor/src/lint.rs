@@ -749,7 +749,16 @@ impl Engine {
             0.5, 50, || self.manifest(app));
         // Vital lint can run inside a release build that still needs this worker.
         if !vital { self.plan_compiler(&plan); }
-        let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
+        let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| {
+            let name = &plan.steps[i].name;
+            if !unread(name) { (plan.run[i])()?; }
+            if let Some(m) = name.strip_suffix(" javac") {
+                files::write(&self.at(m).join("ready"), b"")?;
+            } else if name == &format!("{} manifest", app.path) {
+                files::write(&self.dir.join("manifest-ready"), b"")?;
+            }
+            Ok::<_, String>(())
+        });
         if !vital { self.finish_compiler_plan(); }
         let moved = self.drop_moved();
         self.save()?;
