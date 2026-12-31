@@ -83,7 +83,7 @@ def project(root, metro, external):
     write(root / "codegen/src/main/resources/META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider",
           "custom.Provider\n")
     write(root / "codegen/src/main/kotlin/Provider.kt",
-          PROVIDER.replace("@IMPORT@", "import edits.api.Api\\n" if external else ""))
+          PROVIDER.replace("@IMPORT@", "import edits.`api`.Api\\n" if external else ""))
     src = root / "lib/src/main/kotlin"
     write(src / "Helper.kt", helper())
     write(src / "Other.kt", "package edits.lib\nclass Other { fun text(): String = \"other\" }\n")
