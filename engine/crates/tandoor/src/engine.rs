@@ -16,6 +16,7 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub saw: Vec<(String, Ver)>, /// Kotlin: the snapshots at the last compile, which `saw` may be ahead of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub dex_warnings: Option<Box<crate::dex_warnings::Metadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
 /// and the class index (empty for compile-only jars, which processors never see).
