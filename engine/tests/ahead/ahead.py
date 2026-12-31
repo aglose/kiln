@@ -38,11 +38,9 @@ exec "$real" "$@"
 """
 
 
-def capture():
-    import clean_race as race
-    os.environ.update(APP="kotlinconf", CASE="optimized")
-    race.prepare()
-    jdk = RACE / "jdk"
+def fake_jdk(root):
+    """JAVA21 with another `java`, which writes down what it is asked."""
+    jdk = root / "jdk"
     (jdk / "bin").mkdir(parents=True)
     for f in JAVA21.iterdir():
         if f.name != "bin":
@@ -50,27 +48,54 @@ def capture():
     for f in (JAVA21 / "bin").iterdir():
         if f.name != "java":
             (jdk / "bin" / f.name).symlink_to(f)
+    return jdk
+
+
+def record(race, root, jdk, case):
+    folder = root / "recorded" / case
+    folder.mkdir(parents=True)
+    java = jdk / "bin/java"
+    java.write_text(WRAPPER % (JAVA21, *[folder] * 3))
+    java.chmod(0o755)
+    os.environ["CASE"] = case
+    race.APP = root / f"app-{case}"
+    race.APP.mkdir()
+    subprocess.run(["tar", "-xf", root / "tandoor.tar", "-C", race.APP], check=True)
+    env = dict(race.environment("tandoor"), JAVA_HOME=str(jdk))
+    out = race.run(race.APP, env, race.command("tandoor", False), case)
+    steps = [[s["step"], round(s["start"], 2), round(s["seconds"], 2)] for s in json.loads(out).get("steps", ())]
+    (folder / "steps.json").write_text(json.dumps(steps))
+    print(case, sorted(steps, key=lambda s: -s[2])[:8], flush=True)
+
+
+def capture():
+    import clean_race as race
+    os.environ.update(APP="kotlinconf", CASE="optimized")
+    race.prepare()
+    jdk = fake_jdk(RACE)
     for case in ("optimized", "debug", "lint"):
-        folder = REC / case
-        folder.mkdir(parents=True)
-        java = jdk / "bin/java"
-        java.write_text(WRAPPER % (JAVA21, *[folder] * 3))
-        java.chmod(0o755)
-        os.environ["CASE"] = case
-        race.APP = RACE / f"app-{case}"
-        race.APP.mkdir()
-        subprocess.run(["tar", "-xf", RACE / "tandoor.tar", "-C", race.APP], check=True)
-        env = dict(race.environment("tandoor"), JAVA_HOME=str(jdk))
-        out = race.run(race.APP, env, race.command("tandoor", False), case)
-        steps = [[s["step"], round(s["start"], 2), round(s["seconds"], 2)] for s in json.loads(out).get("steps", ())]
-        (folder / "steps.json").write_text(json.dumps(steps))
-        print(case, sorted(steps, key=lambda s: -s[2])[:8], [f.name for f in folder.iterdir()], flush=True)
+        record(race, RACE, jdk, case)
     # The folder as it is, with absolute paths, is what later jobs unpack.
     subprocess.run(["tar", "--zstd", "-cf", "recorded.tar.zst", "--exclude=race/source", "--exclude=race/verify", "--exclude=race/*.tar",
                     "-C", "/home/runner", "race"], check=True)
 
 
 # ---- replay
+
+HS = Path("/home/runner/hs")
+
+
+def capture_homesafe():
+    """HomeSafe's requests, for this job only: its sources and classes stay on the runner and out of the log."""
+    import clean_race as race
+    race.RACE = HS
+    race.HOME, race.STORE, race.NOTHING, race.OUT = (HS / n for n in ("home", "store", "nothing", "out"))
+    os.environ.update(APP="homesafe", CASE="optimized")
+    race.prepare()
+    jdk = fake_jdk(HS)
+    for case in ("optimized", "debug"):
+        record(race, HS, jdk, case)
+
 
 def requests(file):
     """The messages of a recorded conversation, as lists of name and value lines."""
@@ -82,8 +107,8 @@ def value(message, name):
     return next((v for k, v in message if k == name), None)
 
 
-def shrink(case="optimized"):
-    for f in sorted((REC / case).glob("*.requests")):
+def shrink(case="optimized", root=RACE):
+    for f in sorted((root / "recorded" / case).glob("*.requests")):
         for m in requests(f):
             if value(m, "step") == "shrink":
                 return f.with_suffix(".args").read_bytes().decode().split("\0")[:-1], m
@@ -158,8 +183,9 @@ def worker(args, rounds, before=None, java=JAVA21, cwd=RACE):
     p = subprocess.Popen([str(java / "bin/java"), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, cwd=cwd)
     watch, rows, last = Watch(p.pid), [], Counter()
     for messages in rounds:
-        start = time.monotonic()
+        start, each = time.monotonic(), []
         for m in messages:
+            each.append(time.monotonic())
             if before:
                 before(m)
             p.stdin.write(("".join(f"{k}\t{v}\n" for k, v in m) + "\n").encode())
@@ -168,9 +194,10 @@ def worker(args, rounds, before=None, java=JAVA21, cwd=RACE):
             while (line := p.stdout.readline().decode()) not in ("\n", ""):
                 answer.append(line)
             if "ok\ttrue\n" not in answer:
-                raise SystemExit("a step failed: " + "".join(answer)[-3000:])
+                raise SystemExit("a step failed" + ("" if HS.exists() else ": " + "".join(answer)[-3000:]))
         took, now = time.monotonic() - start, Counter(watch.sums())
-        rows.append(dict(seconds=round(took, 2), cpu={k: round(now[k] - last[k], 1) for k in sorted(now)}))
+        ends = [*each[1:], time.monotonic()]
+        rows.append(dict(seconds=round(took, 2), steps=[round(b - a, 1) for a, b in zip(each, ends)] if len(each) < 40 else None, cpu={k: round(now[k] - last[k], 1) for k in sorted(now)}))
         last = now
     watch.go = False
     p.stdin.close()
@@ -198,6 +225,86 @@ def ceiling():
     lint()
 
 
+def with_tools(m, of, names):
+    """The same work with the tools of another request."""
+    return [x for x in of if x[0] in names] + [x for x in m if x[0] not in names]
+
+
+def cross():
+    """R8 of HomeSafe: cold, warm from its own runs, and warm from KotlinConf's only. And the other way round."""
+    capture_homesafe()
+    args, theirs = shrink(root=HS)
+    _, ours = shrink()
+    if [v for k, v in theirs if k == "d8"] != [v for k, v in ours if k == "d8"]:
+        print("the two apps use other versions of R8:", *(sorted({Path(v).name for k, v in m if k == "d8" and "builder" in v}) for m in (theirs, ours)), flush=True)
+        ours = with_tools(ours, theirs, {"d8"})
+    say(what="R8 ceiling", app="homesafe", rounds=worker(args, [[theirs]] * 4), outputs=outputs(theirs)[0])
+    FIRST.clear()
+    for n in (4, 10):
+        say(what="R8 trained on kotlinconf", times=n, app="homesafe", rounds=worker(args, [[ours]] * n + [[theirs]] * 2), outputs=outputs(theirs)[0])
+        FIRST.clear()
+    say(what="R8 trained on homesafe", app="kotlinconf", rounds=worker(args, [[theirs]] * 3 + [[ours]] * 2), outputs=outputs(ours)[0])
+    FIRST.clear()
+    say(what="R8 cold", app="kotlinconf", rounds=worker(args, [[ours]]), outputs=outputs(ours)[0])
+    FIRST.clear()
+    cross_cache(ours, theirs)
+
+
+def cross_cache(ours, theirs):
+    cp, options, request, _ = tools(HS)
+    plain = [o for o in options if not o.startswith("--add-exports")]
+    files = {}
+    for name, m in (("kotlinconf", ours), ("homesafe", theirs)):
+        files[name] = WORK / f"request-{name}", m
+        files[name][0].write_text("".join(f"{k}\t{v}\n" for k, v in m) + "\n")
+    homes = {"25": download(adoptium(25), "jdk25"), "27": download(adoptium(27), "jdk27")}
+    for v, home in homes.items():
+        file, m = files["kotlinconf"]
+        timed(f"JDK {v} training on kotlinconf", [home / "bin/java", *plain, f"-XX:AOTCacheOutput={WORK / v}.aot", "-cp", cp, "tandoor.Direct", file, "1"], m)
+    FIRST.clear()
+    file, m = files["homesafe"]
+    for again in range(2):
+        timed("homesafe, JDK 21", [JAVA21 / "bin/java", *plain, "-cp", cp, "tandoor.Direct", file, "1"], m)
+        for v, home in homes.items():
+            timed(f"homesafe, JDK {v} with kotlinconf's cache", [home / "bin/java", *plain, f"-XX:AOTCache={WORK / v}.aot", "-cp", cp, "tandoor.Direct", file, "1"], m)
+
+
+def biggest(root, case):
+    """The conversation with most requests is that of the compilers."""
+    file = max((root / "recorded" / case).glob("*.requests"), key=lambda f: f.stat().st_size)
+    return file.with_suffix(".args").read_bytes().decode().split("\0")[:-1], [m for m in requests(file) if value(m, "step") == "kotlin"]
+
+
+def kotlin():
+    """The clean Kotlin chain of HomeSafe's debug build, one step after another: cold, warm from itself, and warm from KotlinConf only."""
+    capture_homesafe()
+    args, theirs = biggest(HS, "debug")
+    _, ours = biggest(RACE, "debug")
+    fresh = lambda m: wipe(m, "out", "ic", "names")
+    names = {"compiler", "plugin", "child-plugin", "base"}
+    groups, seen = [], set()
+    for m in theirs:
+        key = tuple(v for k, v in m if k in names)
+        if key not in seen:
+            seen.add(key)
+            groups.append(m)
+    print("Kotlin steps:", ["/".join(Path(value(m, "out")).parts[-4:]) for m in theirs], "sets of tools:", len(groups), flush=True)
+    c2 = [a for a in args if a != "-XX:TieredStopAtLevel=1"]
+    at = c2.index("-cp")
+    settings = {"C1, as today": args, "C2, inline limit 40": [*c2[:at], "-XX:FreqInlineSize=40", *c2[at:]]}
+    for name, opts in settings.items():
+        say(what="Kotlin ceiling", setting=name, rounds=worker(opts, [theirs] * 4, fresh))
+    # One loader holds the compiler and its plugins, so only work with the same plugins warms it.
+    tools_of = lambda m: sorted({Path(v).name for k, v in m if k in ("plugin", "child-plugin")})
+    print("plugins:", [tools_of(g) for g in groups], "and KotlinConf's:", [tools_of(m) for m in ours], flush=True)
+    training = [with_tools(m, g, {"compiler", "plugin", "child-plugin"}) for g in groups for m in ours]
+    for name, opts in settings.items():
+        try:
+            say(what="Kotlin trained on kotlinconf", setting=name, rounds=worker(opts, [training] * 8 + [theirs] * 1, fresh))
+        except SystemExit as e:
+            say(what="Kotlin trained on kotlinconf", setting=name, text=str(e))
+
+
 def lint():
     for f in sorted((REC / "lint").glob("*.args")):
         args = f.read_bytes().decode().split("\0")[:-1]
@@ -222,9 +329,9 @@ def lint():
 
 # ---- R8 on the ordinary class path
 
-def tools():
+def tools(root=RACE):
     """Tandoor's Java part as a jar, with the class that runs a request, and R8's jars."""
-    args, m = shrink()
+    args, m = shrink(root=root)
     part = args[args.index("-cp") + 1].split(":")[0]
     classes, jar = WORK / "classes", WORK / "direct.jar"
     if not jar.exists():
