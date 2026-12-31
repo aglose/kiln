@@ -1491,6 +1491,36 @@ four runners. Changes are medians of pairs on each runner.
 - **Splitting `:resources` or compiling against its header first** was not tried. Both add
   work, which costs time with two threads.
 
+## Replacing the last APK
+
+On ext4, renaming a new file over an existing one first writes the whole new file to disk. A quick edit
+then waits for the disk at the very end. Tandoor now swaps the two names on Linux (`RENAME_EXCHANGE`) and removes the old file. That
+does not wait. Readers still see either the old or the new APK, never a part of one. What it gives up:
+the rename also protected against a power cut. Now one in the moments after a build can leave a damaged APK, although the write to disk is started at once.
+
+The rename alone, six alternating pairs on each of six runners ([run](https://github.com/aglose/tandoor/actions/runs/52967758089)):
+
+| Disk | 50 MB before, ms | after, ms | 175 MB before, ms | after, ms |
+|---|---:|---:|---:|---:|
+| Azure NVMe, 5 runners | 173 to 235 | 2.2 to 2.5 | 711 to 892 | 7 to 9 |
+| EC2, 1 runner | 12.8 | 1.4 | 44 | 5 |
+
+Whole edits of HomeSafe's app module (175 MB debug APK) with a warm server, five alternating rounds on each of two runners
+([run](https://github.com/aglose/tandoor/actions/runs/52968230097)). Medians, and the change of every pair:
+
+| Runner | Edit | Gradle, s | Before, s | After, s | Change of each pair, ms | `apk` step, ms |
+|---|---|---:|---:|---:|---|---:|
+| fast disk | body | 2.46 | 0.69 | 0.65 | -58, -9, -38, -39, -29 | 185 to 143 |
+| fast disk | undo | 1.47 | 0.63 | 0.58 | -2, -68, -26, -28, -52 | 186 to 137 |
+| fast disk | signature | 3.75 | 1.12 | 1.06 | -64, -83, +19, -53, -73 | 175 to 134 |
+| slow disk | body | 2.29 | 1.40 | 0.72 | -432, -483, -672, -719, -732 | 967 to 143 |
+| slow disk | undo | 1.43 | 1.36 | 0.88 | -615, -488, -471, -467, -361 | 969 to 126 |
+| slow disk | signature | 3.59 | 1.76 | 1.01 | -763, -752, -713, -697, -823 | 971 to 122 |
+
+Peak memory stayed the same (859 MiB against 864). KotlinConf on a fast disk
+([run](https://github.com/aglose/tandoor/actions/runs/52963180922)) gained 2 to 18 ms in the `apk` step of every edit, which is lost in the noise of
+the whole build. macOS keeps the plain rename, as do file systems without the exchange.
+
 ## The setup of a CI job
 
 What a job without a cache does before its build, and how much of it the build has to wait for. "Before" fetches the engine and then

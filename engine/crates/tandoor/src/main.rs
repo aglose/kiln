@@ -29,6 +29,7 @@ mod lint;
 mod lint_keep;
 mod licensee;
 mod moving;
+mod metro;
 mod symbols;
 mod ndkbuild;
 mod package;
@@ -41,6 +42,8 @@ mod release;
 mod sched;
 mod server;
 mod settings;
+mod lookups;
+mod verify;
 mod shape;
 mod solve;
 mod sqldelight;
@@ -358,7 +361,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         || !opt.contains_key("locked") || !opt.contains_key("json") || !targets.is_empty() || opt.contains_key("bundle") || opt.contains_key("variant")) {
         return Err("use tandoor build MODULE --runtime-classpath --locked --json for one JVM application".into());
     }
-    let how = How { runtime_classpath, target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), unsigned, offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+    let how = How { verify_args: if verify::enabled() && a.first().is_some_and(|s| s == "build") { a.to_vec() } else { vec![] }, runtime_classpath, target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), unsigned, offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     let pick_module = |pos: &[&str]| -> Result<Option<String>, String> {
         match (pos.first(), opt.get("module")) {
             (Some(_), Some(_)) => Err("pass a module either positionally or with --module, not both".into()),
@@ -490,7 +493,7 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     Ok(guard)
 }
 /// How a command was asked for.
-#[derive(Default, Clone)] struct How { runtime_classpath: bool, target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
+#[derive(Default, Clone)] struct How { verify_args: Vec<String>, runtime_classpath: bool, target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool, /// Without a signature, even where the build file names a key.
     unsigned: bool }
 fn write_lock(root: &Path, p: &mut tandoor_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
@@ -677,6 +680,9 @@ fn build(root: &Path, module: Option<&str>, targets: &[String], how: &How, held:
 fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, targets: &[String], how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     why::begin(root)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
+    if !how.verify_args.is_empty() && (targets.len() > 1 || how.klib || how.framework) {
+        return Err("incremental verification needs a single JVM or Android target".into());
+    }
     if targets.len() > 1 {
         return build_platforms(root, p, module, targets, how, held, out, t);
     }
@@ -685,6 +691,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
         if how.bundle { return Err("--target cannot produce an Android app bundle".into()); }
         selection = kmp::select(&p, module, target)?;
         if p.module(&selection).unwrap().konan().is_some() {
+            if !how.verify_args.is_empty() { return Err("Kotlin/Native incremental verification is unavailable".into()); }
             return kmp::run(root, p, &[selection], None, how, out);
         }
         if how.framework { return Err("--framework requires an Apple target".into()); }
@@ -739,7 +746,10 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
             launched = Some(id);
         }
     }
-    if let Ok(b) = &r { why::record(e, &[&app], &b.modules, &b.ran)?; }
+    if let Ok(b) = &r {
+        verify::check(e, how, &b.modules, [b.file.as_path()], out)?;
+        why::record(e, &[&app], &b.modules, &b.ran)?;
+    }
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
     let symbols = r.as_ref().ok().filter(|_| !how.bundle)
         .map(|b| b.file.with_file_name(symbols::ARCHIVE)).filter(|p| p.is_file());
@@ -750,6 +760,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
         v["settings"] = e.settings().json();
+        if !how.verify_args.is_empty() && r.is_ok() { v["incrementalVerified"] = true.into(); }
         if steps && r.is_ok() { v["libraryDexKeys"] = serde_json::json!(e.library_dex_keys()); }
         if let Some(path) = symbols { v["nativeSymbols"] = path.to_string_lossy().into_owned().into(); }
         if let Some(id) = launched { v["started"] = id.into(); }
@@ -825,7 +836,10 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
         (e.build_libraries(&target_paths), build_native())
     };
     let reports = reports?;
-    if let Ok(b) = &r { why::record(e, &target_paths, &b.modules, &b.ran)?; }
+    if let Ok(b) = &r {
+        verify::check(e, how, &b.modules, b.artifacts.iter().map(|(_, _, p)| p.as_path()), out)?;
+        why::record(e, &target_paths, &b.modules, &b.ran)?;
+    }
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
     let secs = t.elapsed().as_secs_f32();
     if json {
@@ -840,6 +854,7 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
                     "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(),
                     "warnings": list(&notes),
                 });
+                if !how.verify_args.is_empty() { obj["incrementalVerified"] = true.into(); }
                 if how.runtime_classpath {
                     let [(_, "jar", jar)] = &b.artifacts[..] else { return Err("expected one JVM application JAR".into()) };
                     obj["runtimeClasspath"] = serde_json::json!(jvm::classpath(e, &anchor, jar)?);

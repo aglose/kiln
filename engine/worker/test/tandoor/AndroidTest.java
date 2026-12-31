@@ -17,6 +17,7 @@ public final class AndroidTest {
         for (var l : Files.readAllLines(Path.of(a[0]))) jars.put(Path.of(l).getFileName().toString().replaceFirst("-[0-9][^-]*(-jre)?\\.jar$", ""), l);
         android = a[1]; work = Files.createDirectories(Path.of(a[2]));
         test("lookup coverage", AndroidTest::lookupCoverage);
+        test("Metro reference edits", AndroidTest::referenceEdits);
         test("transform", AndroidTest::transform); test("transform again", AndroidTest::transformAgain); test("transform a jar", AndroidTest::transformJar); test("hilt", AndroidTest::hilt);
         test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
         test("library manifest", AndroidTest::libraryManifest); test("application manifest", AndroidTest::appManifest);
@@ -49,6 +50,124 @@ public final class AndroidTest {
         Files.delete(file);
         names.save(saved, true, sources);
         check("missing source", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
+    }
+
+    static void referenceEdits() throws Exception {
+        Path saved = work.resolve("metro-lookups");
+        var sources = Set.of("Screen.kt", "Graph.kt");
+        var initial = new Names();
+        for (String file : sources) {
+            initial.recordLookup(file, "demo", null, "before");
+            initial.recordLookup(file, "demo", null, "unrelated");
+            initial.recordLookup(file, "dev.zacsweers.metro", null, "Provider");
+        }
+        initial.save(saved, false, sources);
+        var partial = new Names(new Msg().put("verify-metro", "true").put("rename-file", "Screen.kt")
+            .put("rename-package", "demo").put("rename-from", "before").put("rename-to", "after"));
+        partial.recordLookup("Screen.kt", "demo", null, "after");
+        partial.recordLookup("Screen.kt", "demo", null, "unrelated");
+        check("verified target", partial.save(saved, true, sources));
+        var result = Names.load(saved);
+        var row = result.get("Screen.kt");
+        check("retire even a common ordinary read", Arrays.binarySearch(row, Names.hash("demo", "before")) < 0);
+        check("add target", Arrays.binarySearch(row, Names.hash("demo", "after")) >= 0);
+        check("keep graph read", Arrays.binarySearch(row, Names.hash("dev.zacsweers.metro", "Provider")) >= 0);
+        check("other source unchanged", Arrays.binarySearch(result.get("Graph.kt"), Names.hash("demo", "before")) >= 0);
+        initial.save(saved, false, sources);
+        partial.clear();
+        for (String name : List.of("before", "after", "unrelated")) partial.recordLookup("Screen.kt", "demo", null, name);
+        check("both still referenced", partial.save(saved, true, sources));
+        check("keep observed old target", Arrays.binarySearch(Names.load(saved).get("Screen.kt"), Names.hash("demo", "before")) >= 0);
+        for (var extra : List.of("missing", "scope", "extra", "silent", "plugin")) {
+            initial.save(saved, false, sources);
+            partial.clear();
+            if (!extra.equals("silent")) partial.recordLookup("Screen.kt", extra.equals("scope") ? "other" : "demo", null, "after");
+            if (!extra.equals("missing")) partial.recordLookup("Screen.kt", "demo", null, "unrelated");
+            if (extra.equals("extra")) partial.recordLookup("Screen.kt", "demo", null, "surprise");
+            if (extra.equals("plugin")) partial.recordLookup("Screen.kt", "dev.zacsweers.metro", null, "after");
+            check("reject " + extra, !partial.save(saved, true, sources));
+        }
+        var neutral = new Names(new Msg().put("verify-metro", "true"));
+        initial.recordLookup("Screen.kt", "demo", null, "specific");
+        initial.save(saved, false, sources);
+        byte[] baseline = Files.readAllBytes(saved);
+        neutral.recordLookup("Screen.kt", "demo", null, "before");
+        neutral.recordLookup("Screen.kt", "demo", null, "unrelated");
+        check("neutral edit cannot drop a file-specific lookup", !neutral.save(saved, true, sources));
+        neutral.recordLookup("Screen.kt", "demo", null, "specific");
+        check("neutral edit can omit shared reads", neutral.save(saved, true, sources));
+        check("neutral edit does not replace lookup bytes", Arrays.equals(baseline, Files.readAllBytes(saved)));
+        neutral.recordLookup("Screen.kt", "demo", null, "unexpected");
+        check("neutral edit cannot introduce reads", !neutral.save(saved, true, sources));
+        neutral.clear();
+        check("silent tracker cannot prove an edit", !neutral.save(saved, true, sources));
+
+        var batch = new Names(new Msg().put("verify-metro", "true")
+            .put("rename-file", "Screen.kt").put("rename-package", "demo")
+            .put("rename-from", "before").put("rename-to", "after")
+            .put("rename-file", "Screen.kt").put("rename-package", "demo")
+            .put("rename-from", "demo.specific").put("rename-to", "other.specific"));
+        batch.recordLookup("Screen.kt", "demo", null, "after");
+        batch.recordLookup("Screen.kt", "demo", null, "unrelated");
+        check("one missing substitution rejects the batch", !batch.save(saved, true, sources));
+        check("rejection leaves original rows intact", Arrays.equals(baseline, Files.readAllBytes(saved)));
+        batch.recordLookup("Screen.kt", "other", null, "specific");
+        check("verify import and name together", batch.save(saved, true, sources));
+        row = Names.load(saved).get("Screen.kt");
+        check("retire old scope", Arrays.binarySearch(row, Names.hash("demo", "specific")) < 0);
+        check("record new scope", Arrays.binarySearch(row, Names.hash("other", "specific")) >= 0);
+
+        var star = new Names(new Msg().put("verify-metro", "true")
+            .put("rename-file", "Screen.kt").put("rename-package", "demo")
+            .put("rename-from", "*").put("rename-to", "*one|two"));
+        initial.save(saved, false, sources);
+        for (String bad : List.of("unknown", "third", "missing", "ok")) {
+            star.clear();
+            for (String name : List.of("before", "unrelated", "specific")) {
+                if (!bad.equals("missing") || !name.equals("specific")) star.recordLookup("Screen.kt", "demo", null, name);
+                star.recordLookup("Screen.kt", "one", null, name);
+                star.recordLookup("Screen.kt", "two", null, name);
+            }
+            if (bad.equals("unknown")) star.recordLookup("Screen.kt", "one", null, "surprise");
+            if (bad.equals("third")) star.recordLookup("Screen.kt", "three", null, "specific");
+            check("star probes " + bad, bad.equals("ok") == star.save(saved, true, sources));
+            if (!bad.equals("ok")) check("rejected star leaves original rows", Arrays.equals(baseline, Files.readAllBytes(saved)));
+        }
+        var drop = new Names(new Msg().put("verify-metro", "true")
+            .put("rename-file", "Screen.kt").put("rename-package", "demo")
+            .put("rename-from", "*one|two").put("rename-to", "*"));
+        for (String name : List.of("before", "unrelated", "specific")) drop.recordLookup("Screen.kt", "demo", null, name);
+        check("remove both stars", drop.save(saved, true, sources));
+        check("retire only wildcard probes", Arrays.equals(baseline, Files.readAllBytes(saved)));
+
+        // A partial compile can omit graph reads even in files it recompiles
+        // unchanged. An edited second file cannot establish that omission.
+        var files = Set.of("Screen.kt", "Other.kt", "Graph.kt");
+        var full = new Names();
+        for (var file : files) {
+            full.recordLookup(file, "demo", null, "Widget");
+            full.recordLookup(file, "graph", null, "SharedService");
+        }
+        full.recordLookup("Screen.kt", "base.Parent", null, "Widget");
+        for (var mode : List.of("changed", "present", "wrong receiver", "ok")) {
+            full.save(saved, false, files);
+            byte[] original = Files.readAllBytes(saved);
+            var msg = new Msg().put("verify-metro", "true").put("modified", "Screen.kt")
+                .put("rename-file", "Screen.kt").put("rename-package", "app")
+                .put("rename-from", "demo.Widget").put("rename-to", "demo.Widget as Item");
+            if (mode.equals("changed")) msg.put("modified", "Other.kt");
+            var ic = new Names(msg);
+            ic.recordLookup("Screen.kt", "demo", null, "Widget");
+            ic.recordLookup("Screen.kt", mode.equals("wrong receiver") ? "base.Other" : "base.Parent", null, "Item");
+            ic.recordLookup("Other.kt", "demo", null, "Widget");
+            if (mode.equals("present")) ic.recordLookup("Other.kt", "graph", null, "SharedService");
+            check("alias graph evidence " + mode, ic.save(saved, true, files) == mode.equals("ok"));
+            if (!mode.equals("ok")) check("failed alias is atomic", Arrays.equals(original, Files.readAllBytes(saved)));
+        }
+        long[] aliased = Names.load(saved).get("Screen.kt");
+        check("shared graph lookup restored", Arrays.binarySearch(aliased, Names.hash("graph", "SharedService")) >= 0);
+        check("old receiver probe retired", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Widget")) < 0);
+        check("new receiver probe saved", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Item")) >= 0);
     }
 
     // --- transform
