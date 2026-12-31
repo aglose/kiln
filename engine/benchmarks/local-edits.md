@@ -7,6 +7,11 @@ used [the local race](../LOCAL-RACE.md) at `f1afb03`, main at `438a8a0` and
 hosted 4-CPU Ubuntu runner. These results identify where to investigate.
 Repeat on a second runner before claiming a gain.
 
+The three body cases and the Compose preview case change one string
+literal each. These results do not measure adding statements, functions or
+UI nodes. The [structural suite](../LOCAL-RACE.md#structural-edits)
+measures those separately.
+
 Each cell gives median wall seconds (minimum–maximum) for five sessions.
 Gap is candidate time minus half the Gradle time in seconds. A positive
 number is time still to save. Paired change is the median percentage

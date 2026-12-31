@@ -15,6 +15,7 @@ gh workflow run engine-local-race.yml --ref bench/local-edits \
 Choose `kotlinconf`, `duckduckgo`, `homesafe` or `all`. A single runner per
 app screens a change. Use two for a claim and check them independently.
 Use `-f reverse=true` to reverse the starting order on a repeat.
+Use `-f structural=true` for [statements, functions and Compose calls](#structural-edits).
 Use `-f app_only=true` for just the app body, undo and app signature.
 This keeps startup, warm-up and unchanged checks, then changes the
 signature immediately after undo. The final clean build checks that
@@ -80,6 +81,36 @@ and change application metadata in the manifest. The last command edits
 one test method and runs only its class. Its JUnit XML must contain the
 new name and one passing test. These are fixture edits, so their timings
 do not predict every UI change, API migration or test suite.
+
+### Structural edits
+
+The original `app-body`, `middle-body`, `low-body` and `compose` keys in
+the metrics and first report measure **only a string literal change**.
+The job summary calls them `app-string`, `middle-string`, `low-string`
+and `compose-string`. The undo and branch cases also use literal changes.
+The signature cases change a parameter type and the test changes its
+method name. A string edit says little about the cost of new calls,
+statements or declarations.
+
+Run the structural suite separately to keep each job within the hosted
+runner time limit. It uses the same Gradle tuning, restart, warm-up and
+unchanged checks. Leave `app_only` off. It measures fourteen cumulative
+edits per round.
+
+* In each of the app, middle and low modules, add a local variable and
+  a statement that changes the result of a private function. Separately,
+  add a new public function to the same source file.
+* Repeat both edits beside an explicitly public, annotated declaration.
+  The plain and annotated variants use separate files. This exercises
+  the compiler's handling of surrounding declarations and new names.
+* Add a `BasicText` call with a `Modifier.testTag` to a simple composable,
+  then to the existing annotated preview or the HomeSafe heading.
+  Each change adds a new node to the Compose tree. The modifier import
+  is present before the first build.
+
+Every edit adds a fresh marker that must reach DEX. Compare both engines'
+signed APKs after every change and the accumulated result to a clean
+build after every round. Cases grow by one addition each round.
 
 ## What is checked
 

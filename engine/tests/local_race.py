@@ -19,6 +19,7 @@ from duckduckgo_build import passed, prepare
 from duckduckgo_profile import sha256
 from kotlinconf_migrate import migrate
 from local_edits import CASES, Edits, PROJECTS
+import local_structure
 
 TOOLS = ("gradle", "main", "candidate")
 APP_CASES = ("app-body", "undo", "app-signature")
@@ -252,7 +253,7 @@ class Arm:
         finally:
             self.stop()
 
-    def session(self, revision, app_only=False):
+    def session(self, revision, app_only=False, structural=False):
         e = self.edits
         self.hashes.clear()
         rows = {}
@@ -262,6 +263,12 @@ class Arm:
             e.change("app-body", hot)
             self.build("warm", revision, marker=f"local_app_{hot}_body")
             rows["unchanged"] = self.build("unchanged", revision, same="warm")
+            if structural:
+                measured = {}
+                for case in local_structure.CASES:
+                    e.structure.change(case, revision)
+                    measured[case] = self.build(case, revision, marker=local_structure.marker(case, revision))
+                return measured
             e.change("app-body", revision)
             rows["app-body"] = self.build("app-body", revision, marker=f"local_app_{revision}_body")
             e.change("app-body", hot)
@@ -326,7 +333,7 @@ def import_duckduckgo(source, tree):
             time.sleep(90 * (attempt + 1))
 
 
-def prepare_projects(app, temp):
+def prepare_projects(app, temp, structural=False):
     source = Path("source").resolve()
     tree = temp / "project"
     home = "ddg-gradle" if app == "duckduckgo" else "gradle-home"
@@ -354,6 +361,9 @@ def prepare_projects(app, temp):
     other = temp / "other"
     shutil.copytree(tree, other, symlinks=True)
     fixtures = [Edits(path, app) for path in (gradle, tree, other)]
+    if structural:
+        for edits in fixtures:
+            edits.structure = local_structure.StructuralEdits(edits)
     if app == "kotlinconf":
         # Its application has no host test before the fixture. The resolver
         # discovers the test classpath from sources present at lock time.
@@ -371,20 +381,27 @@ def ranking(samples):
     return sorted(table, reverse=True)
 
 
+def label(case):
+    # Keep the original keys for consumers of metrics.json.
+    if case.endswith("-body"):
+        return case.removesuffix("-body") + "-string"
+    return "compose-string" if case == "compose" else case
+
+
 def report(samples):
     print("| Case | Gradle s | Main s | Candidate s | Seconds over half | Candidate vs main |")
     print("|---|---:|---:|---:|---:|---:|")
     for gap, case, mid, values in ranking(samples):
         delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
         cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in TOOLS)
-        print(f"| {case} | {cells} | {gap:+.3f} | {delta:+.1f}% |")
+        print(f"| {label(case)} | {cells} | {gap:+.3f} | {delta:+.1f}% |")
     print("\nAll pairs in execution order, seconds. Each cell gives wall time and sampled peak MiB.\n")
     print("| Round | Case | First | Second | Third |")
     print("|---|---|---|---|---|")
     for i, session in enumerate(samples, 1):
         for case in session["gradle"]:
             cells = [f'{tool} {rows[case]["seconds"]:.3f} / {rows[case]["peak_mib"]}' for tool, rows in session.items()]
-            print(f"| {i} | {case} | " + " | ".join(cells) + " |")
+            print(f"| {i} | {label(case)} | " + " | ".join(cells) + " |")
 
 
 def race():
@@ -392,23 +409,27 @@ def race():
         raise RuntimeError("hosted runners only")
     app, runner = os.environ["APP"], int(os.environ["RUNNER_INDEX"])
     temp = Path(os.environ["RUNNER_TEMP"])
-    arms = prepare_projects(app, temp)
+    app_only = os.getenv("APP_ONLY") == "true"
+    structural = os.getenv("STRUCTURAL") == "true"
+    if app_only and structural:
+        raise ValueError("choose one focused suite")
+    arms = prepare_projects(app, temp, structural)
     for arm in arms.values():
         arm.warm()
     trials = tune(arms["gradle"])
     samples = []
     reverse = os.getenv("REVERSE") == "true"
-    app_only = os.getenv("APP_ONLY") == "true"
+    final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
     for r in range(1, 6):
-        session = {tool: arms[tool].session(r, app_only) for tool in order(r - 1, runner + reverse)}
+        session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
                 raise ValueError("candidate differs from main at " + case)
-        main.build("clean", r, clean=True, same="app-signature" if app_only else "manifest")
+        main.build("clean", r, clean=True, same=final)
         shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
-        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only,
+        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
                       main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
                       tuning=trials, setting=arms["gradle"].setting, samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")

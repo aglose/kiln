@@ -70,6 +70,38 @@ class LocalRace(unittest.TestCase):
         self.assertEqual(table[0][3]["candidate"], [11, 12, 999, 14, 10])
         self.assertEqual(table[-1][0], -4)
 
+    def test_structural_edits_accumulate_one_change_and_markers_in_all_fixtures(self):
+        import local_structure as edits
+        from local_race import label
+        self.assertEqual(label("compose"), "compose-string")
+        self.assertEqual(label("middle-body"), "middle-string")
+        for app in PROJECTS:
+            base = self.fixture(app)
+            if app in PREVIEWS:
+                write(base.preview, "package test\n@Composable\n" + edits.PREVIEW_START[app] + "\n}\n")
+            structure = edits.StructuralEdits(base)
+            paths = [*structure.files.values(), base.preview]
+            for revision in range(1, 6):
+                for case in edits.CASES:
+                    before = {p: p.read_text() for p in paths}
+                    structure.change(case, revision)
+                    changed, = [p for p in paths if p.read_text() != before[p]]
+                    source = changed.read_text()
+                    self.assertIn(edits.marker(case, revision), source)
+                    if "statements" in case:
+                        self.assertIn(f"val trimmed{revision} = value.trim()", source)
+                        self.assertIn(f"value = trimmed{revision} +", source)
+                    elif "function" in case:
+                        self.assertEqual(source.count("fun added"), revision)
+                    else:
+                        self.assertEqual(source.count(".localRaceTag("), before[changed].count(".localRaceTag(") + 1)
+                    if changed != base.preview:
+                        self.assertEqual('@Suppress("unused")' in source, case.endswith("-annotated"))
+                    with self.assertRaises(ValueError):
+                        structure.change(case, revision)
+            for case in edits.CASES:
+                self.assertTrue(any(edits.marker(case, 1) in p.read_text() for p in paths))
+
     def test_reject_stale_apk_and_filtered_test(self):
         apk = self.folder / "app.apk"
         with ZipFile(apk, "w") as z:
