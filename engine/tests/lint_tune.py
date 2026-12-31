@@ -35,6 +35,7 @@ def variant(**change):
 
 
 PLANS = {
+    "symbols": {"today": TODAY, "symbols": variant(memo="all")},
     "inline": {"today": TODAY, **{f"hot {size}": variant(extra=[*SWEEP, f"-XX:FreqInlineSize={size}"]) for size in (100, 40, 70)}},
     "profile": {"today": TODAY, "profiled": variant(profile=True)},
     "at-once": {"today": TODAY, "one": variant(at_once=1, heap=2048), "two": variant(at_once=2, heap=3072), "four": variant(at_once=4, heap=5120)},
@@ -60,6 +61,16 @@ def instrumented(memo):
         nonlocal text
         assert text.count(old) == 1, old
         text = text.replace(old, new)
+    if memo == "all":
+        put("Object symbol, Object module", "Object symbol, Object module, Class<?> kind, Object access")
+        put("q.module == module;", "q.module == module && q.kind == kind && q.access == access;")
+        put("if (!(symbol instanceof org.jetbrains.kotlin.analysis.api.symbols.KaFunctionSymbol)\n                || !", "if (!")
+        put("var project = session.getContainingModule(symbol).getProject();", """var module = session.getUseSiteModule();
+        var project = module.getProject();
+        var access = symbol instanceof org.jetbrains.kotlin.analysis.api.symbols.KaPropertySymbol
+                && context instanceof org.jetbrains.kotlin.psi.KtExpression expr
+                ? org.jetbrains.uast.kotlin.BaseKotlinInternalUastUtilsKt.readWriteAccess(expr) : null;""")
+        put("new Question(fir.getFirSymbol(), session.getUseSiteModule())", "new Question(fir.getFirSymbol(), module, symbol.getClass(), access)")
     put("public final class LintJobs {", """public final class LintJobs {
     private static final PrintStream LOG = System.err;
     private static void threads() throws IOException {
