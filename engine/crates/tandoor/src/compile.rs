@@ -1272,7 +1272,9 @@ impl Engine {
                 // Neither attempt may leave a reusable step on failure.
                 self.forget(&step)?;
                 let version = if emit { &abi_id } else { &step };
-                self.metro_compile(&at, q, edit, &mut why, version).map(|(answer, checked)| {
+                let reuse_contributions = self.p.kotlin_version == "2.4.21"
+                    && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
+                self.metro_compile(&at, q, edit, &mut why, version, reuse_contributions).map(|(answer, checked)| {
                     snapshot = checked;
                     answer
                 })

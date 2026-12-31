@@ -1,5 +1,6 @@
 """Time incremental Metro builds and compare every module and APK with clean builds."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ def write(path, text):
     path.write_text(text, encoding="utf-8")
 
 
-def project(root, count):
+def project(root, count, *, compose=False):
     write(root / "tandoor.xdl", """project {
   name "metro"
   defaultVariant "debug"
@@ -41,6 +42,10 @@ def project(root, count):
 }}
 """)
     deps = ", ".join(f":projects.{name}" for name in features)
+    options = ', options ["interop-include-javax-annotations": "true"]' if compose else ""
+    plugin = "\n  compose { addLibraries false }" if compose else ""
+    if compose:
+        deps += ', "androidx.compose.runtime:runtime:1.11.4"'
     write(root / "app/tandoor.xdl", f"""androidApplication {{
   namespace "demo.app"
   applicationId "demo.app"
@@ -48,7 +53,7 @@ def project(root, count):
   versionName "1"
   targetSdk 36
   buildTypes [debug: {{ unsigned true }}]
-  metro {{ version "1.6.0" }}
+  metro {{ version "1.6.0"{options} }}{plugin}
   dependencies {{ implementation [:projects.core, {deps}] }}
 }}
 """)
@@ -188,16 +193,75 @@ def run(root, args):
         assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
 
 
+def contributions(root):
+    """A plain edit must leave the plugin's contribution set intact for the next edit."""
+    project(root, 4, compose=True)
+    src = root / "app/src/main/kotlin"
+    graph = """package demo.app
+import dev.zacsweers.metro.*
+@DependencyGraph(AppScope::class) interface AppGraph { val entries: Set<Runnable> }
+"""
+    for i in range(8):
+        write(src / f"Entry{i}.kt", f"""package demo.app
+import dev.zacsweers.metro.*
+@ContributesIntoSet(AppScope::class) @Inject class Entry{i} : Runnable {{
+    override fun run() {{ println("entry") }}
+}}
+""")
+    edit(root, graph, 0, 0, "Int", "Clock", 0)
+    write(src / "Reader.kt", "package demo.app\nfun read() = title()\n")
+    entry = src / "Entry0.kt"
+    title = src / "Title.kt"
+    original = entry.read_text()
+    build(root, "contributions")
+    flags = ["--locked", "--offline"]
+    expected = []
+    for label, value, annotated in [
+        ("plain", 1, False), ("again", 2, False), ("annotated", 2, True),
+        ("post-annotation", 3, True), ("signature", 4, True), ("post-signature", 5, True),
+    ]:
+        arg = "arg: Int = 0" if value >= 4 else ""
+        write(title, f'package demo.app\nfun title({arg}): String = "Welcome {value}"\n')
+        write(entry, original.replace("entry", "edited") if annotated else original)
+        _, _, outputs = build(root, label, *flags)
+        steps = json.loads((root / ".tandoor/why.json").read_text())["modules"][":app"]
+        step = next(s for s in steps if s["step"] == ":app kotlin")
+        fanout = step["fanout"]
+        assert fanout["mode"] == "incremental", step
+        if label in ("annotated", "signature"):
+            assert fanout["compiled"] >= 8, step
+        else:
+            assert fanout["rounds"] == [1] and fanout["compiled"] == 1, step
+        expected.append((label, title.read_text(), entry.read_text(), outputs))
+    for label, text, contribution, outputs in expected:
+        write(title, text)
+        write(entry, contribution)
+        shutil.rmtree(root / ".tandoor/debug")
+        _, _, clean = build(root, "clean " + label, *flags)
+        assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
+
+
+@contextmanager
+def workspace():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
+        try:
+            yield root
+        finally:
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--files", type=int, default=120)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--check-steps", action="store_true", help="check undo, redo and cache misses")
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp).resolve()
-        os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
-        os.environ.pop("CI", None)  # Exercise the warm server, including in CI.
-        try:
-            run(root, parser.parse_args())
-        finally:
-            subprocess.run(["tandoor", "stop"], cwd=root, check=True)
+    args = parser.parse_args()
+    os.environ.pop("CI", None)  # Exercise the warm server, including in CI.
+    with workspace() as root:
+        run(root, args)
+    if args.check_steps:
+        os.environ["TANDOOR_KOTLIN_FANOUT"] = "1"
+        with workspace() as root:
+            contributions(root)

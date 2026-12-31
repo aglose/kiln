@@ -58,6 +58,26 @@ pub struct Outside {
     pub witnesses: Vec<String>,
 }
 
+// Kotlin 2.4.21 unconditionally adds the previous plugin sources to *every*
+// round and deletes their generated outputs. For a single neutral edit to a
+// plain file, keep this table and the corresponding outputs together. The
+// caller has already verified the digest of the entire IC tree. Never parse
+// or rewrite individual entries in Kotlin's persistent maps.
+fn plain_body(request: &Msg, edit: &Edit) -> bool {
+    if edit.outside.is_some() || !edit.files.is_empty()
+        || request.get("libs-same") != Some("true") || request.get("removed").is_some()
+    { return false; }
+    let mut files = request.list("modified");
+    let Some(file) = files.next() else { return false };
+    files.next().is_none() && file.ends_with(".kt")
+        && fs::read(file).is_ok_and(|s| !s.contains(&b'@'))
+}
+
+fn only_modified(request: &Msg, answer: &Msg) -> bool {
+    answer.get("rounds") == Some("1") && answer.list("round-size").eq(["1"])
+        && answer.list("compiled").eq(request.list("modified"))
+}
+
 /// Per source below `dir` its [`shape::frame`].
 pub fn frames(dir: &Path, r: &Rec, old: Option<&Rec>) -> BTreeMap<String, String> {
     r.files.iter().filter(|(file, _)| file.ends_with(".kt") && Path::new(file).starts_with(dir)).filter_map(|(file, digest)| {
@@ -213,6 +233,7 @@ impl Engine {
         edit: Edit,
         why: &mut String,
         version: &str,
+        reuse_contributions: bool,
     ) -> Res<(Answer, Option<String>)> {
         let mut check_abi = false;
         let mut attempt = request.clone().with("verify-metro", "true");
@@ -227,8 +248,28 @@ impl Engine {
                     .with("rename-to", to);
             }
         }
-        let verified = self.worker()?.call(attempt).ok().filter(|a| {
-            !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
+        let worker = self.worker()?;
+        let plugins = at.join("ic/caches-jvm/compilerPluginFiles");
+        let saved = at.join("ic/previous-compilerPluginFiles");
+        let isolated = reuse_contributions
+            && plugins.join("sources-referenced-by-plugins.tab").is_file()
+            && plain_body(&request, &edit)
+            && !saved.exists() && fs::rename(&plugins, &saved).is_ok();
+        if isolated {
+            // Require the compiler itself to confirm the one-file round,
+            // even when the user has not requested diagnostics.
+            if attempt.get("fanout").is_none() { attempt = attempt.with("fanout", "true"); }
+            check_abi = true;
+        }
+        let result = worker.call(attempt);
+        drop(worker);
+        // Kotlin may itself fall back to rebuilding and clear the entire IC
+        // directory. If the old table is lost, discard the trial and all its
+        // caches below. The compiling marker stays set throughout.
+        let restored = !isolated || (remove(&plugins).is_ok() && fs::rename(&saved, &plugins).is_ok());
+        let verified = result.ok().filter(|a| {
+            restored && !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
+                && (!isolated || only_modified(&request, &a.msg))
         });
         if let (Some(answer), Some(outside)) = (&verified, &edit.outside) {
             // Whatever changed in the module's own declarations must be out of Metro's sight as well.
@@ -244,7 +285,7 @@ impl Engine {
                 }
             }
         } else if let Some(answer) = verified {
-            // Import changes can affect types outside the body. Reuse this
+            // Imports and isolated edits must preserve the ABI. Reuse this
             // snapshot when indexing the result so it is taken just once.
             let checked = if check_abi {
                 let tools = Msg::default()
@@ -261,7 +302,9 @@ impl Engine {
             if !check_abi || checked.is_some() {
                 // Publish diagnostics only once the entire batch is accepted.
                 self.publish_warnings(&answer);
-                why.push_str(if edit.files.is_empty() {
+                why.push_str(if isolated {
+                    ", incremental Kotlin for Metro body edit, reused unchanged contributions"
+                } else if edit.files.is_empty() {
                     ", incremental Kotlin for Metro body edit"
                 } else {
                     ", incremental Kotlin for Metro reference change"
@@ -289,6 +332,19 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn isolated_body_requires_one_matching_file_in_one_confirmed_round() {
+        let request = Msg::default().with("modified", "Body.kt");
+        let round = Msg::default().with("rounds", "1").with("round-size", "1");
+        assert!(!only_modified(&request, &Msg::default()));
+        assert!(!only_modified(&request, &round));
+        assert!(!only_modified(&request, &round.clone().with("compiled", "Other.kt")));
+        let ok = round.with("compiled", "Body.kt");
+        assert!(only_modified(&request, &ok));
+        assert!(!only_modified(&request, &ok.clone().with("compiled", "Other.kt")));
+        assert!(!only_modified(&request, &ok.with("round-size", "1")));
+    }
 
     #[test]
     fn shared_lookups_require_complete_rows_and_java_order() {

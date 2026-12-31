@@ -47,6 +47,8 @@ A Kotlin compiler invocation can attach a `fanout` object. `sources` counts the 
 
 Restores have no compiler measurement. A retry is flagged and omits the actual file counts because its discarded trial may already have done work. Missing, ambiguous or unsupported compiler reports leave counts absent. Never interpret missing data as zero. The engine does not record the compiler's raw debug log or absolute source paths in this object.
 
+With Kotlin 2.4.21 and Metro 1.6.0, `reused unchanged contributions` means a body edit compiled a single unannotated source. Kotlin normally includes sources referenced by compiler plugins in every round. For this trial Tandoor keeps the previous plugin file table aside with its outputs intact, then restores the table. It requires an intact incremental cache, unchanged dependencies and references, the expected one-file round, verified lookups and an unchanged Kotlin ABI. Tandoor checks the round even when diagnostics are off. A failed check discards the trial and triggers a full compile. Annotated files, changed names, signatures and edits requiring extra delegation sources retain the ordinary compiler path.
+
 ## Verify a build against a clean build
 
 ```sh
