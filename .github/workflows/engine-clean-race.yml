@@ -9,7 +9,7 @@ on:
     inputs:
       app: { description: Application, type: choice, options: [all, homesafe, kotlinconf], default: all }
       cases: { description: "all, or a list of debug,optimized,bundle,lint,stability. Only HomeSafe has stability", type: string, default: all }
-      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune], default: both }
+      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune, pages], default: both }
       tandoor: { description: Commit or branch of the Tandoor engine, type: string, default: main }
       caches: { description: "job: both states of the cache, or only builds with the usual one", type: choice, options: [both, usual], default: both }
       runners: { description: How many runners for each case, type: choice, options: ['1', '2', '3', '4'], default: '2' }
@@ -19,6 +19,7 @@ permissions: { contents: read }
 
 jobs:
   rules:
+    if: inputs.kind != 'pages'
     name: Test the harness
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -197,3 +198,50 @@ jobs:
           filled=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | startswith("Fill the caches")) | .completed_at] | max // ""')
           python3 -B harness/engine/tests/clean_race.py caches caches.tsv "$started" "$([[ "$REF" == "$MAIN" ]] && echo main || echo branch)" "$filled" |
             while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done
+
+  pages:
+    if: inputs.kind == 'pages'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        runner: [0, 1]
+        app: [homesafe]
+    env:
+      APP: homesafe
+      CASE: lint
+      RUNNER_INDEX: ${{ matrix.runner }}
+      GRADLE_USER_HOME: /home/runner/gradle-homesafe-${{ github.run_id }}
+    steps:
+      - *harness
+      - *source
+      - *java
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: baseline, ref: '99a8cecfee66b0662d836ea53b824e2107065cd9' }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: tandoor, ref: "${{ inputs.tandoor }}" }
+      - name: Build both engines
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for dir in baseline tandoor; do
+            touch "$dir/engine/crates/tandoor/src/lint.rs"
+            cargo build --locked --release --manifest-path "$dir/engine/Cargo.toml" -p tandoor
+            cp "$CARGO_TARGET_DIR/release/tandoor" "$RUNNER_TEMP/engine/$dir"
+          done
+          ! cmp -s "$RUNNER_TEMP/engine/baseline" "$RUNNER_TEMP/engine/tandoor"
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          grep 'model name' /proc/cpuinfo | head -1
+      - name: JVM with kernel huge-page policy unavailable in an isolated mount namespace
+        run: |
+          sudo -n unshare --mount --propagation private -- bash -ec '
+            mount -t tmpfs tmpfs /sys/kernel/mm/transparent_hugepage
+            test ! -e /sys/kernel/mm/transparent_hugepage/enabled
+            "$1/bin/java" -Xlog:pagesize -XX:+UseTransparentHugePages -version
+          ' bash "$JAVA_HOME"
+      - name: Three clean rounds with Gradle
+        run: python3 -Bu harness/engine/tests/lint_pairs.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: "lint-pages-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
