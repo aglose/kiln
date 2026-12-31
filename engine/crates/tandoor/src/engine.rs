@@ -424,7 +424,7 @@ impl Engine {
         // R8 is alone and gets what the JVM had. D8 works beside the JVM with Kotlin.
         let heap = crate::test::megabytes(Some(self.heap())); let heap = if shrink { heap } else { heap / 2 };
         fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
-        let w = Worker::run(std::process::Command::new(file).args([format!("-Xmx{heap}m"), "-Xss8m".into()]), &self.dir.join("program.log")).map_err(err(file))?;
+        let w = Worker::run(std::process::Command::new(file).args([format!("-Xmx{heap}m"), "-Xss8m".into(), crate::native::STRICT.into()]), &self.dir.join("program.log")).map_err(err(file))?;
         for dir in self.compiler.dirs.lock().unwrap().iter() { write(&dir.join("program.pid"), w.pid().to_string().as_bytes())?; }
         if w.call(Msg::step("ping")).is_err() { return Err(format!("{} does not run here", file.display())); }
         Ok(w)

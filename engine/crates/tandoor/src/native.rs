@@ -8,6 +8,9 @@ use std::{fs, io::Read, path::{Path, PathBuf}, sync::{Mutex, OnceLock}, thread::
 
 /// `off`, or the path of a program to use instead of a released one, for whoever makes them.
 pub const VARIABLE: &str = "TANDOOR_NATIVE";
+/// Code compiled ahead of time finds by name only what was listed when it was made. Without this, a lookup of anything else could go on with
+/// less than a JVM finds, and R8 would write another r8.json. With it the program ends, and the JVM does the step.
+pub const STRICT: &str = "-XX:MissingRegistrationReportingMode=Exit";
 /// What is in the programs besides the jars of the tool `d8`.
 const SOURCES: [&str; 9] = [include_str!("../../../worker/native/tandoor/Native.java"), include_str!("../../../worker/src/tandoor/ClassFiles.java"), include_str!("../../../worker/src/tandoor/D8Tool.java"),
     include_str!("../../../worker/src/tandoor/Dex.java"), include_str!("../../../worker/src/tandoor/R8Tool.java"), include_str!("../../../worker/src/tandoor/Shrink.java"),

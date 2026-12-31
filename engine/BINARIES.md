@@ -67,6 +67,9 @@ The program is used only if all of this is true:
 - The machine is Linux x64 with AVX2 (x86-64-v3) and 16 GB of memory, and the build is one-shot. In a server that stays, the JVM is warm.
 - The step changes no classes with Hilt, Firebase or JaCoCo, `TANDOOR_JAVA_OPTIONS` is not set, and nobody set `TANDOOR_NATIVE=off`.
 
+Code compiled ahead of time finds classes, fields and resources by name only if they were listed when it was made. The programs are
+strict about that: a lookup of anything else ends the process instead of finding less than a JVM would.
+
 If the program does not start, dies or answers with an error, the JVM does the step again. So errors and warnings are always
 those of the jar, and a program can cost time but not a build. `TANDOOR_NATIVE=/path/to/program` uses a program that is not in the list.
 

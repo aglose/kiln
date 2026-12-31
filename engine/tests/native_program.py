@@ -26,7 +26,7 @@ def check(tmp):
     java = Path(env["JAVA_HOME"])
     (tmp / "classes").mkdir()
     class_path = native_program.compile_classes(project, tmp / "classes", java)
-    run = f'"{env["NATIVE_PROGRAM"]}" "$@"' if env.get("NATIVE_PROGRAM") else f'"{java}/bin/java" "$@" -cp "{class_path}" tandoor.Native'
+    run = f'"{env["NATIVE_PROGRAM"]}" "$@"' if env.get("NATIVE_PROGRAM") else f'"{java}/bin/java" -XX:+IgnoreUnrecognizedVMOptions "$@" -cp "{class_path}" tandoor.Native'
     note = f'echo $$ >> "{tmp}/$(basename "$0").started"; '
     programs = {
         "off": "off",
