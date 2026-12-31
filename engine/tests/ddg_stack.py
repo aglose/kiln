@@ -17,8 +17,8 @@ def lookup_rows(output, root):
     # Compare all hashes and distinguish an empty set from an unknown row.
     # Source names include the checkout or generated-output path.
     result = {}
-    for names in output.glob("playDebug/*/names"):
-        if not names.is_file():
+    for names in output.glob("playDebug/**/names"):
+        if not names.is_file() or names.parent.name.endswith("@test"):
             continue
         module = names.relative_to(output).as_posix()
         with names.open("rb") as f:
@@ -69,6 +69,9 @@ def session(arm, revision):
             if case.endswith("-body"):
                 marker = f"local_{case.split('-')[0]}_{revision}_body"
             rows[case] = arm.build(case, revision, marker=marker, same="warm" if case == "undo" else None)
+            if case == "app-signature" and arm.tool in ("candidate", "delegates", "main"):
+                arm.app_rows = lookup_rows(Path(arm.env["TANDOOR_OUT"]), arm.root)
+                arm.app_inputs = {e.files[k]: e.files[k].read_bytes() for k in ("middle", "low")}
         return rows
     finally:
         arm.stop()
@@ -95,12 +98,28 @@ def main():
                 for case, digest in main.hashes.items():
                     if arms[tool].hashes[case] != digest:
                         raise ValueError(f"{tool} differs from main at {case}")
-        main.build("clean", r, clean=True, same="low-signature")
-        clean = temp / f"clean-{r}"
-        expected = lookup_rows(clean, main.root)
-        for tool in (("main",) if screen else ("delegates", "candidate")):
-            compare(lookup_rows(Path(arms[tool].env["TANDOOR_OUT"]), arms[tool].root), expected)
-        shutil.rmtree(clean)
+        for case in ("app-signature", "low-signature"):
+            # Check the app-only edit before any library changes and again
+            # after the complete sequence. Never reuse warm outputs.
+            before = {f: (f.read_bytes(), f.stat()) for f in main.app_inputs}
+            try:
+                if case == "app-signature":
+                    for f, data in main.app_inputs.items():
+                        f.write_bytes(data)
+                main.build("clean", r, clean=True, same=case)
+                clean = temp / f"clean-{r}"
+                expected = lookup_rows(clean, main.root)
+                for tool in (("main",) if screen else ("delegates", "candidate")):
+                    arm = arms[tool]
+                    actual = arm.app_rows if case == "app-signature" else lookup_rows(Path(arm.env["TANDOOR_OUT"]), arm.root)
+                    print(tool, case)
+                    compare(actual, expected)
+                shutil.rmtree(clean)
+            finally:
+                if case == "app-signature":
+                    for f, (data, stat) in before.items():
+                        f.write_bytes(data)
+                        os.utime(f, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         samples.append(rows)
         result = dict(app="duckduckgo", runner=runner, screen=screen, app_only=True, samples=samples,
                       revisions={t: os.getenv(t.upper()+"_SHA") for t in ENGINES},

@@ -225,6 +225,9 @@ class Arm:
                 row["steps"] = profile(data["steps"])
                 if self.edits.app == "duckduckgo":
                     row["app"] = app_profile(data["steps"])
+                    for label, name in (("middle", "duckchat-impl"), ("low", "common-utils")):
+                        row[label] = app_profile([{**s, "step": s["step"].replace(":" + name + " ", ":app ")}
+                                                  for s in data["steps"] if s["step"].startswith(":" + name + " ")])
                 digest = sha256(apk)
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")

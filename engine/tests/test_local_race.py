@@ -263,3 +263,40 @@ class LocalRace(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "order"):
                 import_duckduckgo(None, tree)
             pause.assert_not_called()
+
+
+class Stack(unittest.TestCase):
+    def test_lookup_rows_compare_paths_unknown_empty_and_changed_hashes(self):
+        from ddg_stack import lookup_rows
+        import struct
+
+        def rows(root, count, name=1):
+            out = root / "outputs"
+            for module in ("app", "duckchat-impl", "common-utils"):
+                at = out / "playDebug" / module
+                at.mkdir(parents=True, exist_ok=True)
+                with (at / "names").open("wb") as f:
+                    for path in (root / "src/Test.kt", at / "ksp/Generated.kt"):
+                        key = bytes(path)
+                        f.write(struct.pack(">H", len(key)) + key + struct.pack(">i", count))
+                        f.write(struct.pack(">q", name) * count)
+            return lookup_rows(out, root)
+
+        with TemporaryDirectory() as folder:
+            a, b = Path(folder) / "a", Path(folder) / "b"
+            self.assertEqual(rows(a, 1), rows(b, 1))
+            self.assertNotEqual(rows(a, 1), rows(b, 1, 2))
+            self.assertNotEqual(rows(a, 0), rows(b, -1))
+
+    def test_app_prefix_then_libraries_and_reversed_order(self):
+        from ddg_stack import ENGINES, LIBRARY, session
+        from local_race import APP_CASES, columns
+        from unittest.mock import Mock
+        paths = {"gradle": {}, **dict.fromkeys(ENGINES)}
+        self.assertEqual(order(0, 1, columns([paths])), ("gradle", *ENGINES)[::-1])
+        arm = Mock(tool="gradle", hashes={})
+        arm.build.return_value = {"seconds": 1}
+        self.assertEqual(tuple(session(arm, 1)), (*APP_CASES, *LIBRARY))
+        self.assertEqual([call.args[0] for call in arm.build.call_args_list],
+                         ["restart", "warm", "unchanged", *APP_CASES, *LIBRARY])
+        arm.stop.assert_called_once()
