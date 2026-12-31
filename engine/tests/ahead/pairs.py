@@ -1,5 +1,5 @@
 """Whole clean builds: Gradle, Tandoor as it is today and Tandoor with the program, in changing order on one runner."""
-import hashlib, json, os, sys
+import hashlib, json, os, sys, subprocess, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -36,9 +36,23 @@ def main():
     rounds, rows, made_first = int(os.environ.get("ROUNDS", "3")), [], {}
     names = os.environ["SETTINGS"].split(",")
     flip = int(os.environ.get("RUNNER_INDEX", "1")) % 2
-    for name in ("gradle", "off"):     # fills the downloads of both tools, and is not counted
-        if name in names:
-            build(name, offline=False)
+    build("off", offline=False)
+    race.fresh("tandoor")
+    race.forget_derived()
+    env = dict(race.environment("tandoor"), GRAALVM_HOME=os.environ["GRAALVM_HOME"],
+               TANDOOR=str(Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor"), VARIANT=race.config()[3])
+    before = time.monotonic()
+    # HomeSafe is private. Only forward fixed diagnostics and timings.
+    result = subprocess.run([sys.executable, "-Bu", native_program.__file__, "make", race.APP, PROGRAM, race.MODULE[app]],
+                            capture_output=True, env=env, timeout=4800)
+    for line in result.stdout.decode(errors="replace").splitlines():
+        if line.startswith("PROBE "):
+            print(line)
+    if result.returncode:
+        sys.exit("could not train strictly")
+    print("Built in", round(time.monotonic() - before, 1))
+    race.stop_all()
+    build("gradle", offline=False)
     for i in range(rounds):
         for name in names[:: 1 if (i + flip) % 2 else -1]:
             output, stats = build(name)
@@ -53,6 +67,9 @@ def main():
                            resource_logs=sum(p.endswith("/r8/resources.txt") for p in diff),
                            r8_metadata=sum(p.endswith("/r8/r8.json") for p in files),
                            metadata_changes=sum(p.endswith("/r8/r8.json") for p in diff),
+                           mapping_changed=any(p.endswith("/mapping.txt") for p in diff),
+                           dex_changed=sum(p.endswith(".dex") for p in diff),
+                           report_changes=sum("/r8/" in p for p in diff),
                            warnings_changed="warnings" in diff,
                            apk_changed=any(p.endswith(".apk") for p in diff))
                 events = [line for f in (race.APP / ".tandoor").rglob("native-counts") for line in f.read_text().splitlines()]
@@ -62,6 +79,8 @@ def main():
             rows.append(row)
             print(json.dumps(row), flush=True)
             Path("pairs.json").write_text(json.dumps(rows, indent=1))
+            if row.get("fallback") or (name == "program" and not row["shrink"]):
+                sys.exit("native shrink did not complete")
     if not all(r.get("same", True) for r in rows) or not all(r["native"] == (r["setting"] == "program") for r in rows if "native" in r):
         sys.exit("outputs differ, or the program was not used")
 
@@ -70,10 +89,6 @@ def build(name, offline=True):
     tool = "gradle" if name == "gradle" else "tandoor"
     setting["native"] = PROGRAM if name == "program" else "off"
     race.fresh(tool)
-    if name == "program":
-        expected = Path("/home/runner/native/released.txt").read_text().split()[0]
-        if native_program.key(native_program.jars(race.APP, "d8")) != expected:
-            raise race.Failed("program and lock disagree")
     race.forget_derived()
     race.settle()
     output, stats = race.measured(race.APP, race.environment(tool), [*SMALL, *race.command(tool, offline, engine="tandoor")], name)

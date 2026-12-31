@@ -41,7 +41,7 @@ fn runs_here() -> bool {
 }
 /// Steps that the program has, without changes to classes that need more jars of the project.
 pub fn suits(m: &Msg) -> bool {
-    m.get("step").is_some_and(|s| ["dex", "dex-merge", "global-synthetics", "l8", "shrink", "l8-classes", "l8-shrink"].contains(&s))
+    m.get("step").is_some_and(|s| ["shrink"].contains(&s))
         && !m.0.iter().any(|(k, _)| ["hilt", "perf", "jacoco", "tool"].contains(&k.as_str()))
 }
 

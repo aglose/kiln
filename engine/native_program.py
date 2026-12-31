@@ -152,13 +152,17 @@ def clean_build(project, program, folder, variant, args, **env):
     store.mkdir()
     (store / "files").symlink_to(files_store())
     env = dict(os.environ, TANDOOR_NATIVE=str(program), TANDOOR_CACHE="off", TANDOOR_STORE=str(store), TANDOOR_OUT=str(folder / "out"), **env)
-    extra = ["--unsigned"] if variant == "release" else []
+    extra = []
     r = subprocess.run([os.environ["TANDOOR"], "build", *args, "--variant", variant, "--once", "--locked", *extra], cwd=project, env=env, text=True, capture_output=True)
+    events = [item for file in (folder / "out").rglob("native-counts") for item in file.read_text().splitlines()]
+    print("PROBE shrink", events.count("shrink"), "failed", events.count("failed"), "status", r.returncode)
     for log in (folder / "out").rglob("program.log"):
         # The program ends when it looks up something that nobody listed, and Java does the step again. Here that is a mistake.
         if re.search(r"Missing\w*Registration", log.read_text(errors="replace")):
-            raise RuntimeError(f"{program} lacks something:\n{log.read_text(errors='replace')[:3000]}")
-    if r.returncode:
+            text = log.read_text(errors="replace")
+            print("PROBE registration", sorted(set(re.findall(r"Missing\w*Registration\w*|META-INF/services/javax\.xml\.[a-zA-Z.]+|javax\.xml\.[a-zA-Z.]+", text)))[:10])
+            raise RuntimeError("missing registration")
+    if r.returncode or not events.count("shrink") or events.count("failed"):
         raise RuntimeError(f"the {variant} build with {program} failed:\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
     return outputs(folder)
 
@@ -181,7 +185,7 @@ def compare(usual, made, what):
 
 def check(project, program, args):
     with tempfile.TemporaryDirectory(prefix="native-program-") as tmp:
-        for variant in ("debug", "release"):
+        for variant in (os.environ["VARIANT"],):
             # With a mark for each start, because Tandoor would hide a program that does not run.
             mark = Path(tmp) / "started"
             wrapped = script(Path(tmp) / f"program-{variant}", f'echo >> "{mark}"; "{Path(program).resolve()}" "$@"')
@@ -205,7 +209,7 @@ def make(project, out, args):
         (tmp / "classes").mkdir()
 
         def builds(program, name):
-            for variant in ("debug", "release"):
+            for variant in (os.environ["VARIANT"],):
                 clean_build(project, program, tmp / f"{name}-{variant}", variant, args)
                 shutil.rmtree(tmp / f"{name}-{variant}")
 
@@ -222,7 +226,10 @@ def make(project, out, args):
         builds(script(tmp / "trace", f'"{graal}/bin/java" "-agentlib:native-image-agent=config-output-dir={tmp}/config/$$" -XX:+IgnoreUnrecognizedVMOptions "$@" -cp "{class_path}" tandoor.Native'), "trace")
         configs = [str(Path(f).parent) for f in wait_for(tmp / "config", "*/reachability-metadata.json")]
         (tmp / "records").mkdir()
-        (tmp / "records/reachability-metadata.json").write_text(json.dumps(records(on_disk(project, "d8"))))
+        metadata = records(on_disk(project, "d8"))
+        metadata["resources"] = [{"glob": "META-INF/services/javax.xml.stream.XMLInputFactory"}]
+        (tmp / "records/reachability-metadata.json").write_text(json.dumps(metadata))
+        print("PROBE recorded XML lookup", any("XMLInputFactory" in (Path(d) / "reachability-metadata.json").read_text() for d in configs))
         configs.append(str(tmp / "records"))
         # What is hot.
         (tmp / "profiles").mkdir()
@@ -230,8 +237,6 @@ def make(project, out, args):
         builds(script(tmp / "train", f'"{slow}" "$@" "-XX:ProfilesDumpFile={tmp}/profiles/$$.iprof"'), "train")
         profiles = wait_for(tmp / "profiles", "*.iprof")
         program = image("program", "-O3", f"--pgo={','.join(profiles)}")
-        with open(program, "rb") as source, open(f"{out}.gz", "wb") as target, gzip.GzipFile("", "wb", 9, target, 0) as packed:
-            shutil.copyfileobj(source, packed)
         shutil.copy2(program, out)
 
 

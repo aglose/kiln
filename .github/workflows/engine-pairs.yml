@@ -1,64 +1,48 @@
-name: Program pairs
+name: Strict R8 on the locked project with XML service tracing
 on:
-  push: { branches: [bench/native-parity-check], paths: [engine/tests/ahead/pairs.json] }
-permissions: { contents: read, actions: read }
+  push: { branches: [bench/native-r8-xml], paths: [.github/workflows/engine-pairs.yml, engine/tests/ahead/pairs.json] }
+permissions: { contents: read }
 jobs:
-  plan:
+  verify:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        app: [homesafe, kotlinconf]
     runs-on: ubuntu-24.04
-    outputs: { jobs: "${{ steps.p.outputs.jobs }}" }
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false }
-      - id: p
-        run: echo "jobs=$(jq -c . engine/tests/ahead/pairs.json)" | tee -a "$GITHUB_OUTPUT"
-      - run: |
-          mkdir engines
-          cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
-          cp engine/target/release/tandoor engines/tandoor
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: engine, path: engines/, retention-days: 7 }
-  pairs:
-    needs: plan
-    strategy: { fail-fast: false, max-parallel: 1, matrix: { include: "${{ fromJSON(needs.plan.outputs.jobs) }}" } }
-    name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.runner }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 155
     env:
       APP: ${{ matrix.app }}
-      CASE: ${{ matrix.case }}
-      RUNNER_INDEX: ${{ matrix.runner }}
-      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
-      PROGRAM: /home/runner/program
-      SETTINGS: ${{ matrix.settings }}
-      SMALL: ${{ matrix.small }}
+      CASE: optimized
+      PROGRAM: /home/runner/local-r8
+      SETTINGS: gradle,off,program
+      RUNNER_INDEX: 1
+      GRADLE_USER_HOME: /home/runner/private-gradle
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: { persist-credentials: false, path: harness }
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
           ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
           path: source
           persist-credentials: false
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with: { distribution: temurin, java-version: 21 }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: { name: engine, path: "${{ runner.temp }}/engine" }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: matrix.from != ''
-        with: { name: "native-${{ matrix.app == 'homesafe' && '9.6.0-alpha08' || '9.3.3' }}", path: /home/runner/native, run-id: "${{ matrix.from }}", github-token: "${{ github.token }}" }
-      - run: |
-          chmod +x "$RUNNER_TEMP"/engine/*
+      - name: Compile the engine and check the pinned toolchain
+        run: |
+          set -euo pipefail
           lscpu | grep 'Model name'
-          [ -d /home/runner/native ] || exit 0
-          gunzip -c /home/runner/native/tandoor-native-linux-x64.gz > "$PROGRAM" && chmod +x "$PROGRAM"
-          case "$APP" in
-            homesafe) expected=4b6934330311bdf0282a7401f029c9b978256cb60311e93a001d4ff513d11d6b ;;
-            kotlinconf) expected=b2adbf036f7302ebafd8eb4287ebbc595fbdcc5291bfec96f08b272ba99d0786 ;;
-            *) exit 1 ;;
-          esac
-          echo "$expected  /home/runner/native/tandoor-native-linux-x64.gz" | sha256sum -c
-      - run: python3 -Bu harness/engine/tests/ahead/pairs.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/graalvm.tar.gz" https://download.oracle.com/graalvm/25/archive/graalvm-jdk-25.0.4_linux-x64_bin.tar.gz
+          echo "76007c309f821aaf435bce63162ea0395587fc77350801c81643fe7feea37276  $RUNNER_TEMP/graalvm.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/graalvm" "$RUNNER_TEMP/engine"
+          tar -xzf "$RUNNER_TEMP/graalvm.tar.gz" -C "$RUNNER_TEMP/graalvm" --strip-components 1
+          echo "GRAALVM_HOME=$RUNNER_TEMP/graalvm" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/engine" >> "$GITHUB_PATH"
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+      - name: Trace and compile locally, then race with byte checks
+        run: python3 -Bu harness/engine/tests/ahead/pairs.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
-        with: { name: "pairs-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.runner }}", path: pairs.json, retention-days: 30 }
+        with: { name: "measurements-${{ matrix.app }}", path: pairs.json, retention-days: 30 }
