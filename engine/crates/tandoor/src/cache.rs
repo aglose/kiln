@@ -1313,6 +1313,10 @@ mod tests {
             let e = Engine::open(project, Lock::default(), variant, ":core", std::sync::Arc::new(own)).unwrap();
             if cache { e.actions.begin(true).unwrap(); }
             let action = || { let mut k = e.action("test")?; k.add("empty", [empty.to_string()]); Some(k.done()) };
+            // The pre-diagnostics entry may still be in use by an older engine.
+            let old = e.shared_path("dex", &empty.to_string()).join("classes.dex");
+            let first = made.get() == 0;
+            if first { write(&old, b"old").unwrap(); }
             // A jar with the same checksum can come from another cache in this checkout.
             let jar = if store.ends_with("moved") { e.store.gradle.join("x/lib/1/sum/lib.jar") } else { store.join("files/sum/lib.jar") };
             let warning = format!("{}:pkg/Test.class: warning\nline 2", jar.display());
@@ -1327,6 +1331,7 @@ mod tests {
                 e.publish_warnings(&answer);
                 Ok(answer)
             }).unwrap();
+            if first { assert_eq!(fs::read(&old).unwrap(), b"old"); }
             let mut expected = BTreeSet::new();
             if !empty {
                 expected.insert(warning);
