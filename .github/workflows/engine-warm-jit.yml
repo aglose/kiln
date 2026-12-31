@@ -2,7 +2,7 @@ name: Compiler JVM from a snapshot
 on:
   push: { branches: [bench/clean-kotlin-jit], paths: [engine/tests/jit/warm-plan.json] }
 permissions: { contents: read }
-concurrency: { group: warm-kotlin, cancel-in-progress: true }
+concurrency: { group: "warm-kotlin-${{ github.sha }}", cancel-in-progress: false }
 jobs:
   plan:
     runs-on: ubuntu-24.04
