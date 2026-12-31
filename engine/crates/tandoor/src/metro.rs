@@ -1,12 +1,12 @@
 //! Kotlin attaches plugin reads without a location to every compiled source.
 //! Partial compilation can omit those reads when the graph lives elsewhere.
 use crate::{
-    engine::{Engine, Rec, Res},
-    files::remove,
+    engine::{Engine, Rec, Res, Ver},
+    files::{err, remove},
     shape,
     worker::{Answer, Msg},
 };
-use std::{fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, fs, path::Path};
 
 /// In Rec.files order. Keep the ordinary content hash for generated sources,
 /// Java, and everything outside the small grammar in shape::metro_bodies.
@@ -44,6 +44,30 @@ pub struct Edit {
     // Package names are needed when an explicit import replaces a
     // same-package function, or vice versa.
     files: Vec<(String, String, Changes)>,
+    /// For any other edit of ordinary functions, here or in a dependency.
+    pub outside: Option<Outside>,
+}
+
+/// An edit that Metro cannot have looked at. Every source of the last whole
+/// compile has the names that plugins read without a location. None of them may
+/// change. Some unchanged sources are compiled along: what a plugin newly reads
+/// would be recorded for them, too.
+#[derive(Debug, PartialEq)]
+pub struct Outside {
+    every: HashSet<u64>,
+    pub witnesses: Vec<String>,
+}
+
+/// Per source below `dir` its [`shape::frame`].
+pub fn frames(dir: &Path, r: &Rec, old: Option<&Rec>) -> BTreeMap<String, String> {
+    r.files.iter().filter(|(file, _)| file.ends_with(".kt") && Path::new(file).starts_with(dir)).filter_map(|(file, digest)| {
+        if let Some(o) = old.filter(|o| o.files.get(file) == Some(digest)) {
+            return o.frames.get(file).map(|f| (file.clone(), f.clone()));
+        }
+        let text = fs::read_to_string(file).ok()?;
+        if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
+        Some((file.clone(), shape::frame(&text)?))
+    }).collect()
 }
 
 type Changes = std::collections::BTreeSet<(String, String)>;
@@ -93,10 +117,35 @@ pub fn eligible(old: &Rec, new: &Rec, keys: &[String]) -> Option<Edit> {
         let (package, changes) = substitutions(a, b)?;
         files.push((file.clone(), package, changes));
     }
-    Some(Edit { files })
+    Some(Edit { files, outside: None })
 }
 
 impl Engine {
+    /// The same sources, with changes in ordinary functions only, and
+    /// dependencies in which no name changed that a plugin may have read.
+    pub fn outside_metro(&self, at: &Path, m: &str, old: &Rec, new: &Rec, taken: &BTreeSet<String>) -> Res<Option<Edit>> {
+        let changed: Vec<&String> = new.files.iter().filter(|(f, h)| old.files.get(*f) != Some(*h)).map(|x| x.0).collect();
+        if old.key != new.key || !old.files.keys().eq(new.files.keys())
+            || changed.iter().any(|f| !new.frames.contains_key(*f) || old.frames.get(*f) != new.frames.get(*f)) { return Ok(None); }
+        let names = self.names(m);
+        if !names.known() || names.every.is_empty() { return Ok(None); }
+        let diff = self.changed_names(&old.saw, &new.saw, &self.kotlin_tools()?)?;
+        let diff = diff.get().unwrap().as_ref().map_err(String::clone)?;
+        if !names.every.is_disjoint(diff) { return Ok(None); }
+        let path = at.join("names");
+        let Ok(rows) = crate::lookups::rows(&fs::read(&path).map_err(err(&path))?, Path::new("/dev/null")) else { return Ok(None) };
+        // The smallest ones that nothing in this edit concerns.
+        let mut calm: Vec<(usize, &String)> = rows.iter().filter_map(|(file, row)| {
+            let row = row.as_ref().filter(|row| !row.is_empty())?;
+            (file.ends_with(".kt") && new.files.contains_key(file) && !changed.contains(&file) && !taken.contains(file)
+                && !row.iter().any(|h| diff.contains(h))).then_some((row.len(), file))
+        }).collect();
+        calm.sort_unstable();
+        let witnesses: Vec<String> = calm.into_iter().take(2).map(|x| x.1.clone()).collect();
+        if witnesses.is_empty() { return Ok(None); }
+        Ok(Some(Edit { files: vec![], outside: Some(Outside { every: names.every.clone(), witnesses }) }))
+    }
+
     /// The caller owns the busy marker. Nothing is indexed, cached or made
     /// available to downstream steps until this check or the retry succeeds.
     pub fn metro_compile(
@@ -109,6 +158,7 @@ impl Engine {
     ) -> Res<(Answer, Option<String>)> {
         let mut check_abi = false;
         let mut attempt = request.clone().with("verify-metro", "true");
+        for file in edit.outside.iter().flat_map(|o| &o.witnesses) { attempt = attempt.with("witness", file); }
         for (file, package, changes) in &edit.files {
             for (from, to) in changes {
                 check_abi |= from.starts_with('*') || from.contains(" as ") || to.contains(" as ");
@@ -122,7 +172,20 @@ impl Engine {
         let verified = self.worker()?.call(attempt).ok().filter(|a| {
             !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
         });
-        if let Some(answer) = verified {
+        if let (Some(answer), Some(outside)) = (&verified, &edit.outside) {
+            // Whatever changed in the module's own declarations must be out of Metro's sight as well.
+            let tools = Msg::default().all("compiler", request.list("compiler")).all("plugin", request.list("plugin"));
+            if let Some(old) = self.ver(version) {
+                let snap = self.snapshot(&at.join("kotlin"), &tools)?;
+                let one = |snap: &str| [(version.to_string(), Ver { snap: snap.into(), ..Default::default() })];
+                let diff = self.changed_names(&one(&old.snap), &one(&snap), &tools)?;
+                if diff.get().unwrap().as_ref().map_err(String::clone)?.is_disjoint(&outside.every) {
+                    self.publish_warnings(answer);
+                    why.push_str(", incremental Kotlin for an edit outside Metro");
+                    return Ok((verified.unwrap(), Some(snap)));
+                }
+            }
+        } else if let Some(answer) = verified {
             // Import changes can affect types outside the body. Reuse this
             // snapshot when indexing the result so it is taken just once.
             let checked = if check_abi {

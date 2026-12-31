@@ -1093,7 +1093,10 @@ impl Engine {
         let metro_inputs = if metro_ic && incremental {
             crate::metro::inputs(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref())
         } else { None };
-        let metro_edit = old.as_ref().zip(metro_inputs.as_ref())
+        if metro_inputs.is_some() {
+            r.frames = crate::metro::frames(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref());
+        }
+        let mut metro_edit = old.as_ref().zip(metro_inputs.as_ref())
             .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
         // Changes that Metro does not let through still require a whole
         // compile, which wrappers make long. Keep an exact result for undo in the same bounded history as the application.
@@ -1102,6 +1105,9 @@ impl Engine {
             ksp::delegated_sources(&at.join("ksp"), &r)?
         } else { Some(BTreeSet::new()) };
         let delegation = together.as_ref().is_none_or(|files| !files.is_empty());
+        if let (None, Some(o), Some(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
+            metro_edit = self.outside_metro(&at, &m.path, o, &r, files)?;
+        }
         let old = match old {
             Some(o) if together.is_none() => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
@@ -1118,7 +1124,8 @@ impl Engine {
             other => other,
         };
         let include = |modified: &mut Vec<String>| {
-            let more: Vec<String> = together.iter().flatten().filter(|f| !modified.contains(f)).cloned().collect();
+            let witnesses = metro_edit.iter().filter_map(|e| e.outside.as_ref()).flat_map(|o| &o.witnesses);
+            let more: Vec<String> = together.iter().flatten().chain(witnesses).filter(|f| !modified.contains(f)).cloned().collect();
             modified.extend(more);
         };
         if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }

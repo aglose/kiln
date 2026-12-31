@@ -88,6 +88,7 @@ def project(root, metro, external):
     write(src / "Helper.kt", helper())
     write(src / "Other.kt", "package edits.lib\nclass Other { fun text(): String = \"other\" }\n")
     if metro:
+        write(src / "Other.kt", (src / "Other.kt").read_text().replace("class Other", "@dev.zacsweers.metro.Inject class Other"))
         write(src / "Graph.kt", """package edits.lib
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Inject
@@ -127,9 +128,16 @@ def check(root, metro, external):
         "    val banana: Long\n", "    val banana: Long\n    fun zebra(): String\n")
     edits = [("body", src / "Helper.kt", helper(2)),
              ("body again", src / "Helper.kt", helper(3))]
+    # The wrapper mentions this class, so Kotlin compiles it again.
+    edits.append(("signature", src / "Helper.kt", helper(3, "    fun more(): Int { return 1 }\n")))
+    if metro:
+        graph = src / "Graph.kt"
+        edits += [("signature again", src / "Helper.kt", helper(4, "    fun more(x: Int): Int { return x }\n")),
+                  ("graph", graph, graph.read_text().replace("class Greeting", "class Greeting(val other: Other) { }")),
+                  ("injected function", graph, graph.read_text().replace(
+                      "class Greeting", "class Greeting(val other: Other) { fun text(): String { return other.text() } }")),
+                  ("signature after graph", src / "Helper.kt", helper(5))]
     if not metro:
-        # The wrapper mentions this class, so Kotlin compiles it again.
-        edits.append(("signature", src / "Helper.kt", helper(3, "    fun more(): Int { return 1 }\n")))
         if not external:
             edits.append(("supertype", src / "Parent.kt", PARENT.replace("    fun walnut", "    fun aaa(): Int\n    fun walnut")))
     if not external:
@@ -141,7 +149,7 @@ def check(root, metro, external):
         why, files = build(root, f"{name}, {label}")
         reason = why.get(":lib kotlin")
         assert reason, why
-        if label.startswith("body") or not metro:
+        if label.startswith(("body", "signature", "injected")) or not metro:
             assert "full compilation" not in reason, reason
         done.append((label, {f: f.read_text() for f in root.glob("*/src/main/kotlin/*.kt")}, files))
     for label, sources, files in done:

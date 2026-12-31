@@ -331,6 +331,7 @@ def run(root, args):
     graph_time = graph_class.stat().st_mtime_ns
     partial = "incremental Kotlin for Metro body edit"
     full = "full compilation for module-wide Metro lookups"
+    outside = "incremental Kotlin for an edit outside Metro"
     flags = ["--locked", "--offline"]
     assert not build(root, "unchanged", *flags)[1]
     edits = [("warmup", data(1), False)]
@@ -342,7 +343,7 @@ def run(root, args):
     times = []
     for label, text, ksp in edits:
         write(source, text)
-        expect = (full if ksp else partial) if args.check_steps else None
+        expect = (outside if label == "signature" else full if ksp else partial) if args.check_steps else None
         elapsed, steps, outputs = build(root, label, *flags, expect=expect)
         assert ":app kotlin" in steps
         if args.check_steps:

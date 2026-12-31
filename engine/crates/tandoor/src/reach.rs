@@ -19,21 +19,27 @@ pub fn class(c: &str) -> u64 {
 /// Every name a module looked up. `None` inside: for some file it is not known.
 pub struct Names {
     all: Option<HashSet<u64>>,
+    /// The names that every source looked up. Whatever a compiler plugin reads without a location is among them.
+    pub every: HashSet<u64>,
     pub index: Option<crate::lookups::Index>,
 }
 impl Names {
     pub fn read(b: &[u8]) -> Result<Names, String> {
         let bad = || "the file with the names a module uses is damaged".to_string();
-        let mut all = HashSet::new(); let mut i = 0;
+        let mut all = HashSet::new(); let mut every: Option<HashSet<u64>> = None; let mut i = 0;
         while i < b.len() {
             let l = u16::from_be_bytes(b.get(i..i + 2).ok_or_else(bad)?.try_into().unwrap()) as usize; i += 2 + l;
             let n = i32::from_be_bytes(b.get(i..i + 4).ok_or_else(bad)?.try_into().unwrap()); i += 4;
-            if n < 0 { return Ok(Names { all: None, index: None }); }
-            let e = i + 8 * n as usize; all.extend(b.get(i..e).ok_or_else(bad)?.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap()))); i = e;
+            if n < 0 { return Ok(Names::unknown()); }
+            let e = i + 8 * n as usize; let row = b.get(i..e).ok_or_else(bad)?.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap())); i = e;
+            all.extend(row.clone());
+            // The compiler reports nothing at all for some sources without code.
+            if n > 0 { every = Some(match every { None => row.collect(), Some(mut names) => { let row: HashSet<u64> = row.collect(); names.retain(|h| row.contains(h)); names } }); }
         }
-        Ok(Names { all: Some(all), index: None })
+        Ok(Names { all: Some(all), every: every.unwrap_or_default(), index: None })
     }
-    pub fn unknown() -> Names { Names { all: None, index: None } }
+    pub fn unknown() -> Names { Names { all: None, every: HashSet::new(), index: None } }
+    pub fn known(&self) -> bool { self.all.is_some() }
     pub fn has(&self, h: u64) -> bool { self.all.as_ref().is_none_or(|s| s.contains(&h)) }
     /// One actual match, excluding the fallback when lookup history is missing.
     pub fn matching(&self, changed: &HashSet<u64>) -> Option<u64> {

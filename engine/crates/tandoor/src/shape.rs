@@ -153,6 +153,69 @@ pub fn header_names<'a>(text: &'a str, name: &str) -> Option<std::collections::B
     }
     Some(names)
 }
+/// A source without the functions that no plugin can take for a part of its
+/// graph: those with a body and without an annotation. Their modifiers, types and
+/// bodies are left out, and so are imports whose name occurs nowhere else.
+/// `None`: something in the file is not understood.
+pub fn frame(text: &str) -> Option<String> {
+    let (package, imports, code) = metro_header(text);
+    if package.is_empty() { return None; }
+    let b = code.as_bytes();
+    let mut kept = String::with_capacity(code.len());
+    // Where the modifiers before the next word begin, and whether an annotation comes before them.
+    let (mut i, mut from, mut start, mut annotated) = (0, 0, None, false);
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() { i += 1; continue; }
+        if let Some(end) = skip(b, i) {
+            if b[i] != b'/' { start = None; annotated = false; }
+            i = end;
+            continue;
+        }
+        if b[i] == b'@' {
+            i = word(b, i + 1);
+            while matches!(b.get(i), Some(b'.' | b':')) { i = word(b, i + 1); }
+            if b.get(i) == Some(&b'<') { return None; }
+            if b.get(i) == Some(&b'(') { i = block(b, i)?; }
+            (start, annotated) = (None, true);
+            continue;
+        }
+        if !is_word(b[i]) { i += 1; start = None; annotated = false; continue; }
+        let end = word(b, i);
+        match &code[i..end] {
+            "public" | "private" | "internal" | "protected" | "override" | "open" | "final" | "suspend" | "inline"
+            | "operator" | "infix" | "tailrec" => { start.get_or_insert(i); i = end; }
+            "fun" => {
+                match body(b, end) {
+                    Some((_, close)) if !annotated => {
+                        kept.push_str(&code[from..start.unwrap_or(i)]);
+                        kept.push('\n');
+                        from = close;
+                        i = close;
+                    }
+                    _ => i = end,
+                }
+                start = None;
+                annotated = false;
+            }
+            _ => { i = end; start = None; annotated = false; }
+        }
+    }
+    kept.push_str(&code[from..]);
+    let tokens = tokens(&kept)?;
+    if tokens.contains(&"import") { return None; }
+    let mut h = Hasher::new();
+    let mut add = |part: &str| { h.update(&(part.len() as u64).to_le_bytes()); h.update(part.as_bytes()); };
+    add(package);
+    let mut used: Vec<&str> = imports.lines().filter(|line| {
+        metro_import(line).is_some_and(|(_, original, local)| original == "*" || tokens.iter().any(|t| t.trim_matches('`') == local))
+    }).collect();
+    used.sort_unstable();
+    used.into_iter().for_each(&mut add);
+    add("");
+    tokens.into_iter().for_each(&mut add);
+    Some(h.finalize().to_hex()[..32].to_string())
+}
+
 /// The end of a comment, string or character at `i`; None if there is none there.
 fn skip(s: &[u8], i: usize) -> Option<usize> {
     let r = &s[i..];
@@ -793,6 +856,27 @@ mod tests {
     }
     fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
+    #[test] fn frames_leave_out_ordinary_functions() {
+        let f = |code: &str| super::frame(&format!("package a\nimport b.Inject\nimport b.Other\n{code}"));
+        let same = |a: &str, b: &str| { assert!(f(a).is_some()); assert_eq!(f(a), f(b), "{a}\n{b}"); };
+        let differs = |a: &str, b: &str| assert_ne!(f(a), f(b), "{a}\n{b}");
+        same("", "/** new */ private suspend fun x(a: Other? = null): Int = a.b(1)\n");
+        same("@Inject class A(b: B) { val c = 1 }", "@Inject class A(b: B) {\n    override fun a(): C { return c { 1 } }\n    val c = 1 }");
+        same("class A", "class A\nfun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { x() }");
+        differs("@Inject class A(b: B)", "@Inject class A(b: B, c: C)");
+        differs("@Inject class A(b: B)", "class A(b: B)");
+        differs("interface A { fun a(): B }", "interface A { fun a(): C }");
+        differs("class A { @Provides fun a(): B { return B() } }", "class A { @Provides fun a(): C { return C() } }");
+        differs("class A { @Provides private fun a(): B { return B() } }", "class A { @Provides private fun a(): C { return C() } }");
+        differs("class A { @a.Provides(\"x\") /* y */ fun a(): B { return B() } }", "class A { }");
+        differs("fun a() { }", "fun a() { class Local }");
+        differs("fun a() = one()", "fun a() = two()");
+        // The import gives the annotation another meaning.
+        assert_ne!(super::frame("package a\nimport b.Inject\n@Inject class A"), super::frame("package a\nimport c.Inject\n@Inject class A"));
+        assert_ne!(super::frame("package a\nimport b.*\nclass A"), super::frame("package a\nimport c.*\nclass A"));
+        assert_eq!(super::frame("package a\nimport b.C\nclass A"), super::frame("package a\nimport d.E\nclass A"));
+        assert_eq!(super::frame("class A"), None);
+    }
     #[test] fn bodies_do_not_count() {
         same("fun a(): Int { return 1 }\nval x = 1", "fun a(): Int { return 2 + b { \"}${c { 1 }}\" } }\nval x = 1");
         same("class A { fun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { x() /* } */ } }", "class A { fun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { } }");

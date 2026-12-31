@@ -66,11 +66,13 @@ final class Names implements CompilerLookupTracker {
     private final Map<String, Edits> edits = new HashMap<>();
     private Set<String> modified = Set.of();
     private final boolean verify;
+    private List<String> witnesses = List.of();
 
     Names() { verify = false; }
     Names(Msg in) {
         verify = in.on("verify-metro");
         if (verify) modified = Set.copyOf(in.all("modified"));
+        witnesses = in.all("witness");
         var files = in.all("rename-file");
         for (int i = 0; i < files.size(); i++) {
             edits.computeIfAbsent(files.get(i), k -> new Edits()).add(new Change(
@@ -264,6 +266,38 @@ final class Names implements CompilerLookupTracker {
         return true;
     }
 
+    // The edit may change what ordinary code looks up. Names that all files of the
+    // last whole compile share include what plugins read without a location. A
+    // partial compile misses some of them, so the compiled files keep them all.
+    // An unchanged file reads what it did before. Anything new in its row comes
+    // from a plugin and concerns every file, so the whole module is needed.
+    private boolean verifyOutside(Map<String, long[]> previous, Set<String> sources, Map<String, long[]> updates) {
+        for (String path : sources) if (path.endsWith(".kt") && !previous.containsKey(path)) return false;
+        Set<Long> every = null;
+        for (long[] row : previous.values()) {
+            if (row == UNKNOWN) return false;
+            if (row.length == 0) continue;
+            if (every == null) every = Arrays.stream(row).boxed().collect(java.util.stream.Collectors.toSet());
+            else every.removeIf(h -> Arrays.binarySearch(row, h) < 0);
+        }
+        if (every == null) return false;
+        for (String path : witnesses) {
+            var fresh = of.get(path);
+            var old = previous.get(path);
+            if (fresh == null || old == null) return false;
+            for (long h : fresh) if (Arrays.binarySearch(old, h) < 0) return false;
+            for (long h : old) if (!fresh.contains(h) && !every.contains(h)) return false;
+        }
+        for (var entry : of.entrySet()) {
+            var row = new HashSet<>(entry.getValue());
+            if (!previous.containsKey(entry.getKey()) || row.isEmpty()) return false;
+            row.addAll(every);
+            var values = row.stream().mapToLong(x -> x).sorted().toArray();
+            if (!Arrays.equals(values, previous.get(entry.getKey()))) updates.put(entry.getKey(), values);
+        }
+        return true;
+    }
+
     // Some compilers emit no lookups for a file that only declares enum
     // entries or a literal String. Recognize only a closed grammar. Reject
     // imports, interpolation, type references, annotations and nested comments.
@@ -303,7 +337,7 @@ final class Names implements CompilerLookupTracker {
         if (merge) all.putAll(load(to));
         if (verify) {
             var updates = new HashMap<String, long[]>();
-            if (!merge || !verifyMetro(all, sources, updates)) return false;
+            if (!merge || !(witnesses.isEmpty() ? verifyMetro(all, sources, updates) : verifyOutside(all, sources, updates))) return false;
             // Keep the original bytes and mtime on lookup-neutral edits.
             if (updates.isEmpty()) return true;
             all.putAll(updates);
