@@ -84,8 +84,10 @@ inline fun label(f: (String) -> String) = f("initial")
             os.environ.pop("TANDOOR_OUT", None)
             os.environ["TANDOOR_CACHE"] = "on"
         if not ok:
-            assert "androidOnly" in str(report["errors"]), report
-            return None, None
+            errors = [error for failed in report["failed"] if failed["step"] == ":shared kotlin"
+                      for error in failed["errors"]]
+            assert len(errors) == 1 and "androidOnly" in errors[0]["message"], report
+            return None, errors
         assert report["signed"]
         step, = [s for s in report["steps"] if s["step"] == ":shared kotlin"]
         classes = current / "debug/shared/kotlin"
@@ -99,6 +101,7 @@ inline fun label(f: (String) -> String) = f("initial")
         step, result = build(clean=False, ok=ok, initial=initial)
         _, expected = build(clean=True, ok=ok)
         if not ok:
+            assert result == expected, (label, result, expected)
             print(label, "both rejected")
             return
         diff = [str(p) for p in result[1].keys() | expected[1].keys() if result[1].get(p) != expected[1].get(p)]
