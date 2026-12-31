@@ -734,6 +734,28 @@ def image():
     race_programs(RACE, "kotlinconf", {"program": [trained, *sizes]})
 
 
+def community():
+    """The free edition: no G1, no profile. Its serial collector copies less often with a larger young generation."""
+    args, m = shrink()
+    dexes = d8_steps(RACE)[1]
+    jars, api = [v for k, v in m if k == "d8"], args[args.index("-cp") + 1].split(":")[1:]
+    source, classes, config = HERE.parents[1] / "worker", WORK / "native-classes", WORK / "config"
+    subprocess.run([JAVA21 / "bin/javac", "--release", "17", "-nowarn", "-d", classes, "-cp", ":".join([*jars, *api]), source / "native/tandoor/Native.java", *(source / f"src/tandoor/{n}.java" for n in NATIVE)], check=True)
+    cp = ":".join([str(classes), *jars])
+    ce = download("https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25i6-25.0.5.1_linux-x64_bin.tar.gz", "ce")
+    lanes([ce / "bin/java", f"-agentlib:native-image-agent=config-output-dir={config}", "-Xmx6g", "-Xss8m", "-cp", cp, "tandoor.Native"], [m, *dexes[:40]], 1)
+    time.sleep(3)
+    start, exe = time.monotonic(), WORK / "community"
+    r = subprocess.run(list(map(str, [ce / "bin/native-image", "-cp", cp, "--no-fallback", "-H:+UnlockExperimentalVMOptions", f"-H:ConfigurationFileDirectories={config}", r"-H:IncludeResources=(?!.*\.class$).*",
+                       "-march=x86-64-v3", "-O3", "-o", exe, "tandoor.Native"])), capture_output=True, text=True, cwd=WORK)
+    say(what="image", setting="community", seconds=round(time.monotonic() - start, 1), code=r.returncode, mb=round(exe.stat().st_size / 1e6, 1) if exe.exists() else None, text=(r.stdout + r.stderr)[-1500:] if r.returncode else "")
+    programs = {name: [exe, "-Xmx6g", "-Xss8m", *more] for name, more in (("community", []), ("community, 2g young", ["-Xmn2g"]), ("community, 3g young", ["-Xmn3g"]))}
+    race_programs(RACE, "kotlinconf", programs)
+    capture_homesafe()
+    _, ours = shrink()
+    race_programs(HS, "homesafe", programs, lambda x: with_tools(x, ours, {"d8"}))
+
+
 def homesafe():
     """The program that only KotlinConf trained, on HomeSafe. Its R8 is KotlinConf's version, so Java gets the same jars."""
     capture_homesafe()

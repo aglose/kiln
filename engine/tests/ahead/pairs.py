@@ -18,10 +18,10 @@ def reports():
 def main():
     app, case, *_ = race.config()
     rounds, rows, made_first = int(os.environ.get("ROUNDS", "3")), [], {}
-    names = ["gradle", "off", "program"]
+    names = os.environ["SETTINGS"].split(",")
     flip = int(os.environ.get("RUNNER_INDEX", "1")) % 2
-    for name in names:                 # fills the downloads of both tools, and is not counted
-        if name != "program":
+    for name in ("gradle", "off"):     # fills the downloads of both tools, and is not counted
+        if name in names:
             build(name, offline=False)
     for i in range(rounds):
         for name in names[:: 1 if (i + flip) % 2 else -1]:
@@ -49,7 +49,7 @@ def build(name, offline=True):
     race.fresh(tool)
     race.forget_derived()
     race.settle()
-    output, stats = race.measured(race.APP, race.environment(tool), race.command(tool, offline), name)
+    output, stats = race.measured(race.APP, race.environment(tool), race.command(tool, offline, engine="later" if name == "later" else "tandoor"), name)
     race.stop_all()
     return output, stats
 
