@@ -23,7 +23,7 @@ Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run.
 
 ## Profile local and downstream KSP work
 
-Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module runs or restores KSP. It also rejects downstream KSP steps for the common-utils edit. It leaves import edits and the combined case out of that assertion. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
+Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module or any downstream module runs or restores KSP for a body edit or the single alias edit. Wildcards and the combined case can still require KSP. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
 
 ## Profile Metro edits and undo
 
@@ -31,9 +31,15 @@ Use the same setup and append `--metro` to the profiler command for a longer war
 
 The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
 
-### Local KSP reuse and cumulative savings
+### Downstream KSP after a DuckChat edit
 
-One paired run compared `438a8a0` on main with the updated PR. The same strict DuckDuckGo import, signing identity, JDK 21, three threads, 6 GiB heap and disabled action cache were used for both release binaries. Each used a fresh output directory, an initial build and a no-op before the timed edits. The table gives wall seconds and counts KSP steps on the edit, including restorations.
+The `PdfPageContextResolver` edit changed one string in one class. Kotlin's member snapshot stayed identical. The class index changed because it includes string references. The module also contained 1,422 local or anonymous classes without an exported shape. Rejecting all of those rows prevented reuse even though every one stayed identical. The dependency check now requires exact equality for those rows and compares the exported declarations for the rest.
+
+A focused replay verified that neither the edit nor its undo scheduled app KSP. The signed APK, generated files, schemas and normalized lookup rows matched `6b3cd42` at each step. DuckChat still needs the whole Kotlin compilation for generated delegation on the forward edit.
+
+### Earlier local KSP measurements
+
+One paired run compared `438a8a0` on main with `6b3cd42` on the PR. The same strict DuckDuckGo import, signing identity, JDK 21, three threads, 6 GiB heap and disabled action cache were used for both release binaries. Each used a fresh output directory, an initial build and a no-op before the timed edits. The table gives wall seconds and counts KSP steps on the edit, including restorations.
 
 | Edit | Main | PR | Undo on main | Undo on PR | KSP steps on main | KSP steps on PR |
 |---|---:|---:|---:|---:|---:|---:|
@@ -96,7 +102,7 @@ For before and after comparisons, keep the checkout, module order, CLI arguments
 
 ## Interpreting generated Kotlin delegation
 
-Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, an incremental compile always includes the generated wrappers and the module's own sources of their interfaces, with everything these interfaces can inherit from. Tandoor finds these sources by the names of the types, so a name that is declared twice brings both files. When it cannot tell which interface a wrapper uses, it compiles the whole module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `tandoor build --json`.
+Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, an incremental compile includes the local sources of the delegated interfaces and their supertypes. Outside Metro, Tandoor explicitly includes the wrappers too. With Metro, Kotlin determines which wrappers to recompile. Marking an unchanged wrapper as modified can invalidate the whole dependency graph. Tandoor finds these sources by the names of the types, so a name that is declared twice brings both files. When it cannot tell which interface a wrapper uses, it compiles the whole module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `tandoor build --json`.
 
 This covers simple delegates such as `class Wrapper(x: Api) : Api by x`, with an interface of the module or of a dependency. Generic delegates, import aliases and other syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom`, and the [delegation fixture](tests/ksp_delegates.py) edits modules with and without Metro. Both compare incremental outputs with clean builds.
 

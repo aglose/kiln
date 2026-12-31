@@ -51,7 +51,323 @@ A time or memory increase over 10% produces a warning. Two alternating pairs
 are a screening measurement. Repeat on another runner before attributing a
 small change to the engine. Correctness failures stop the run.
 
+## Clean race
+
+`gh workflow run engine-clean-race.yml --ref BRANCH -f app=all -f cases=all -f kind=both -f tandoor=COMMIT`
+races Gradle and Tandoor on clean builds. The [harness](tests/clean_race.py) builds with both tools on the same
+runner, one after the other. Two neighbouring builds make a pair, and who starts changes with every pair and every
+runner. These results are for engine
+[`514e75d`](https://github.com/aglose/tandoor/commit/514e75da176bcbacba321fca89e227b8b9b2eb70), HomeSafe
+[`5c903fa`](https://github.com/codeAbode87/HomeSafe/commit/5c903fafb2c5d3898e03519ec8501ad559c2d217) and KotlinConf
+[`2e543d6`](https://github.com/JetBrains/kotlinconf-app/commit/2e543d696f2916d1de652fd6df1772d370f7c65d)
+on GitHub's `ubuntu-24.04` runners with four processors and 16 GB. Every pair of a finished job is listed.
+Compare seconds only within a runner: the same build took up to 1.8 times as long on another one.
+
+### Downloads present, nothing else
+
+No outputs, no build cache and nothing derived from libraries: Gradle keeps its distribution, `modules-2`, JDKs and
+`~/.konan`, Tandoor keeps the files of its store. Both build offline. This is stricter than the older comparisons on
+this page, which kept converted libraries. Six pairs on two runners per case, 54 in all. Tandoor was faster in each.
+Memory is how far the machine's available memory fell, in GiB.
+
+|App|Case|Pairs|Gradle, median (range)|Tandoor, median (range)|Change, median (range)|Peak memory, Gradle / Tandoor|
+|---|---|---:|---:|---:|---:|---:|
+|HomeSafe|debug APK|6|238.0 (235–247)|154.1 (152–160)|-35.6% (-36.8 to -31.8)|6.6 / 6.4|
+|HomeSafe|optimized APK|6|540.6 (539–549)|339.5 (336–342)|-37.5% (-37.9 to -36.9)|11.7 / 4.8|
+|HomeSafe|release bundle|6|478.8 (412–536)|301.2 (260–339)|-37.0% (-37.7 to -34.8)|9.8 / 4.8|
+|HomeSafe|lint|6|326.0 (316–343)|231.2 (225–244)|-29.0% (-29.7 to -28.6)|11.8 / 9.5|
+|HomeSafe|debug APK with stability reports|6|202.9 (182–217)|143.9 (128–157)|-28.9% (-32.8 to -27.3)|6.6 / 6.0|
+|KotlinConf|debug APK|6|116.6 (109–123)|58.5 (55–62)|-49.8% (-51.5 to -47.9)|4.4 / 3.3|
+|KotlinConf|optimized APK|6|174.7 (147–202)|116.7 (99–137)|-33.1% (-33.8 to -32.2)|4.6 / 3.1|
+|KotlinConf|release bundle|6|147.9 (143–152)|98.7 (97–102)|-32.9% (-36.3 to -28.7)|4.6 / 3.2|
+|KotlinConf|lint|6|87.9 (69–107)|36.1 (28–43)|-59.3% (-59.6 to -57.7)|3.5 / 2.5|
+
+### A fresh CI job without a cache
+
+Every build starts with no downloads. The time also includes the Android SDK packages that the runner lacks and, for
+Tandoor, the download and attestation check of its program, 4 to 6 s. Checkout and `setup-java` are the same for both
+and not included. Four pairs per case for HomeSafe and eight for KotlinConf, 52 in all. Tandoor was faster in each.
+
+|App|Case|Pairs|Gradle, median (range)|Tandoor, median (range)|Change, median (range)|Peak memory, Gradle / Tandoor|
+|---|---|---:|---:|---:|---:|---:|
+|HomeSafe|debug APK|4|340.0 (305–370)|203.2 (185–219)|-40.2% (-41.1 to -39.1)|6.7 / 6.5|
+|HomeSafe|optimized APK|4|462.4 (453–473)|283.7 (272–298)|-38.3% (-40.6 to -36.9)|9.5 / 4.6|
+|HomeSafe|release bundle|4|471.6 (420–528)|282.0 (252–312)|-40.3% (-40.9 to -39.9)|9.6 / 4.6|
+|HomeSafe|lint|4|541.5 (525–558)|361.3 (361–367)|-33.3% (-35.3 to -30.1)|12.3 / 9.7|
+|HomeSafe|debug APK with stability reports|4|309.7 (260–372)|197.8 (155–236)|-37.6% (-40.5 to -34.2)|6.3 / 5.9|
+|KotlinConf|debug APK|8|150.4 (135–184)|55.6 (51–76)|-61.6% (-65.0 to -57.4)|4.1 / 3.3|
+|KotlinConf|optimized APK|8|216.8 (176–279)|122.3 (99–145)|-44.3% (-48.6 to -42.1)|4.8 / 3.1|
+|KotlinConf|release bundle|8|222.7 (213–258)|119.6 (108–146)|-45.1% (-55.5 to -42.9)|4.8 / 3.2|
+|KotlinConf|lint|8|139.4 (131–173)|43.4 (39–54)|-68.5% (-71.5 to -65.9)|3.6 / 2.7|
+
+### A fresh CI job with a cache
+
+A project's default branch filled the caches: [setup-gradle](https://github.com/gradle/actions) v6.5.0 for Gradle and
+`actions/cache` for Tandoor. Each holds what all cases of one app need: downloads and what the tool derives from
+libraries. Gradle's build cache and Tandoor's action cache are left out, as they hold outputs of the app's own modules.
+Times include restoring the cache.
+
+| Restored | HomeSafe | KotlinConf |
+|---|---:|---:|
+| Gradle: distribution, modules, transforms, generated accessors, JDK for HomeSafe | 1,116 MB | 722 MB |
+| Tandoor: `files`, unpacked and compiled libraries, and libraries converted to dex, from its store | 412 MB | 219 MB |
+
+Four pairs on two runners per case, 36 in all. Tandoor was faster in each, but by less than 10% (in bold) for
+KotlinConf's two builds with R8.
+
+|App|Case|Pairs|Gradle, median (range)|Tandoor, median (range)|Change, median (range)|Peak memory, Gradle / Tandoor|
+|---|---|---:|---:|---:|---:|---:|
+|HomeSafe|debug APK|4|236.8 (207–264)|187.3 (164–209)|-20.7% (-22.2 to -19.6)|5.9 / 6.0|
+|HomeSafe|optimized APK|4|397.8 (293–522)|293.8 (217–370)|-26.8% (-29.2 to -23.6)|8.5 / 4.9|
+|HomeSafe|release bundle|4|437.3 (401–473)|328.6 (296–347)|-26.5% (-28.5 to -20.5)|9.0 / 4.8|
+|HomeSafe|lint|4|392.5 (331–454)|314.3 (266–367)|-19.7% (-22.0 to -17.5)|11.6 / 9.2|
+|HomeSafe|debug APK with stability reports|4|228.9 (186–275)|199.0 (164–234)|-13.1% (-15.1 to -11.1)|5.7 / 5.9|
+|KotlinConf|debug APK|4|61.5 (52–75)|42.8 (36–46)|-30.4% (-38.2 to -30.1)|3.2 / 2.5|
+|KotlinConf|optimized APK|4|121.6 (97–152)|113.2 (91–134)|**-7.8%** (-11.7 to -4.1)|4.2 / 2.9|
+|KotlinConf|release bundle|4|126.6 (99–151)|112.4 (90–135)|**-9.9%** (-14.6 to -8.2)|4.1 / 2.7|
+|KotlinConf|lint|4|53.5 (47–56)|40.7 (36–44)|-22.9% (-28.9 to -17.2)|2.9 / 2.7|
+
+In KotlinConf's optimized APK and bundle both tools spend much of the time in the same R8. There Tandoor also
+downloads and checks its program (5 s), installs lint's SDK package (2 s) and runs the fatal lint check while no step
+runs (6 to 8 s).
+
+Every Tandoor build in this table found all converted libraries, 232 for HomeSafe and 212 for KotlinConf, and the
+harness stops if one does not. This matters: a store with only `files`, as HomeSafe's CI kept at this revision, makes every debug
+build convert them again. Two earlier races had that cache filled wrongly by the harness, and their numbers for builds with a cache
+are not used.
+
+### Settings
+
+Gradle has a build daemon, four workers, parallel projects and the project's own configuration cache, with
+`--no-build-cache`. The rest is the fastest that we found for each case. `kind=tune` races settings of Gradle against
+each other, twice each in mirrored order on one runner. Seconds, with the chosen settings in bold:
+
+| Case | Project's own | 6 GiB | and Kotlin in Gradle's JVM | and 512 MiB for compiled code | and only C1 |
+|---|---|---|---|---|---|
+| HomeSafe debug APK | 279.8 / 267.5 | 260.9 / 251.9 | 300.1 / 274.8 | 255.6 / 250.2 | **207.2 / 208.3** |
+| HomeSafe optimized APK | 440.4 / 450.9 | 1126.5 / 1175.1 | 439.9 / 442.4 | 404.6 / 429.4 | 456.4 / 475.0 |
+| HomeSafe lint | 371.0 / 384.7 | 360.0 / 690.2 | 436.1 / 523.6 | 348.2 / 339.2 | 401.1 / 396.8 |
+| KotlinConf debug APK | 188.2 / 161.3 | 162.6 / 148.2 | 154.5 / 160.0 | 154.6 / 150.2 | **114.7 / 122.9** |
+| KotlinConf optimized APK | 239.5 / 235.0 | 224.1 / 229.0 | 395.7 / 380.4 | 216.9 / 218.9 | **183.0 / 184.5** |
+| KotlinConf lint | 127.4 / 127.7 | 125.2 / 123.1 | 128.0 / 128.0 | 121.1 / 123.5 | **97.9 / 98.7** |
+
+For R8 and HomeSafe's lint, a separate Kotlin daemon (4 GiB, C1) next to a Gradle JVM with 6 GiB and both compilers
+was as fast or faster. On other runners, against Kotlin in Gradle's JVM with 512 MiB for compiled code:
+
+| Case | Kotlin in Gradle's JVM | Kotlin daemon with C1 |
+|---|---|---|
+| HomeSafe optimized APK | 507.4 / 501.3 | **494.8 / 494.4** |
+| HomeSafe release bundle | 550.6 / 548.0 | **550.8 / 546.8** |
+| HomeSafe lint | 396.4 / 400.3 | **369.4 / 372.7** |
+
+KotlinConf's bundle has the settings of its optimized APK, and HomeSafe's stability case those of its debug APK; these
+two were not tuned. Without more room for compiled code some builds took two to three times as long, up to 1,425 s.
+Tandoor has no settings. It chose four threads and 6 GiB on all runners.
+
+The tuning ran in [1](https://github.com/aglose/tandoor/actions/runs/52857965131),
+[2](https://github.com/aglose/tandoor/actions/runs/52859252656),
+[3](https://github.com/aglose/tandoor/actions/runs/52876279955) and
+[4](https://github.com/aglose/tandoor/actions/runs/52864323832).
+
+### What is not equal
+
+- HomeSafe's Gradle build always runs its Compose stability analyzer. Tandoor's debug, optimized, bundle and lint cases
+  do not. The case with stability reports is the equal one: there Tandoor runs the analyzer as well, with HomeSafe's own overlay.
+- HomeSafe asks Gradle for an Azul JDK 21 and Gradle downloads it. Tandoor ran on the Temurin 21 of the job.
+- KotlinConf has no stability case, because it has no analyzer.
+- HomeSafe's release bundle needs a signing key and a Firebase file. Both tools got the same made-up ones.
+- KotlinConf's Tandoor project is converted by a script. For the race it also checks a release for fatal lint findings, as
+  Gradle does by default, and keeps preview tools out of the release. HomeSafe turns that lint check off.
+
+The checks of outputs passed for every pair: classes, resources, manifests, R8's inventory and lint findings of
+HomeSafe. Two clean Tandoor builds always had the same contents. In KotlinConf two differences remain. Lint reports three
+findings with each tool, but one `UnusedResources` and one `UnusedAttribute` at other places, and
+`NotShrinkingResources` only with Gradle, while Tandoor has a second `UnusedResources`. In the optimized APK 181 entries
+besides the manifest and resource table, which agree, have other bytes, such as the baseline profile.
+
+### Where Tandoor's time goes
+
+One more build of each tool on each runner wrote down its steps. The longest chain of steps that wait for each other,
+in seconds, for both runners:
+
+| Case | Wall time | R8 | Kotlin | Other steps on the chain | No step at work |
+|---|---:|---:|---:|---:|---:|
+|HomeSafe debug APK|156 / 153|0 / 0|123 / 135|19 / 4|1 / 1|
+|HomeSafe optimized APK|341 / 336|201 / 198|126 / 122|14 / 14|1 / 1|
+|HomeSafe release bundle|333 / 270|193 / 155|123 / 99|15 / 14|1 / 1|
+|HomeSafe lint|243 / 225|0 / 0|112 / 106|3 / 3|129 / 116|
+|HomeSafe debug APK with stability reports|149 / 140|0 / 0|133 / 127|4 / 3|1 / 1|
+|KotlinConf debug APK|56 / 61|0 / 0|31 / 35|5 / 5|0 / 0|
+|KotlinConf optimized APK|132 / 98|85 / 63|31 / 23|7 / 6|8 / 6|
+|KotlinConf release bundle|99 / 97|64 / 62|23 / 23|6 / 6|6 / 6|
+|KotlinConf lint|43 / 28|0 / 0|32 / 20|2 / 2|9 / 6|
+
+R8, Kotlin, D8 and lint are the same programs that Gradle runs. Tandoor's own work is within the last two columns, but D8 and
+javac also count as "other steps", and lint and KotlinConf's fatal lint check as "no step at work".
+
+- **HomeSafe with R8.** One chain fills the build: `:resources`, `core-model`, `core-data`, `shared`, `kit`,
+  `finance`, `app`, `androidApp`, then R8. Kotlin's largest steps are `:resources` and `:finance`, 32 to 44 s each.
+  After R8 the Compose mapping takes 7 to 8 s.
+- **HomeSafe debug.** The chain is 139 to 141 of 153 to 156 s. Converting libraries and modules to dex takes 200
+  thread-seconds beside it.
+- **HomeSafe lint.** Lint starts when all Kotlin is compiled and takes 116 to 129 s, half of the build.
+- **KotlinConf debug.** The chain is only 36 to 40 of 56 to 61 s. The rest is the conversion of libraries to dex, 118 to
+  129 thread-seconds.
+- **KotlinConf with R8.** R8 takes two thirds. The fatal lint check takes 6 to 8 s in which no step runs,
+  while Gradle runs it beside other tasks.
+
+### What to fix next
+
+1. **R8**, 155 to 201 s in HomeSafe and 62 to 85 s in KotlinConf. In KotlinConf, C1 alone made Gradle's whole
+   optimized build 16% faster (217–219 to 183–185 s) and HomeSafe's slower. Tandoor always gives R8 both
+   compilers. Whether C1 helps it in small apps was not measured.
+2. **HomeSafe's Kotlin chain**, 99 to 135 s: only less work in `:resources` and `:finance` or fewer modules in a row shorten it.
+3. **HomeSafe's lint**, 116 to 129 s that start only after the last compilation.
+4. **KotlinConf's fatal lint check** beside other steps: up to 6 to 8 s, about 6%. [#124](https://github.com/aglose/tandoor/pull/124)
+   does that on large enough machines, and measured 3% less time for KotlinConf's bundle. It came after this race.
+5. **Fixed costs of a job.** Tandoor's program takes 4 to 6 s to download and check, 5% of KotlinConf's cached optimized build.
+6. **Converted libraries in the CI cache.** A job that keeps only the store's `files` converts all libraries again. Keep its `dex` folder
+   too, or the action cache.
+
+### Kotlin: what was tried and left out
+
+Three ideas to shorten the Kotlin part of clean HomeSafe builds. None saved 2%, so the engine did not change.
+
+[A profile](https://github.com/aglose/tandoor/actions/runs/52926716161) of one debug build with Kotlin's own timers,
+on a slow runner (221 s), splits the chain of modules that all others wait for. Seconds while other steps run:
+
+| Module | Frontend and IR | Lowering and class files |
+|---|---:|---:|
+| `:resources` | 49.0 | 7.3 |
+| `:core-model` | 5.2 | 2.1 |
+| `:core-data` | 12.4 | 9.1 |
+| `:shared` | 10.9 | 3.9 |
+| `:kit` | 4.0 | 2.1 |
+
+- **Work repeated for each module.** Setting up the compiler (class path, plugins) took 2.9 s for all 17 modules
+  together, of 758 s of processor time. No snapshots or caches for later builds are written with `--once`. Samples show no
+  single place in the compiler that takes much. There is nothing worth sharing.
+- **Kotlin's header mode** (`-Xheader-mode`, 2.5.0) to publish declarations early. The compiler failed in 9 of the
+  17 modules of HomeSafe. Where it did not, metadata differed from that of the full compile, except for `:resources`: private
+  members are missing, for example. That can change what consumers compile to.
+- **Declarations before classes** for modules with nothing but generated Compose resources
+  ([code](https://github.com/aglose/tandoor/tree/a73291d1e2ff9c2352bec464da3e269fdc5236e0)). The generated accessors
+  are compiled without their values first, the modules above start, and the real classes must then give the same
+  `abi.jar`. All results were the same, but the chain gets only 1 to 4 s shorter, because the second compile slows down
+  what runs next to it.
+- **Three steps at a time** instead of four, as the runners have two cores with two threads each
+  ([code](https://github.com/aglose/tandoor/commit/32035172776b012c53fd8465d5b402c27f5436c6)). In one debug pair
+  `:finance` compiled in 23 instead of 40 s, but the threads together got less done.
+- **Guessing a step's length from the size of its sources** in a first build, to start the longest chain first. A
+  simulation with measured times gave less than 1%. It was not built.
+
+Each against main at the time, three alternating pairs on one runner per case, without an action cache. Negative is
+faster. Outputs did not differ in any pair.
+
+| Change | Case | Main, median (s) | Time, each pair | Processor time, median | Peak memory, median |
+|---|---|---:|---|---:|---:|
+| [Declarations first, real compile beside them](https://github.com/aglose/tandoor/actions/runs/52929058168) | debug | 139.5 | +2.1%, +2.5%, +1.4% | +5.5% | +1.1% |
+| | optimized | 336.7 | +2.8%, +2.2%, +1.1% | +4.4% | +1.4% |
+| [Declarations first, real compile after them](https://github.com/aglose/tandoor/actions/runs/52938494918) | debug | 164.1 | +2.3%, -1.9%, -2.1% | +8.5% | +6.5% |
+| | optimized | 263.0 | -1.8%, -1.5%, +1.0% | +3.1% | +0.4% |
+| [Three steps at a time](https://github.com/aglose/tandoor/actions/runs/52944217657) | debug | 134.4 | -1.4%, +2.5%, +6.9% | -7.1% | -2.6% |
+| | optimized | 241.7 | +0.7%, +0.3%, -0.2% | -1.2% | +0.1% |
+
+**What limits it.** Main's debug builds here used 3.2 to 3.4 of the four processors on average. With all four busy from
+start to end they would take 15 to 20% less, and half of Gradle's time needs 23% less. So a better order alone cannot get
+there: the compilers and D8 have to use less processor time. In the optimized APK R8 takes about 60% of the time.
+
+### Every pair, downloads present
+
+[HomeSafe debug](https://github.com/aglose/tandoor/actions/runs/52876683691),
+[HomeSafe lint and stability](https://github.com/aglose/tandoor/actions/runs/52881972311),
+[HomeSafe optimized and bundle](https://github.com/aglose/tandoor/actions/runs/52883554117),
+[KotlinConf](https://github.com/aglose/tandoor/actions/runs/52877787466).
+
+|App|Case|Runner|Processor|Gradle (s)|Tandoor (s)|Change (%)|
+|---|---|---:|---|---|---|---|
+|HomeSafe|debug APK|0|EPYC 9V74|237.3 / 235.0 / 247.2|151.8 / 160.3 / 156.3|-36.1 / -31.8 / -36.8|
+|HomeSafe|debug APK|1|EPYC 9V74|238.3 / 238.2 / 237.7|154.1 / 154.2 / 152.4|-35.4 / -35.3 / -35.9|
+|HomeSafe|optimized APK|0|EPYC 7763|539.5 / 545.4 / 549.4|338.8 / 339.4 / 342.1|-37.2 / -37.8 / -37.7|
+|HomeSafe|optimized APK|1|EPYC 7763|539.6 / 539.3 / 541.6|340.7 / 339.6 / 336.4|-36.9 / -37.0 / -37.9|
+|HomeSafe|release bundle|0|EPYC 7763|536.3 / 531.3 / 532.5|334.0 / 339.0 / 338.3|-37.7 / -36.2 / -36.5|
+|HomeSafe|release bundle|1|EPYC 9V74|411.8 / 416.7 / 426.4|268.4 / 260.1 / 266.5|-34.8 / -37.6 / -37.5|
+|HomeSafe|lint|0|Intel(R) Xeon(R) 6973P-C|343.2 / 343.5 / 332.6|241.2 / 243.6 / 234.2|-29.7 / -29.1 / -29.6|
+|HomeSafe|lint|1|Xeon 6975P-C|316.2 / 316.3 / 319.5|225.0 / 224.9 / 228.2|-28.8 / -28.9 / -28.6|
+|HomeSafe|debug APK with stability reports|0|Xeon 6975P-C|216.9 / 216.7 / 215.6|153.3 / 155.0 / 156.7|-29.3 / -28.5 / -27.3|
+|HomeSafe|debug APK with stability reports|1|EPYC 9V45|187.0 / 182.2 / 190.2|134.5 / 128.1 / 127.7|-28.1 / -29.7 / -32.8|
+|KotlinConf|debug APK|0|EPYC 9V74|113.4 / 109.0 / 113.3|56.0 / 55.2 / 54.9|-50.6 / -49.3 / -51.5|
+|KotlinConf|debug APK|1|Xeon 8573C|119.8 / 122.7 / 119.7|62.4 / 61.1 / 61.0|-47.9 / -50.2 / -49.0|
+|KotlinConf|optimized APK|0|EPYC 7763|201.9 / 201.7 / 200.8|136.8 / 134.1 / 132.9|-32.2 / -33.5 / -33.8|
+|KotlinConf|optimized APK|1|EPYC 9V74|148.6 / 147.1 / 147.8|100.5 / 98.8 / 98.6|-32.4 / -32.9 / -33.3|
+|KotlinConf|release bundle|0|EPYC 9V74|149.5 / 151.9 / 149.2|97.9 / 96.8 / 98.4|-34.5 / -36.3 / -34.0|
+|KotlinConf|release bundle|1|Xeon 6975P-C|142.8 / 146.6 / 144.7|101.8 / 100.1 / 99.0|-28.7 / -31.7 / -31.6|
+|KotlinConf|lint|0|EPYC 7763|105.0 / 107.3 / 106.4|42.8 / 43.4 / 43.1|-59.2 / -59.6 / -59.5|
+|KotlinConf|lint|1|EPYC 9V45|69.2 / 68.7 / 70.9|29.3 / 28.5 / 28.8|-57.7 / -58.6 / -59.3|
+
+### Every pair, fresh job without a cache
+
+[Both apps](https://github.com/aglose/tandoor/actions/runs/52892963852), and
+[KotlinConf before that](https://github.com/aglose/tandoor/actions/runs/52885132796) as runners 2 and 3.
+
+|App|Case|Runner|Processor|Gradle (s)|Tandoor (s)|Change (%)|
+|---|---|---:|---|---|---|---|
+|HomeSafe|debug APK|0|EPYC 9V74|319.6 / 304.8|188.5 / 184.5|-41.0 / -39.5|
+|HomeSafe|debug APK|1|EPYC 9V74|360.4 / 369.8|219.4 / 217.8|-39.1 / -41.1|
+|HomeSafe|optimized APK|0|EPYC 9V74|452.5 / 457.3|274.6 / 271.6|-39.3 / -40.6|
+|HomeSafe|optimized APK|1|EPYC 9V74|472.7 / 467.5|298.2 / 292.7|-36.9 / -37.4|
+|HomeSafe|release bundle|0|Xeon 8573C|527.7 / 519.7|311.8 / 312.5|-40.9 / -39.9|
+|HomeSafe|release bundle|1|Xeon 6975P-C|420.4 / 423.5|252.2 / 251.8|-40.0 / -40.5|
+|HomeSafe|lint|0|EPYC 7763|524.8 / 531.5|367.0 / 361.0|-30.1 / -32.1|
+|HomeSafe|lint|1|EPYC 7763|551.5 / 558.2|361.3 / 361.3|-34.5 / -35.3|
+|HomeSafe|debug APK with stability reports|0|EPYC 9V45|261.4 / 260.1|161.2 / 154.9|-38.3 / -40.5|
+|HomeSafe|debug APK with stability reports|1|EPYC 9V74|358.0 / 372.0|235.7 / 234.4|-34.2 / -37.0|
+|KotlinConf|debug APK|0|EPYC 9V74|159.9 / 157.0|56.8 / 55.0|-64.5 / -65.0|
+|KotlinConf|debug APK|1|Xeon 6975P-C|136.8 / 136.2|53.3 / 50.5|-61.0 / -62.9|
+|KotlinConf|debug APK|2|EPYC 7763|183.9 / 175.3|76.3 / 74.6|-58.5 / -57.4|
+|KotlinConf|debug APK|3|Xeon 6975P-C|143.7 / 135.3|56.2 / 51.2|-60.9 / -62.2|
+|KotlinConf|optimized APK|0|Xeon 6975P-C|182.9 / 176.1|100.9 / 98.5|-44.8 / -44.0|
+|KotlinConf|optimized APK|1|EPYC 7763|251.9 / 242.6|144.6 / 138.7|-42.6 / -42.8|
+|KotlinConf|optimized APK|2|Xeon 6975P-C|191.1 / 182.4|106.0 / 105.6|-44.5 / -42.1|
+|KotlinConf|optimized APK|3|EPYC 7763|278.6 / 270.7|143.2 / 143.1|-48.6 / -47.2|
+|KotlinConf|release bundle|0|EPYC 9V74|242.3 / 224.7|107.9 / 107.8|-55.5 / -52.0|
+|KotlinConf|release bundle|1|EPYC 7763|255.8 / 257.7|146.0 / 144.7|-42.9 / -43.8|
+|KotlinConf|release bundle|2|EPYC 9V74|218.5 / 216.2|117.6 / 119.8|-46.2 / -44.6|
+|KotlinConf|release bundle|3|EPYC 9V74|213.1 / 220.7|119.5 / 120.2|-43.9 / -45.5|
+|KotlinConf|lint|0|EPYC 7763|172.5 / 161.6|53.7 / 54.3|-68.9 / -66.4|
+|KotlinConf|lint|1|EPYC 9V74|135.9 / 131.4|46.4 / 42.1|-65.9 / -68.0|
+|KotlinConf|lint|2|EPYC 9V45|138.4 / 141.1|39.4 / 42.2|-71.5 / -70.1|
+|KotlinConf|lint|3|EPYC 9V74|140.4 / 135.4|44.5 / 42.3|-68.3 / -68.8|
+
+### Every pair, fresh job with a cache
+
+[Both apps](https://github.com/aglose/tandoor/actions/runs/52923296233).
+
+|App|Case|Runner|Processor|Gradle (s)|Tandoor (s)|Change (%)|
+|---|---|---:|---|---|---|---|
+|HomeSafe|debug APK|0|EPYC 7763|263.6 / 260.3|208.6 / 209.2|-20.9 / -19.6|
+|HomeSafe|debug APK|1|EPYC 9V74|213.2 / 206.6|165.9 / 164.0|-22.2 / -20.6|
+|HomeSafe|optimized APK|0|EPYC 9V45|294.2 / 293.4|224.9 / 217.4|-23.6 / -25.9|
+|HomeSafe|optimized APK|1|EPYC 7763|522.1 / 501.4|369.6 / 362.8|-29.2 / -27.6|
+|HomeSafe|release bundle|0|Xeon 8573C|472.5 / 472.7|337.6 / 346.6|-28.5 / -26.7|
+|HomeSafe|release bundle|1|EPYC 9V74|402.2 / 401.4|319.6 / 295.9|-20.5 / -26.3|
+|HomeSafe|lint|0|EPYC 7763|453.7 / 444.6|359.8 / 366.8|-20.7 / -17.5|
+|HomeSafe|lint|1|EPYC 9V74|340.4 / 330.5|265.5 / 268.7|-22.0 / -18.7|
+|HomeSafe|debug APK with stability reports|0|Xeon 6975P-C|191.2 / 185.6|164.5 / 165.0|-14.0 / -11.1|
+|HomeSafe|debug APK with stability reports|1|EPYC 7763|274.6 / 266.5|233.0 / 234.0|-15.1 / -12.2|
+|KotlinConf|debug APK|0|EPYC 7763|74.9 / 66.0|46.3 / 45.8|-38.2 / -30.5|
+|KotlinConf|debug APK|1|Xeon 6975P-C|57.0 / 51.8|39.8 / 36.1|-30.1 / -30.2|
+|KotlinConf|optimized APK|0|Xeon 8573C|152.2 / 144.7|134.4 / 131.8|-11.7 / -8.9|
+|KotlinConf|optimized APK|1|EPYC 9V45|98.6 / 97.1|94.5 / 90.7|-4.1 / -6.6|
+|KotlinConf|release bundle|0|EPYC 9V45|106.6 / 98.9|91.0 / 90.3|-14.6 / -8.7|
+|KotlinConf|release bundle|1|Xeon 8573C|150.7 / 146.6|133.8 / 134.6|-11.2 / -8.2|
+|KotlinConf|lint|0|EPYC 9V45|54.4 / 47.2|38.7 / 36.4|-28.9 / -22.8|
+|KotlinConf|lint|1|EPYC 9V74|55.5 / 52.6|42.8 / 43.6|-23.0 / -17.2|
+
 ## Optimized Gradle comparison
+
+This older comparison ran Kotlin in Gradle's JVM without more room for compiled code. The [clean race](#clean-race)
+found faster settings for Gradle and should be used for clean builds.
 
 In the [two-pair run](https://github.com/aglose/tandoor/actions/runs/52772300491)
 on a four-CPU Ubuntu runner, the wrapper ran first in pair 1 and Tandoor
@@ -708,6 +1024,45 @@ limits the change to large builds and is not a measured break-even point.
 The measured policy was carried onto `297751f` after the clean debug and
 compiler-plugin cache changes landed.
 
+## Compiling for clean lint
+
+Standalone, non-vital lint can now use the [shared Kotlin compiler](DESIGN.md#sharing-the-kotlin-compiler)
+on large mixed Metro projects. This changes only how the worker loads plugins
+and compiles hot code. The [comparison](https://github.com/aglose/tandoor/commit/09a3f5a)
+ran HomeSafe at `5c903fa` against `438a8a0` on two four-CPU Linux runners
+([0](https://github.com/aglose/tandoor/actions/runs/52926820760),
+[1](https://github.com/aglose/tandoor/actions/runs/52931201219)). Each timed
+`lint :androidApp --variant debug --once --locked --json --offline` started
+from downloads alone with the action cache off, Temurin 21 and SDK tools 24.0.
+
+Median wall time fell from 229.4 to 215.2 s. The median paired change was
+−5.8%, with all six pairs faster. CPU time rose in every pair. The new
+compiler takes advantage of spare CPU early in the build, leaving less
+room to overlap analysis with compilation. The highest observed memory
+use rose from 9,730 to 10,512 MiB. The server, vital lint, two-thread
+runs and the default 3 GiB compiler heap on an 8 GiB machine keep their
+previous policy.
+
+Each cell gives base / change. The split is the creation of `LintJobs.java`
+after compiling and preparing reports. CPU is machine-wide busy time and
+memory is the largest drop in available memory sampled every 250 ms.
+
+| Runner | Pair | First | Wall (s) | Change | Before lint (s) | Lint and finish (s) | CPU (s) | Memory (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | base | 245.3 / 225.1 | -8.3% | 119.0 / 95.7 | 126.3 / 129.4 | 778.2 / 801.9 | 9730 / 10512 |
+| 0 | 2 | change | 246.5 / 229.7 | -6.8% | 118.3 / 99.1 | 128.2 / 130.7 | 782.3 / 822.8 | 9505 / 9475 |
+| 0 | 3 | base | 252.1 / 231.1 | -8.3% | 119.2 / 102.5 | 133.0 / 128.6 | 812.3 / 818.5 | 9492 / 9453 |
+| 1 | 1 | change | 211.7 / 201.5 | -4.8% | 97.8 / 86.7 | 113.9 / 114.9 | 686.6 / 732.8 | 9398 / 9516 |
+| 1 | 2 | base | 213.5 / 205.3 | -3.9% | 95.7 / 87.8 | 117.8 / 117.4 | 698.5 / 746.9 | 9513 / 9425 |
+| 1 | 3 | change | 206.6 / 201.1 | -2.6% | 97.8 / 87.2 | 108.7 / 113.9 | 667.7 / 731.1 | 9385 / 9413 |
+
+Every run reproduced the same 8,237 files on its runner, including classes,
+17 reports, their text and status, and derived baselines. The complete JSON
+including warnings matched byte for byte. Source baselines and locks stayed
+unchanged. The worker ran with C1 on the base and a 40-byte hot inlining
+limit on the change. The [compiler fixture](tests/lint_keep.py) also counts
+compiler loads with both policies.
+
 ## Lint that skips
 
 Tandoor used to analyse all 17 lint reports of HomeSafe again on every run. The
@@ -858,6 +1213,59 @@ same. Tandoor runs four on larger machines and now leaves this line out, after w
 text [was the same](https://github.com/aglose/tandoor/actions/runs/52851154506). The profiler also
 saw 5% of the time in making `NullPointerException`s. Java's own log of exceptions
 [has none](https://github.com/aglose/tandoor/actions/runs/52834539012), so that was wrong.
+
+### Hot method inlining in SDK lint
+
+With three reports running at once, Java spent about 70 CPU-seconds in
+C2 in the [flight recording experiment](https://github.com/aglose/tandoor/actions/runs/52834539012).
+K2 session creation accounted for just 2.6% of lint worker samples. Jar
+symbol resolution accounted for 5.3%, including 3.2% for properties. We
+[tried caching more symbol lookups](https://github.com/aglose/tandoor/actions/runs/52927878038/job/163863247531),
+including each distinct kind of property access. The only complete pair
+was 169.7 / 167.6 s. A second trial took 168.3 s before the final control
+stalled and we cancelled the job. We dropped this change.
+
+The [inlining screen](https://github.com/aglose/tandoor/actions/runs/52927878038/job/163863247151)
+replayed all 17 reports in opposite orders of settings. The reports, text
+and exit status matched in every replay. The job completed before the
+separate lookup experiment was cancelled.
+
+| Hot method byte limit | SDK lint (s) | CPU (s) | Peak process RSS (MiB) |
+|---|---:|---:|---:|
+| JVM default | 125.1 / 124.1 | 476 / 471 | 4755 |
+| 100 | 109.5 / 109.8 | 402 / 402 | 4714 |
+| 40 | 107.8 / 108.0 | 376 / 376 | 4710 |
+| 70 | 106.4 / 106.4 | 386 / 385 | 4680 |
+
+We chose `-XX:FreqInlineSize=70` for lint processes with at least three
+reports running side by side. An explicit user limit takes priority.
+Two-thread runs and machines with 8 GiB keep their existing settings.
+The change affects only the JVM that runs lint. Repeat the screen with
+`suite=lint-tune` and `plans=["inline"]`.
+
+The [full comparison](https://github.com/aglose/tandoor/commit/e70f4b7)
+ran against `438a8a0` on HomeSafe `5c903fa` with Temurin 21, SDK tools
+24.0 and four CPUs ([0](https://github.com/aglose/tandoor/actions/runs/52931428152),
+[1](https://github.com/aglose/tandoor/actions/runs/52934535479)).
+Each `lint :androidApp --variant debug --once --locked --json --offline`
+started from downloads only with the action cache off. Median wall time
+fell from 233.2 to 215.3 s, with a median paired change of −8.3%.
+The whole JSON including warnings, class files, 17 reports, status files
+and text matched byte for byte within each runner. Baselines and locks
+stayed unchanged.
+
+Each cell gives base / change. The split is the creation of `LintJobs.java`.
+CPU is machine-wide busy time and memory is the largest drop in available
+memory sampled every 250 ms.
+
+| Runner | Pair | First | Wall (s) | Change | Before lint (s) | Lint and finish (s) | CPU (s) | Memory (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | base | 240.9 / 219.9 | -8.7% | 118.4 / 115.6 | 122.5 / 104.4 | 771.4 / 675.8 | 9705 / 9475 |
+| 0 | 2 | change | 235.8 / 218.5 | -7.4% | 114.2 / 114.6 | 121.7 / 103.8 | 759.3 / 673.9 | 9447 / 9479 |
+| 0 | 3 | base | 236.1 / 221.4 | -6.2% | 114.5 / 115.2 | 121.6 / 106.2 | 761.6 / 682.7 | 9529 / 9528 |
+| 1 | 1 | change | 230.6 / 212.2 | -8.0% | 110.8 / 110.5 | 119.8 / 101.6 | 746.4 / 655.2 | 9353 / 8768 |
+| 1 | 2 | base | 225.1 / 203.8 | -9.5% | 108.6 / 107.3 | 116.5 / 96.4 | 730.1 / 631.2 | 9501 / 9330 |
+| 1 | 3 | change | 224.6 / 204.8 | -8.8% | 108.7 / 107.2 | 115.9 / 97.6 | 727.2 / 633.5 | 9225 / 9434 |
 
 ## Lint results from another runner
 
@@ -1082,3 +1490,54 @@ four runners. Changes are medians of pairs on each runner.
   or never hold a step back, as shown above.
 - **Splitting `:resources` or compiling against its header first** was not tried. Both add
   work, which costs time with two threads.
+
+## The setup of a CI job
+
+What a job without a cache does before its build, and how much of it the build has to wait for. "Before" fetches the engine and then
+runs `sdkmanager`, as `actions/engine` did. "After" is the action with [`sdk_packages.py`](sdk_packages.py) beside the engine and
+`ndk-later: true`. The same engine then builds the debug APK. Three pairs on each runner, in alternating order, from empty
+stores and with nothing in the page cache. Checkout and `setup-java` are not in the times. Each pair made the same APK.
+
+| App | Runner | Before, s | After, s | Change of each pair |
+|---|---|---:|---:|---|
+| HomeSafe debug | EPYC 9V74 ([A](https://github.com/aglose/tandoor/actions/runs/52927462260)) | 180.4 | 162.4 | -10.0%, -9.6%, -11.1% |
+| HomeSafe debug | Xeon 6975P-C ([B](https://github.com/aglose/tandoor/actions/runs/52931570323)) | 161.5 | 146.3 | -10.8%, -6.8%, -9.4% |
+| HomeSafe debug | EPYC 9V45 (B) | 149.2 | 131.9 | -3.6%, -12.8%, -11.6% |
+| KotlinConf debug | EPYC 9V74 (B) | 55.5 | 54.0 | -7.4%, -3.2%, -2.5% |
+| KotlinConf debug | EPYC 9V74 (B) | 59.0 | 59.2 | +2.7%, -0.9%, -3.8% |
+| KotlinConf lint | EPYC 7763 (A) | 53.1 | 49.1 | -8.4%, -9.2%, -6.2% |
+
+Seconds are medians of each side. Run A did not yet read the JDK into memory. In it KotlinConf's debug job gained nothing (+5.7%, +1.0%,
+-1.0%): `sdkmanager` had done that for the build by the way. In a second job of run A for HomeSafe the first build failed, with the
+setup as before, so that runner has no pair. Peak memory of HomeSafe's debug build was 5.8 to 6.5 GiB before and 5.1 to 6.6 after.
+
+Single packages on two runners, three installations each: the NDK took 16.7 to 23.6 s with `sdkmanager` and 5.1 to 6.0 s with the script,
+the command line tools 4.0 to 4.7 s and 0.7 to 1.2 s. All 8,995 and 305 files had the same content, links and permissions.
+With nothing to install `sdkmanager` took 8 s on a cold machine and the script 0.1 s. None of this is special to Tandoor: a job with Gradle
+that uses the script saves the same, except for the start before the NDK is there.
+
+What is left is GitHub's attestation of the engine, 3 to 5 s of waiting for the network. The download itself takes 0.3 s.
+
+### With a cache
+
+Three arms on one runner, three rounds in changing order, with `actions/cache` restoring downloads and converted libraries
+([run](https://github.com/aglose/tandoor/actions/runs/52940540503)). A: engine, `sdkmanager`, cache, one after the other. B: the action as
+above, then the cache. C: `step: start`, the cache, `step: finish`. All three have the same engine and made the same files.
+
+| Case | Runner | A, s | B, s | C, s | C against A, each round | C against B |
+|---|---|---:|---:|---:|---|---|
+| HomeSafe debug | Intel(R) Xeon(R) 6975P-C | 142.3 | 129.4 | 127.7 | -12.4%, -9.3%, -9.4% | -1.4%, -1.7%, -1.3% |
+| HomeSafe debug | AMD EPYC 7763 64-Core | 214.1 | 200.2 | 198.4 | -6.9%, -7.9%, -6.5% | -0.2%, -1.3%, -1.3% |
+| KotlinConf debug | Intel(R) Xeon(R) 6973P-C | 35.4 | 33.1 | 31.2 | -8.2%, -8.8%, -13.0% | -1.5%, -5.2%, -7.2% |
+| KotlinConf debug | AMD EPYC 7763 64-Core | 49.4 | 44.8 | 44.2 | +2.7%, -10.5%, -17.5% | -2.0%, +0.0%, -8.5% |
+| KotlinConf optimized | AMD EPYC 9V74 80-Core | 108.7 | 116.9 | 101.3 | -7.6%, -6.8%, -7.1% | -14.5%, -14.3%, -0.6% |
+| KotlinConf optimized | AMD EPYC 9V45 96-Core | 82.5 | 78.3 | 76.9 | -6.8%, -5.1%, -7.5% | -1.8%, -3.2%, +1.4% |
+
+C beat A in 17 of 18 rounds (median -7.7%) and B in 16 of 18 (median -1.6%).
+What comes before the build took 21 to 26 s in HomeSafe's A and 5 to 8 s in C, and 8 to 15 s and 5 to 8 s in KotlinConf's.
+On the EPYC 9V74, the build itself took 104 s instead of 94 s in two of B's rounds, with 10% more processor time. C runs the same build and did
+not show it, so it is probably noise, but the cause was not found.
+
+**Not worth it: downloading libraries faster, or compiling before all are there.** With an empty store, HomeSafe's 329 files (335 MB) arrive
+and are checked in 0.7 to 0.8 s, and KotlinConf's 262 (178 MB) in 0.6 to 0.9 s ([run](https://github.com/aglose/tandoor/actions/runs/52931465478)).
+Restoring them from GitHub's cache takes longer than that.

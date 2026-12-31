@@ -64,7 +64,7 @@ pub struct Delegation {
 impl Delegation {
     pub fn is_empty(&self) -> bool { self.wrappers.is_empty() }
     pub fn sources(&self, interfaces_only: bool) -> impl Iterator<Item = &String> {
-        self.wrappers.iter().filter(move |_| !interfaces_only).chain(self.interfaces.difference(&self.wrappers))
+        self.wrappers.difference(&self.interfaces).filter(move |_| !interfaces_only).chain(&self.interfaces)
     }
 }
 
@@ -280,8 +280,12 @@ impl Engine {
 fn same_declarations(before: &Classes, after: &Classes) -> bool {
     before.len() == after.len() && before.iter().all(|(name, a)| {
         after.get(name).is_some_and(|b| {
-            a.shape != "-" && !a.shape.is_empty() && a.shape == b.shape
+            // EnclosingMethod classes have no public shape. An identical
+            // row is as safe as an identical index, but a changed opaque
+            // row cannot prove that only the method body changed.
+            !a.shape.is_empty() && a.shape == b.shape
                 && a.declared == b.declared && a.supers == b.supers
+                && (a.shape != "-" || a.mentioned == b.mentioned)
         })
     })
 }
@@ -369,6 +373,12 @@ mod tests {
         put(&mut inputs, "src/Real.kt", "interface Real");
         put(&mut inputs, "src/Other.kt", "interface Other");
         assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Api.kt", "src/Base.kt", "src/Real.kt", "src/Root.kt"]);
+        // The generated file may itself declare the delegated interface.
+        let mut combined = inputs.clone();
+        put(&mut combined, "ksp/kotlin/Wrapper.kt", "interface Local\nclass Wrapper(x: Local) : Local by x");
+        let combined = delegated_sources(&output, &combined).unwrap().unwrap();
+        assert_eq!(combined.sources(true).count(), 1);
+        assert_eq!(combined.sources(false).count(), 1);
         // Not understood, or changed since it was hashed.
         let good = inputs.clone();
         put(&mut inputs, "ksp/kotlin/Wrapper.kt", "class Wrapper(x: Api<Int>) : Api<Int> by x");
@@ -433,8 +443,18 @@ mod tests {
             modify(changed.get_mut("api/Owner").unwrap());
             assert!(!same_declarations(&before, &changed));
         }
+        let mut local = before["api/Owner"].clone();
+        local.shape = "-".into();
+        let mut mixed = before.clone();
+        mixed.insert("api/Owner$1".into(), local.clone());
+        let mut edited = after.clone();
+        edited.insert("api/Owner$1".into(), local);
+        assert!(same_declarations(&mixed, &edited));
+        edited.get_mut("api/Owner$1").unwrap().mentioned.clear();
+        assert!(!same_declarations(&mixed, &edited));
+        assert!(!same_declarations(&mixed, &after));
         let mut unknown = before.clone();
-        unknown.get_mut("api/Owner").unwrap().shape = "-".into();
+        unknown.get_mut("api/Owner").unwrap().shape.clear();
         assert!(!same_declarations(&unknown, &unknown));
         let renamed = Classes::from([("api/Other".into(), before["api/Owner"].clone())]);
         assert!(!same_declarations(&before, &renamed));

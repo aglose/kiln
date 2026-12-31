@@ -238,6 +238,26 @@ mod tests {
     use crate::engine::Ver;
 
     #[test]
+    fn expression_before_a_modified_declaration() {
+        let key = |value: &str, next: &str| {
+            let source = format!("fun a(): String = \"{value}\"\n{next}");
+            shape::metro_bodies(source.as_bytes()).unwrap_or(source)
+        };
+        for prefix in [
+            "public", "private", "protected", "internal", "override", "suspend",
+            "public override suspend", "@Composable", "@Inject", "@demo.A(1, nested(2))\nprivate",
+            "// comment\n/* doc */ @Inject public",
+        ] {
+            let next = format!("{prefix} fun b() {{}}");
+            assert_eq!(key("old", &next), key("new", &next), "{prefix}");
+            assert_ne!(key("old", &next), key("old", "fun b() {}"), "{prefix}");
+        }
+        for tail in [".trim()", "+ more", "publicity fun b() {}", "infix other", "@A call()", "@A("] {
+            assert_ne!(key("old", tail), key("new", tail), "{tail}");
+        }
+    }
+
+    #[test]
     fn body_fingerprints_keep_names_and_declarations() {
         let key = |s: &str| shape::metro_bodies(s.as_bytes());
         for (a, b) in [
