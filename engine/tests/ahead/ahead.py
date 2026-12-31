@@ -363,6 +363,36 @@ def kotlin():
             say(what="Kotlin trained on kotlinconf", setting=name, text=str(e))
 
 
+def beside(m, compiler):
+    """All plugins beside the compiler, so that every module uses one and the same compiler, whatever its plugins are."""
+    return [["compiler", v] for k, v in compiler if k == "compiler"] + [["child-plugin" if k == "plugin" else k, v] for k, v in m if k != "compiler"]
+
+
+def classes(messages):
+    return sha256(repr([sorted((str(f.relative_to(value(m, "out"))), sha256(f.read_bytes()).hexdigest()) for f in Path(value(m, "out")).rglob("*") if f.is_file()) for m in messages]).encode()).hexdigest()[:16]
+
+
+def kotlin2():
+    """HomeSafe's Kotlin chain with one compiler, cold and warm from KotlinConf only."""
+    capture_homesafe()
+    args, theirs = biggest(HS, "debug")
+    _, ours = biggest(RACE, "debug")
+    fresh = lambda m: wipe(m, "out", "ic", "names")
+    c2 = [a for a in args if a != "-XX:TieredStopAtLevel=1"]
+    at = c2.index("-cp")
+    c1, c2 = args, [*c2[:at], "-XX:FreqInlineSize=40", *c2[at:]]
+    one = [beside(m, theirs[0]) for m in theirs]
+    training = [beside(m, theirs[0]) for m in ours]
+    plans = [("today", c1, [theirs]), ("C2, cold", c2, [theirs]), ("one compiler, C1, cold", c1, [one]), ("one compiler, C2, cold", c2, [one]),
+             ("one compiler, C2, after 10 x kotlinconf", c2, [training] * 10 + [one] * 3), ("one compiler, C1, after 5 x kotlinconf", c1, [training] * 5 + [one] * 2),
+             ("one compiler, C2, after 25 x kotlinconf", c2, [training] * 25 + [one]), ("today", c1, [theirs])]
+    for name, opts, rounds in plans:
+        try:
+            say(what="Kotlin", setting=name, rounds=worker(opts, rounds, fresh), outputs=classes(theirs))
+        except SystemExit as e:
+            say(what="Kotlin", setting=name, text=str(e))
+
+
 def lint():
     for f in sorted((REC / "lint").glob("*.args")):
         args = f.read_bytes().decode().split("\0")[:-1]
