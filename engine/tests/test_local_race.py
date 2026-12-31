@@ -201,3 +201,22 @@ class LocalRace(unittest.TestCase):
         with patch("local_race.build_rss", return_value=4096), patch("local_race.time.monotonic", side_effect=[0, 95]):
             with self.assertRaisesRegex(RuntimeError, "worker still running"):
                 settle()
+
+    def test_retries_only_rate_limited_imports_with_a_new_checkout(self):
+        from unittest.mock import patch
+        from local_race import import_duckduckgo
+
+        tree = self.folder / "project"
+
+        def limited(source, destination, variant):
+            destination.mkdir()
+            raise RuntimeError("HTTP 429 retry budget exhausted")
+
+        with patch("local_race.prepare", side_effect=limited), patch("local_race.time.sleep") as pause:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                import_duckduckgo(None, tree)
+            self.assertEqual(pause.call_count, 2)
+        with patch("local_race.prepare", side_effect=RuntimeError("order")), patch("local_race.time.sleep") as pause:
+            with self.assertRaisesRegex(RuntimeError, "order"):
+                import_duckduckgo(None, tree)
+            pause.assert_not_called()

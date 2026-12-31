@@ -36,6 +36,9 @@ shows the execution order and every sample, including losses.
   [DuckDuckGo profiler's strict migration](PROFILING.md), the
   [five-module KotlinConf migration](KOTLINCONF.md) with the clean race's
   Android preview dependency scopes, and the dual-build HomeSafe revision.
+  DuckDuckGo can restore the public CI job's wrapper, module downloads
+  and verified Maven Central descriptors. A rate-limited import retries
+  at most twice in a fresh checkout before timing begins.
   Each engine has its own outputs and action store. All timed commands
   are offline. Editing, Git, checking outputs and stopping daemons are
   outside the timer.

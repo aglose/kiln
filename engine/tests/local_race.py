@@ -312,14 +312,29 @@ def tune(arm):
     return trials
 
 
+def import_duckduckgo(source, tree):
+    for attempt in range(3):
+        try:
+            prepare(source, tree, "playDebug")
+            return
+        except RuntimeError as error:
+            if "HTTP 429" not in str(error) or attempt == 2:
+                raise
+            # Keep downloaded files but never reuse a partial migration.
+            shutil.rmtree(tree)
+            print("Maven rate limit during setup, waiting before a fresh import")
+            time.sleep(90 * (attempt + 1))
+
+
 def prepare_projects(app, temp):
     source = Path("source").resolve()
     tree = temp / "project"
-    os.environ.update(GRADLE_USER_HOME=str(temp / "gradle-home"), TANDOOR_STORE=str(temp / "main-store"),
+    home = "ddg-gradle" if app == "duckduckgo" else "gradle-home"
+    os.environ.update(GRADLE_USER_HOME=str(temp / home), TANDOOR_STORE=str(temp / "main-store"),
                       PATH=str(temp / "bin/main") + os.pathsep + os.environ["PATH"])
     if app == "duckduckgo":
         from duckduckgo_build import checkout
-        prepare(source, tree, "playDebug")
+        import_duckduckgo(source, tree)
         gradle = temp / "reference"
         checkout(source, gradle)
     else:
