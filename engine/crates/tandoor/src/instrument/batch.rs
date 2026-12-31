@@ -82,7 +82,7 @@ impl Builds {
             }
         }
         let first = &self.jobs[0].0;
-        let limits = Limits { at_once: first.threads, memory: first.step_memory() };
+        let limits = Limits::new(first.threads, first.step_memory());
         let result = sched::run(&plan.steps, &limits, false, |i| (plan.run[i])());
         // The scheduler joins running steps even on failure. Publish the
         // surviving records once per directory, after every writer stopped.
@@ -265,7 +265,7 @@ mod tests {
         }
         assert!(plan.steps[c].after.contains(&dex[1]));
         assert!(!plan.steps[c].after.contains(&dex[0]));
-        let runs = sched::run::<()>(&plan.steps, &Limits { at_once: 4, memory: 2600 }, false, |_| Ok(())).unwrap();
+        let runs = sched::run::<()>(&plan.steps, &Limits::new(4, 2600), false, |_| Ok(())).unwrap();
         assert_eq!(runs.len(), plan.steps.len());
         files::remove(&root).unwrap();
     }

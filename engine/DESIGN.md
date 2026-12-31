@@ -763,5 +763,5 @@ DuckDuckGo's `playDebug` variant built after accepting the reported differences 
 - **Changes that many modules really use.** Skipping does not help there; the steps themselves have to be faster.
 - **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Tandoor does it for Gradle); not tried for the compilers yet.
 - **Plugins that change classes or resources.** Each needs a step, or blocks the modules that apply it.
-- **The first build on a machine** converts every library to dex. CI should keep Tandoor's store between runs.
+- **The first build on a machine** converts every library to dex. CI should keep Tandoor's [action cache](CACHE.md) or store between runs. Where threads share cores, as on hosted runners, conversions leave one core to the other steps and start only when none of those could, because the first Kotlin modules hold up all others.
 - **Android Studio only knows Gradle.**
