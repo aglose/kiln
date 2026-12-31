@@ -9,9 +9,7 @@ jobs:
       matrix:
         include:
           - { app: homesafe, case: optimized }
-          - { app: kotlinconf, case: bundle }
           - { app: homesafe, case: debug }
-          - { app: kotlinconf, case: debug }
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env: &environment

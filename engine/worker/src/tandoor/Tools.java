@@ -26,7 +26,7 @@ public final class Tools {
             t.push(new long[]{System.nanoTime(),tm.getCurrentThreadCpuTime(), t.size()<3?os.getProcessCpuTime():0});
         } else if (!t.isEmpty()) {
             var prev=t.pop(); var name=q.pop(); long wall=System.nanoTime()-prev[0], cpu=tm.getCurrentThreadCpuTime()-prev[1];
-            if (t.size()<3 && wall>1000000 && name.matches("[a-zA-Z0-9 ()+_/-]{1,80}")) record(t.size()+" "+name+" "+wall/1000+" "+cpu/1000+" "+(os.getProcessCpuTime()-prev[2])/1000);
+            if (t.size()<3 && wall>1000000 && name.matches("[a-zA-Z0-9 ()+_/.-]{1,80}")) record(t.size()+" "+name+" "+wall/1000+" "+cpu/1000+" "+(os.getProcessCpuTime()-prev[2])/1000);
         }
     }
     public static synchronized void record(String line) {

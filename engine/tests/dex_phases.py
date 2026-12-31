@@ -5,7 +5,7 @@ env=environment("tandoor")
 env["TANDOOR_JAVA_OPTIONS"]="-javaagent:/tmp/agent.jar --add-exports=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED -Dcom.android.tools.r8.printtimes=true"
 output,stats=measured(APP,env,command("tandoor",False),"profile")
 print(stats)
-print([(kind_of(step["step"]),step.get("ms")) for step in json.loads(output)["steps"] if kind_of(step["step"])=="R8" or "compose mapping" in step["step"]])
+print([(kind_of(step["step"]),step.get("seconds")) for step in json.loads(output)["steps"] if kind_of(step["step"])=="R8" or "compose mapping" in step["step"]])
 phases=defaultdict(lambda: [0,0,0,0])
 calls=defaultdict(lambda:[0,0,0])
 for line in Path('/tmp/dex-phases').read_text().splitlines():
