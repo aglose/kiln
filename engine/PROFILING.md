@@ -21,6 +21,12 @@ python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profil
 
 Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run. The harness clones the pinned checkout into a temporary folder and uses the [same strict migration](tests/duckduckgo_build.py) as the debug comparison. It replaces the imperative config patch task in that copy, disables the proprietary font and refuses any blocking import gap. The first build needs network access. Remove the temporary checkout and caches in `$work` once you have saved the report.
 
+## Profile Metro edits and undo
+
+Use the same setup and append `--metro` to the profiler command for a longer warm sequence. Use the same profiler revision with both release binaries. This mode includes a second edit to the same app method, a redundant `toString()` call in `AutoCompleteScorer`, an alias for `HorizontalDivider` and a wildcard import in DuckChat's `PastedTextSheet`. It also applies the edits together, using the first version of the app method. Every edit must compile its target. Import-only edits can produce identical bytecode.
+
+The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
+
 ## What the numbers mean
 
 - **Initial** uses fresh project outputs. **Unchanged** must run zero steps and return the identical signed APK. Both use the same dedicated Tandoor server as the edits.

@@ -113,6 +113,42 @@ class Profile(unittest.TestCase):
     def test_edits_are_isolated_and_clean_builds_get_fresh_output_trees(self):
         self.simulate()
 
+    def test_metro_undo_and_combined_clean_reference(self):
+        for _, edits in profile.EXTRA.values():
+            for path, before, _ in edits:
+                file = self.root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                if not file.exists() or before not in file.read_text():
+                    with file.open("a") as out:
+                        out.write(before + "\n")
+        original = {p: p.read_bytes() for p in self.root.rglob("*.kt")}
+        outputs = []
+
+        @contextmanager
+        def server(root, out):
+            outputs.append(out)
+            yield out
+
+        def measure(root, session, label, **kwargs):
+            state = [p.read_bytes() for p in original]
+            if label.startswith("undo "):
+                self.assertEqual(state, list(original.values()))
+            if label in ("edit combined", "clean combined"):
+                for key in ["warning", "alias", "wildcard"]:
+                    for path, _, after in profile.EXTRA[key][1]:
+                        self.assertIn(after, (root / path).read_text())
+            if label in ("edit alias", "edit wildcard"):
+                state = list(original.values())  # imports need not change bytecode
+            return dict(label=label, sha256=state, ran=int(label != "unchanged"), _steps=[],
+                        compilers={f":{m} kotlin": {} for m in self.files})
+
+        with patch.object(profile, "server", server), patch.object(profile, "measure", measure):
+            samples = profile.profile(self.root, list(self.files), metro=True)
+        self.assertEqual(len(set(outputs)), 2)
+        self.assertEqual(len(samples), 3 + 2 * len(profile.METRO_EDITS))
+        self.assertEqual(samples[-1]["label"], "clean combined")
+        self.assertEqual(original, {p: p.read_bytes() for p in original})
+
     def test_rejects_unnecessary_app_fallback(self):
         with self.assertRaisesRegex(AssertionError, "external delegates"):
             self.simulate(fallback=True)

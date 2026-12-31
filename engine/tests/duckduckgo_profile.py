@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import mmap
@@ -32,9 +32,38 @@ EDITS = {
 }
 
 
+# Additional warm edits for --metro. An alias or wildcard may leave the
+# APK identical even though Kotlin has to check the changed source.
+EXTRA = {
+    "app again": ("app", [(EDITS["app"][0], EDITS["app"][1], "fun getItemCount(): Int = 3")]),
+    "warning": ("app", [("app/src/main/java/com/duckduckgo/app/autocomplete/api/AutoCompleteScorer.kt",
+                         "title?.lowercase()", "title?.toString()")]),
+    "alias": ("app", [(EDITS["app"][0], "import com.duckduckgo.common.ui.view.divider.HorizontalDivider",
+                        "import com.duckduckgo.common.ui.view.divider.HorizontalDivider as RowDivider"),
+                       (EDITS["app"][0], "HorizontalDivider(parent.context)", "RowDivider(parent.context)")]),
+    "wildcard": ("duckchat-impl", [("duckchat/duckchat-impl/src/main/java/com/duckduckgo/duckchat/impl/ui/"
+                                    "nativeinput/views/PastedTextSheet.kt",
+                                    "import com.duckduckgo.common.ui.setRoundCorners",
+                                    "import com.duckduckgo.common.ui.*")]),
+}
+METRO_EDITS = ["app", "app again", "duckchat-impl", "common-utils", "warning", "alias", "wildcard", "combined"]
+
+
 @contextmanager
-def edited(root, module):
-    name, old, new = EDITS[module]
+def edited(root, case):
+    with ExitStack() as changes:
+        required = set()
+        cases = [*EDITS, "warning", "alias", "wildcard"] if case == "combined" else [case]
+        for key in cases:
+            module, edits = EXTRA[key] if key in EXTRA else (key, [EDITS[key]])
+            required.add(f":{module} kotlin")
+            for name, old, new in edits:
+                changes.enter_context(replace_once(root, name, old, new))
+        yield required
+
+
+@contextmanager
+def replace_once(root, name, old, new):
     path = root / name
     before = path.read_bytes()
     if before.count(old.encode()) != 1:
@@ -183,11 +212,12 @@ def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
     apk = root / data["apk"]
     if not apk.resolve().is_relative_to(Path(env["TANDOOR_OUT"]).resolve()):
         raise RuntimeError(f"{label} built outside the expected output directory")
-    steps = {s["step"]: {"seconds": s["seconds"], "restored": s["why"].startswith("restored previous "),
+    steps = {s["step"]: {"seconds": s["seconds"], "why": s["why"], "restored": s["why"].startswith("restored previous "),
                          "delegation_fallback": "full compilation for generated Kotlin delegation" in s["why"]}
              for s in data["steps"] if s["step"].endswith((" kotlin", " ksp"))}
     row = dict(label=label, seconds=round(elapsed, 3), peak_rss_kib=rss.result(),
                sha256=sha256(apk), ran=len(data["steps"]), compilers=steps,
+               slowest=sorted(data["steps"], key=lambda s: -s["seconds"])[:8],
                _seconds={s["step"]: s["seconds"] for s in data["steps"]},
                _steps=[s["step"] for s in data["steps"]], _layout=apk_layout(apk))
     print(f"{label}: {elapsed:.3f}s, {row['peak_rss_kib'] / 1024:.1f} MiB peak RSS, "
@@ -195,7 +225,7 @@ def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
     return row
 
 
-def profile(root, modules):
+def profile(root, modules, *, metro=False):
     lock = (root / "tandoor.lock").read_bytes()
     samples = []
     expected = {}
@@ -209,27 +239,29 @@ def profile(root, modules):
         if noop["ran"]:
             raise AssertionError(f"Unchanged build ran steps: {noop['_steps'][:30]!r}")
         samples.extend((initial, noop))
-        for module in modules:
-            with edited(root, module):
-                change = measure(root, warm, f"edit {module}")
-                if f":{module} kotlin" not in change["compilers"] or change["sha256"] == initial["sha256"]:
-                    raise AssertionError(f"{module} edit failed to recompile and change the APK: {change['_steps'][:30]!r}")
-                if module == "app" and change["compilers"][":app kotlin"].get("delegation_fallback"):
+        for case in METRO_EDITS if metro else modules:
+            with edited(root, case) as required:
+                change = measure(root, warm, f"edit {case}")
+                if not required.issubset(change["compilers"]):
+                    raise AssertionError(f"{case} did not compile {required}: {change['_steps'][:30]!r}")
+                if case not in ("alias", "wildcard") and change["sha256"] == initial["sha256"]:
+                    raise AssertionError(f"{case} edit did not change the APK")
+                if case == "app" and change["compilers"][":app kotlin"].get("delegation_fallback"):
                     raise AssertionError("The app's external delegates triggered a full Kotlin compilation")
-                expected[module] = change
-            undo = measure(root, warm, f"undo {module}")
+                expected[case] = change
+            undo = measure(root, warm, f"undo {case}")
             require_same_apk(initial, undo)
             samples.extend((change, undo))
 
     # End the warm process before launching any reference build. Reuse only
     # the shared store and the signing identity, never project outputs or IC.
-    for module in modules:
-        with edited(root, module), tempfile.TemporaryDirectory(dir=root.parent) as out:
+    for case in ["combined"] if metro else modules:
+        with edited(root, case) as required, tempfile.TemporaryDirectory(dir=root.parent) as out:
             with server(root, out) as clean:
-                reference = measure(root, clean, f"clean {module}")
-            require_same_apk(expected[module], reference)
-            if f":{module} kotlin" not in reference["compilers"]:
-                raise AssertionError(f"Clean build skipped {module}: {reference['_steps'][:30]!r}")
+                reference = measure(root, clean, f"clean {case}")
+            require_same_apk(expected[case], reference)
+            if not required.issubset(reference["compilers"]):
+                raise AssertionError(f"Clean build skipped a compiler for {case}: {reference['_steps'][:30]!r}")
             samples.append(reference)
     if (root / "tandoor.lock").read_bytes() != lock:
         raise AssertionError("Profiling changed tandoor.lock")
@@ -249,20 +281,24 @@ def summary(samples, output):
 
         print(f"| {row['label']} | {row['seconds']:.3f} | {row['peak_rss_kib'] / 1024:.1f} | "
               f"{row['ran']} | {step('kotlin')} | {step('ksp')} |", file=output)
-    print("\nAll edited APKs matched clean builds. Every undo restored the initial APK.", file=output)
+    checked = ", ".join(s["label"][6:] for s in samples if s["label"].startswith("clean "))
+    if checked:
+        print(f"\nClean APK comparison passed for {checked}. Every undo restored the initial APK.", file=output)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--modules", nargs="+", choices=list(EDITS), default=list(EDITS))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--metro", action="store_true", help="Profile Metro imports and warnings and verify the combined edit")
+    mode.add_argument("--modules", nargs="+", choices=list(EDITS), default=list(EDITS))
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as workspace:
         root = Path(workspace).resolve() / "project"
         os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         prepare(args.source.resolve(), root, VARIANT)
-        samples = profile(root, args.modules)
+        samples = profile(root, args.modules, metro=args.metro)
         report = dict(revision=REVISION, variant=VARIANT, machine=platform.machine(),
                       system=platform.system(), cpu_count=os.cpu_count(),
                       tandoor_sha256=sha256(Path(shutil.which("tandoor"))),
@@ -272,7 +308,7 @@ def main():
         if path := os.getenv("GITHUB_STEP_SUMMARY"):
             with open(path, "a") as output:
                 summary(samples, output)
-        print(f"Verified {len(args.modules)} edits against clean APKs. Wrote {args.report}")
+        print(f"Verified {sum(s['label'].startswith('clean ') for s in samples)} clean APK comparisons. Wrote {args.report}")
 
 
 if __name__ == "__main__":
