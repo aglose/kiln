@@ -600,6 +600,14 @@ ANSWERS = []
 def difference(a, b):
     """How two files differ, in numbers only."""
     x, y = a.read_bytes(), b.read_bytes()
+    if a.name == "r8.json":
+        def leaves(v, at=""):
+            if isinstance(v, (dict, list)):
+                return {k: w for n, x in (v.items() if isinstance(v, dict) else enumerate(v)) for k, w in leaves(x, f"{at}.{n}").items()}
+            return {at: v if isinstance(v, (int, float, bool, type(None))) else "text of %d" % len(v)}
+        l, r = (json.loads(z) for z in (x, y))
+        ll, rr = leaves(l), leaves(r)
+        return dict(equal=l == r, keys_moved=list(ll) != list(rr) and ll.keys() == rr.keys(), leaves=[len(ll), len(rr)], changed=[[k, ll.get(k), rr.get(k)] for k in sorted(ll.keys() | rr.keys()) if ll.get(k) != rr.get(k)][:20])
     if x[:2] == b"PK":
         from zipfile import ZipFile
         l, r = ({i.filename: i for i in ZipFile(f).infolist()} for f in (a, b))
@@ -630,6 +638,8 @@ def diff():
     cp, sizes, config = ":".join([str(classes), *jars]), ["-Xmx6g", "-Xss8m"], WORK / "config"
     settings = {"JVM today": [JAVA21 / "bin/java", *args], "program": [program, *sizes], "its classes on JDK 21": [JAVA21 / "bin/java", *sizes, "-cp", cp, "tandoor.Native"],
                 "its classes on JDK 25, traced": [oracle / "bin/java", f"-agentlib:native-image-agent=config-output-dir={config}", *sizes, "-cp", cp, "tandoor.Native"]}
+    if os.environ.get("QUICK"):
+        settings = {n: settings[n] for n in ("JVM today", "program")}
     kept = {}
     for name, command in settings.items():
         clean_outputs([m])
@@ -647,6 +657,8 @@ def diff():
             g = folder / f.relative_to(kept["JVM today"])
             if f.is_file() and f.name != "resources.txt" and (not g.is_file() or f.read_bytes() != g.read_bytes()):
                 say(what="differs", setting=name, file=str(f.relative_to(kept["JVM today"])), **(difference(f, g) if g.is_file() else {"missing": True}))
+    if os.environ.get("QUICK"):
+        return
     time.sleep(5)
     found = json.loads(next(config.glob("reachability-metadata.json")).read_text())
     ours = lambda n: bool(re.match(r"(\[?L?)?(java|javax|jdk|sun|kotlin|kotlinx|com\.android\.tools|tandoor)\b", str(n)))
