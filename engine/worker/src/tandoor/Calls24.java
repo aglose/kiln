@@ -17,6 +17,13 @@ final class Calls {
             var modified = in.files("modified");
             modified.addAll(in.files("alias-witness"));
             var o = op.snapshotBasedIcConfigurationBuilder(ic, known ? new SourcesChanges.Known(modified, in.files("removed")) : SourcesChanges.Unknown.INSTANCE, in.paths("snapshot"), ic.resolve("libs.bin"));
+            // The paired flag and fragment mapping isolate shared declarations
+            // from platform classes on Kotlin 2.5's incremental classpath.
+            if (in.on("common-ic")) {
+                if (!args.contains("-Xuse-metadata-on-incremental-classpath") || args.stream().noneMatch(a -> a.startsWith("-Xfragments=")))
+                    throw new IllegalArgumentException("common source IC requires fragment metadata");
+                o.set(BaseIncrementalCompilationConfiguration.UNSAFE_INCREMENTAL_COMPILATION_FOR_MULTIPLATFORM, true);
+            }
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.ROOT_PROJECT_DIR, Path.of(in.one("root")));
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.MODULE_BUILD_DIR, Path.of(in.one("module-out")));
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.KEEP_IC_CACHES_IN_MEMORY, true);

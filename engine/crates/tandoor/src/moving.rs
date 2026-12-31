@@ -359,7 +359,8 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
     if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
     let recorded_variant = if v.is_empty() { "main".to_string() } else { v };
-    l.lists.insert("import".into(), vec![recorded_variant, comparison_stamp(&p, &l, m["gradleInputs"].as_str().unwrap_or("unknown"))]);
+    let stamp = comparison_stamp(&p, &l, m["gradleInputs"].as_str().unwrap_or("unknown"));
+    l.lists.insert("import".into(), vec![recorded_variant, stamp]);
     if l.list("gaps").is_empty() && order.is_empty() && l.list("import")[1] != "unknown" {
         jvm::record(&mut l, m);
     }
@@ -662,7 +663,8 @@ mod tests {
         let stamp = || inputs(&root, ["app"].into_iter()).unwrap();
         let imported = |p: &Project| {
             let mut lock = Lock::default();
-            lock.lists.insert("import".into(), vec!["release".into(), comparison_stamp(p, &lock, &stamp())]);
+            let expected = comparison_stamp(p, &lock, &stamp());
+            lock.lists.insert("import".into(), vec!["release".into(), expected]);
             lock
         };
         let plain = read();
@@ -742,7 +744,8 @@ mod tests {
         write(json, "initial");
         let stamp = inputs(&root, ["app"].into_iter()).unwrap();
         let mut lock = Lock::default();
-        lock.lists.insert("import".into(), vec![variant.into(), comparison_stamp(&p, &lock, &stamp)]);
+        let expected = comparison_stamp(&p, &lock, &stamp);
+        lock.lists.insert("import".into(), vec![variant.into(), expected]);
         // A release fallback does not make this variant consume src/release.
         write("app/src/release/google-services.json", "other variant");
         write(json, "updated");
@@ -814,7 +817,8 @@ mod tests {
         let mut lock = Lock::default();
         lock.pin_plugins(&read()).unwrap();
         let gradle = inputs(&root, ["lib"].into_iter()).unwrap();
-        lock.lists.insert("import".into(), vec!["main".into(), comparison_stamp(&read(), &lock, &gradle)]);
+        let expected = comparison_stamp(&read(), &lock, &gradle);
+        lock.lists.insert("import".into(), vec!["main".into(), expected]);
         assert!(!lock.text().contains("item="));
         assert!(import_notes(&read(), &lock, "main", true).unwrap().is_empty());
         write("lib/tandoor.xdl", &module.replace("item=a", "item=private"));
@@ -861,7 +865,8 @@ mod tests {
         let read = || tandoor_xdl::load(&root, &[]).unwrap();
         let gradle = inputs(&root, ["app"].into_iter()).unwrap();
         let mut lock = Lock::default();
-        lock.lists.insert("import".into(), vec!["debug".into(), comparison_stamp(&read(), &lock, &gradle)]);
+        let expected = comparison_stamp(&read(), &lock, &gradle);
+        lock.lists.insert("import".into(), vec!["debug".into(), expected]);
         assert!(!lock.text().contains("b,a"));
         let lock = Lock::parse(&lock.text()).unwrap();
         write("local.properties", "files=b,a\nunrelated=ignored");

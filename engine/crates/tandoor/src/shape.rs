@@ -106,6 +106,30 @@ fn tokens(text: &str) -> Option<Vec<&str>> {
 }
 fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
 
+/// A fragment can use property delegates but must never implement an
+/// interface by delegation. Reject ambiguous declarations and templates.
+pub fn only_property_delegates(text: &str) -> bool {
+    let Some(tokens) = tokens(text) else { return false };
+    for (i, &token) in tokens.iter().enumerate() {
+        if token.contains("${") && token.contains("by")
+            && (token.contains("object") || token.contains("class")) { return false; }
+        if token != "by" { continue; }
+        let before = &tokens[..i];
+        // The soft keyword can name a parameter or a local. A
+        // supertype delegate has none of these adjacent tokens.
+        if before.last() == Some(&"=") || tokens.get(i + 1) == Some(&"=") { continue; }
+        // A callable reference (`by ::label`) also starts with a
+        // colon. Recognize only a simple parameter declaration.
+        if matches!(before.last(), Some(&"(" | &","))
+            && matches!(&tokens[i + 1..], [":", ty, ..] if identifier(ty)) { continue; }
+        if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
+        if matches!(before, [.., "val" | "var", name, ":", ty, "?"] | [.., "val" | "var", name, ":", ty]
+            if identifier(name) && identifier(ty)) { continue; }
+        return false;
+    }
+    true
+}
+
 /// Recognize only unambiguous generated "val x: Type by lazy" properties
 /// and simple ": Interface by x" supertypes. Give the name of each interface.
 /// Other forms require source compilation. Keep punctuation so expressions
@@ -1091,6 +1115,41 @@ mod tests {
         let first = class(b"old", 7, 0);
         let second = class(b"new", 7, 0);
         assert!(!only_string_changed(&first, &second, "old", "new"));
+    }
+
+    #[test]
+    fn fragments_accept_only_property_delegates() {
+        let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
+            val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
+        assert!(!super::only_property_delegates(generated));
+        for src in ["val x by remember { state() }", "var x: String? by mutableStateOf(null)", "var x: Int by d"] {
+            assert!(super::only_property_delegates(src), "{src}");
+        }
+        for src in [
+            r#"val text = "sorted by ${key.name}""#,
+            "val by = 3; val ok = by == 3",
+            "fun read(by: Data) = by.name",
+        ] {
+            assert!(super::only_property_delegates(src), "{src}");
+        }
+        for source in [
+            "class Wrapper(x: Api): Api by x",
+            "class Wrapper : Function0<String> by ::label",
+            "class Wrapper : Function0<String> by /* note */ ::label",
+            "class Wrapper : Function0<String> by // newline\n ::label",
+            r#"val x = "outer ${"inner ${object: Api by api}"}""#,
+            r#"val x = """outer ${"inner ${object: Function0<String> by /* note */ ::label}"}""""#,
+            r#"val x = "outer ${run { class W: Api by a; W() }}""#,
+            "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
+            "import x.Api\nimport y.Api\nclass W(x: Api) : Api by x",
+            "class W(x: Api) : Foo, Api by x",
+            "class W(x: Api) : Api by lazy { x }",
+            "val x = object : Api by lazy { x }",
+            "class W(x: Api<String>) : Api<String> by x",
+            "val x = \"${object : Api by a}\"",
+        ] {
+            assert!(!super::only_property_delegates(source), "{source}");
+        }
     }
 
     #[test]

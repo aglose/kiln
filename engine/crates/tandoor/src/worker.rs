@@ -73,7 +73,11 @@ pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<C
 impl Worker {
     pub fn start(java: &Path, options: &[String], class_path: &str, log: &Path) -> io::Result<Worker> {
         // Options from the environment would change what the compilers do without anyone seeing it.
-        let mut child = tandoor_android::own_pipes_only(&mut Command::new(java)).args(options).args(["-cp", class_path, "tandoor.Worker"]).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
+        Self::run(Command::new(java).args(options).args(["-cp", class_path, "tandoor.Worker"]), log)
+    }
+    /// Any program that speaks the protocol.
+    pub fn run(command: &mut Command, log: &Path) -> io::Result<Worker> {
+        let mut child = tandoor_android::own_pipes_only(command).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(std::fs::File::create(log)?).spawn()?;
         let input = Mutex::new(child.stdin.take().unwrap()); let out = child.stdout.take().unwrap(); let waiting: Waiting = Default::default(); let w = waiting.clone();
         std::thread::spawn(move || {
@@ -90,7 +94,33 @@ impl Worker {
         Ok(Worker { log: log.into(), child: Mutex::new(child), input, waiting, next: Default::default() })
     }
     pub fn call(&self, m: Msg) -> Result<Answer, Failed> {
+        self.exchange(m, None)
+    }
+    /// A pinned program that cannot handle a request must not leave the build waiting forever.
+    pub fn bounded(&self, m: Msg, seconds: u64) -> Result<Answer, Failed> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        std::thread::scope(|scope| {
+            // A request can fill the pipe before we even start waiting for
+            // a reply. A shorter deadline on a queued writer must also break
+            // that write. Reap the child before any caller discards outputs.
+            let (cancel, timer) = mpsc::channel::<()>();
+            let watch = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if timer.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    != Err(mpsc::RecvTimeoutError::Timeout) { return false; }
+                let mut child = self.child.lock().unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            }).map_err(|e| Failed(vec![Note { error: true, text: e.to_string() }]))?;
+            let result = self.exchange(m, Some(deadline));
+            drop(cancel);
+            if watch.join().unwrap() { return Err(Failed(vec![Note { error: true, text: "native worker timed out".into() }])); }
+            result
+        })
+    }
+    fn exchange(&self, m: Msg, timeout: Option<std::time::Instant>) -> Result<Answer, Failed> {
         let gone = || {
+            if timeout.is_some() { let _ = self.child.lock().unwrap().kill(); }
             // Without the exit code it could look like a mistake in the project: 137 and 9 mean that the system stopped it, mostly for lack of memory.
             let how = self.child.lock().unwrap().wait().map_or_else(|e| e.to_string(), |s| s.to_string()); let t = std::fs::read(&self.log).unwrap_or_default(); let t = String::from_utf8_lossy(&t); let t: Vec<&str> = t.lines().filter(|l| !l.trim_start().starts_with("at ")).collect();
             let hint = if how.contains("signal: 9") { "; most likely the machine ran out of memory (TANDOOR_HEAP and TANDOOR_THREADS make Tandoor use less)" } else if how.contains("status: 3") { ": it ran out of memory. TANDOOR_HEAP sets the maximum Java heap, TANDOOR_THREADS=2 lets it do less at once" } else { "" };
@@ -99,7 +129,10 @@ impl Worker {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let (tx, rx) = mpsc::channel(); let mut b = vec![]; m.write(id, &mut b);
         { let mut g = self.waiting.lock().unwrap(); if g.1 { return Err(gone()); } g.0.insert(id, tx); }
         { let mut i = self.input.lock().unwrap(); if i.write_all(&b).and_then(|_| i.flush()).is_err() { return Err(gone()); } }
-        let msg = rx.recv().map_err(|_| gone())?;
+        let msg = match timeout {
+            Some(end) => rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).map_err(|_| gone())?,
+            None => rx.recv().map_err(|_| gone())?,
+        };
         let mut notes: Vec<Note> = vec![];
         for l in msg.get("log").unwrap_or("").lines() { match l.split_at_checked(3) { Some(("e: ", t)) => notes.push(Note { error: true, text: t.into() }), Some(("w: ", t)) => notes.push(Note { error: false, text: t.into() }), _ => if let Some(n) = notes.last_mut() { n.text.push('\n'); n.text.push_str(l) } } }
         if msg.get("ok") != Some("true") { return Err(Failed(notes)); }
@@ -113,6 +146,32 @@ impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap
 mod tests {
     use super::*;
     #[test] fn text_survives_the_trip() { for t in ["a\\nb", "a\nb\tc\\", "\\", "é\\t"] { let mut o = vec![]; escape(t, &mut o); let s = String::from_utf8(o).unwrap(); assert!(!s.contains(['\n', '\t'])); assert_eq!(plain(&s), t); } }
+
+    #[test]
+    fn stalled_reader_times_out_while_another_request_owns_the_pipe() {
+        use std::time::{Duration, Instant};
+        let log = std::env::temp_dir().join(crate::files::unique());
+        let script = r#"
+            read -r key id && read -r key step && read -r blank
+            printf 'id\t%s\nok\ttrue\n\n' "$id"
+            exec sleep 12
+        "#;
+        let w = Worker::run(Command::new("/bin/sh").args(["-c", script]), &log).unwrap();
+        assert!(w.bounded(Msg::step("ping"), 3).is_ok());
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let writing = scope.spawn(|| w.bounded(Msg::step("dex").with("in", "x".repeat(4 << 20)), 10));
+            while w.input.try_lock().is_ok() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(w.bounded(Msg::step("dex-merge"), 1).is_err());
+            assert!(writing.join().unwrap().is_err());
+        });
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(w.child.lock().unwrap().try_wait().unwrap().is_some());
+        std::fs::remove_file(log).unwrap();
+    }
 
     #[test]
     fn only_one_shot_shrink_replaces_the_compiler() {

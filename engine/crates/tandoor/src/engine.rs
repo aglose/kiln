@@ -118,6 +118,7 @@ impl std::ops::Deref for Engine {
 #[derive(Default)]
 struct Compiler {
     workers: Workers,
+    native: crate::native::Program,
     kotlin: Mutex<KotlinPlan>,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
@@ -154,7 +155,9 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     if s.version != version { remove(dir)?; return Ok(Saved { version: version.into(), ..Default::default() }); }
     if let Ok(d) = fs::read_to_string(dir.join(BUSY)) {
         // The compilers of a killed Tandoor end by themselves, but not in the same moment.
-        if let Some(pid) = fs::read_to_string(dir.join("worker.pid")).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        for name in ["worker.pid", "program.pid"] {
+            if let Some(pid) = fs::read_to_string(dir.join(name)).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        }
         for step in d.lines() { s.steps.remove(step); s.outs.remove(step); if let Some(m) = step.strip_suffix(" resources") { s.outs.remove(&format!("{m} R.jar")); } }
     }
     Ok(s)
@@ -453,6 +456,7 @@ impl Engine {
         }
         Ok(w)
     }
+    pub fn native_d8(&self) -> &crate::native::Program { &self.compiler.native }
     pub(crate) fn publish_warnings(&self, a: &Answer) {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
     }
@@ -463,6 +467,13 @@ impl Engine {
     }
     pub(crate) fn call_unpublished(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        if !stays {
+            if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
+                // A warning always forced a JVM retry. Only clean answers reach here.
+                debug_assert!(a.notes.is_empty());
+                return Ok(a);
+            }
+        }
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
             Ok(a) => Ok(a),
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
