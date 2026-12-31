@@ -73,6 +73,29 @@ pub(crate) fn temp_beside(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.{me:x}.{}.{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// Puts a large new file in the place of an old one. A reader sees one or the other.
+///
+/// ext4 writes a file to the disk before it replaces another one by a rename, and the caller waits: 0.2 s for an APK of
+/// 50 MB, several times as long as making it. Linux can also swap two names, which has no such rule. The writing is
+/// started in the background instead, so that a power failure soon after still finds the whole file.
+pub(crate) fn replace(temp: &Path, file: &std::fs::File, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use std::os::fd::AsRawFd;
+        if renameat_with(CWD, temp, CWD, to, RenameFlags::EXCHANGE).is_ok() {
+            if let Ok(file) = file.try_clone() {
+                // SAFETY: the descriptor stays open during the call, which uses no memory of this process.
+                std::thread::spawn(move || unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) });
+            }
+            return std::fs::remove_file(temp);
+        }
+        // There was no file yet, or the file system cannot do it.
+    }
+    let _ = file;
+    std::fs::rename(temp, to)
+}
+
 /// Writes a file so that a reader sees the old or the new content, never a part.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     use error::At;
@@ -115,4 +138,31 @@ pub(crate) fn walk(dir: &Path, skip: &dyn Fn(&str, bool) -> bool) -> Result<Vec<
         go(dir, "", 0, skip, &mut out)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use std::io::Read;
+
+    #[test]
+    fn a_reader_keeps_the_old_file_and_nothing_else_stays() {
+        let dir = std::env::temp_dir().join(format!("tandoor-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("app.apk");
+        let put = |text: &str| {
+            let temp = super::temp_beside(&to);
+            std::fs::write(&temp, text).unwrap();
+            let file = std::fs::File::open(&temp).unwrap();
+            super::replace(&temp, &file, &to).unwrap();
+        };
+        put("first");
+        let mut reader = std::fs::File::open(&to).unwrap();
+        put("second");
+        put("third");
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!((old.as_str(), std::fs::read_to_string(&to).unwrap().as_str()), ("first", "third"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
