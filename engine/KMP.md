@@ -286,6 +286,10 @@ An input change outside that file, a damaged copy or a missing lookup
 record prevents using it. An isolated compile never replaces the whole
 reference. One-shot builds and release builds do not use this directory.
 
+In [five hosted KotlinConf sessions](benchmarks/kotlinconf/restart.md),
+the median time for a header preview edit fell from 10.36 to 2.36 s
+including packaging. The first edit still took 10.01 s.
+
 Exactly one emitted class may change, and only in the expected runtime
 string. Every other emitted class, including nested classes, must match
 the whole build byte for byte. Tandoor keeps the complete module metadata and
