@@ -14,6 +14,20 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def diagnostics(report):
+    # Clean dexing processes all classes. D8 can produce one rewrite warning
+    # per class plus a version hint per invocation (see d8_metadata.py).
+    # Keep all other diagnostics including location, order and duplicates.
+    def d8_metadata(note):
+        message = note["message"]
+        return note["file"] is None and (
+            "Unexpected error during rewriting of Kotlin metadata" in message or
+            (message.startswith("D8 ") and " supports Kotlin metadata through " in message)
+        )
+
+    return [note for note in report["warnings"] if not d8_metadata(note)]
+
+
 def check(root):
     banner = fixture(root, 2)
     common = banner.parent
@@ -51,7 +65,7 @@ inline fun label(f: (String) -> String) = f("initial")
     source("Run", f'fun runLabel(): String = "{seed}"')
     # An inline edit without a paired declaration must refresh its consumer.
     inline = source("Inline", "inline fun applyLabel(f: (String) -> String) = f(runLabel())")
-    source("Consumer", "fun consumed() = applyLabel { it.lowercase() }")
+    consumer = source("Consumer", "fun consumed() = applyLabel { it.lowercase() }")
     source("Old", '@Deprecated("use runLabel") fun oldLabel(): String = runLabel()')
     source("Dependent", "fun read() = leaf.value()\nfun labelFromLeaf() = leaf.label { it.trim() }")
     typ = source("Value", "fun computed() = 1")
@@ -91,7 +105,7 @@ inline fun label(f: (String) -> String) = f("initial")
             errors = [error for failed in report["failed"] if failed["step"] == ":shared kotlin"
                       for error in failed["errors"]]
             assert len(errors) == 1 and "androidOnly" in errors[0]["message"], report
-            return None, errors
+            return None, (report["failed"], diagnostics(report))
         assert report["signed"]
         step, = [s for s in report["steps"] if s["step"] == ":shared kotlin"]
         if clean:
@@ -99,9 +113,7 @@ inline fun label(f: (String) -> String) = f("initial")
         classes = current / "debug/shared/kotlin"
         files = {p.relative_to(classes): sha(p) for p in classes.rglob("*") if p.is_file()}
         assert files and Path("sample/BannerKt.class") in files
-        # D8 may have a different number of warnings when it dexes every
-        # class. Count this compiler diagnostic only, including duplicates.
-        return step, (sha(Path(report["apk"])), files, str(report["warnings"]).count("use runLabel"))
+        return step, (sha(Path(report["apk"])), files, diagnostics(report))
 
     def compare(label, *, whole=False, initial=False, ok=True, warnings=0):
         step, result = build(clean=False, ok=ok, initial=initial)
@@ -114,7 +126,8 @@ inline fun label(f: (String) -> String) = f("initial")
         print(label, step["why"], result[0], flush=True)
         assert not diff, (label, diff[:20])
         assert result[0] == expected[0], (label, "signed APK differs")
-        assert result[2] == expected[2] == warnings, (label, result[2], expected[2])
+        assert result[2] == expected[2], (label, result[2], expected[2])
+        assert sum("use runLabel" in n["message"] for n in result[2]) == warnings, (label, result[2])
         if whole:
             assert "KMP fragment metadata changes" not in step["why"], (label, step)
         return step
@@ -143,6 +156,7 @@ inline fun label(f: (String) -> String) = f("initial")
     assert not any(s["step"] == ":shared kotlin" for s in skipped["steps"]), skipped
     _, expected = build(clean=True, ok=True)
     assert sha(Path(skipped["apk"])) == expected[0]
+    assert diagnostics(skipped) == expected[2]
     banner.write_text(BANNER.replace("revision-000", "after-skip"))
     changed = compare("source edit after skipped dependency change")
     assert "KMP fragment metadata changes" in changed["why"], changed
@@ -190,8 +204,14 @@ inline fun label(f: (String) -> String) = f("initial")
     banner.write_text(BANNER.replace("label()", "oldLabel()"))
     warned = compare("new diagnostic", warnings=1)
     assert "full compilation after fragment diagnostics" in warned["why"], warned
+    consumer.write_text(consumer.read_text() + '\nfun another() = runLabel()\n')
+    compare("pre-existing warning in unchanged file", whole=True, warnings=1)
+    consumer.write_text(consumer.read_text().replace("another() = runLabel()", "another() = oldLabel()"))
+    compare("second deprecation", whole=True, warnings=2)
     banner.write_text(BANNER.replace("revision-000", "warning-gone"))
-    compare("removed diagnostic", whole=True)
+    compare("only first diagnostic removed", whole=True, warnings=1)
+    consumer.write_text(consumer.read_text().replace("another() = oldLabel()", "another() = runLabel().trim()"))
+    compare("last diagnostic removed", whole=True)
     banner.write_text(BANNER.replace("label()", "androidOnly()"))
     compare("KT-62686 illegal platform read", ok=False)
     banner.write_text(BANNER.replace("revision-000", "after-error"))
