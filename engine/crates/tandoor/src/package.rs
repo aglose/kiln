@@ -855,7 +855,18 @@ impl Engine {
         if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
         let mut notes = vec![];
         for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { notes.extend(self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?.notes); }
-        if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
+        if joined { fs::create_dir_all(&out).map_err(err(&out))?; }
+        if joined && !r.files.is_empty() {
+            let (mut q, _) = self.d8("dex-merge", app)?;
+            // Keep only merges of an edited debug application on the local server.
+            if m.path == self.app && self.v.build_type == "debug" && old.is_some()
+                && self.cache_enabled() && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) {
+                q = q.with("remember", "true");
+            }
+            let answer = self.call(q.with("in", s(&each)).with("out", s(&out)))?;
+            if answer.msg.get("restored") == Some("true") { why.push_str(", restored previous dex merge"); }
+            notes.extend(answer.notes);
+        }
         self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text));
         if old.is_none() && !seeded {
             if let Some(sk) = &seed_key {

@@ -117,6 +117,7 @@ public final class AndroidTest {
         for (int min : new int[] { 21, 24 }) {
             var name = "d" + min; var in = shapes(name, "Hello", "a"); var all = dexing(in, name + ".out", min); var out = work.resolve(name + ".out");
             var r = ok(Dex::run, all); check(min + ": one file for each class", r.all("wrote").size() == 5 && r.one("full").equals("true"));
+            var firstUser = Files.readAllBytes(out.resolve("b/User.dex"));
             r = ok(Dex::run, plus(all, "changed", "b/User.class")); check(min + ": nothing new", r.one("classes").equals("1") && r.all("wrote").isEmpty());
             shapes(name, "Good day", "b"); r = ok(Dex::run, plus(all, "changed", "b/Greeter.class", "changed", "b/User.class"));
             // Below 24 a class that implements an interface carries bridges to its default methods.
@@ -124,6 +125,24 @@ public final class AndroidTest {
             r = ok(Dex::run, dexing(in, name + ".again", min)); check(min + ": as if all were done", equal(changed, tree(work.resolve(name + ".again"))));
             Files.delete(in.resolve("b/Tom.class")); r = ok(Dex::run, plus(all, "changed", "b/Tom.class")); check(min + ": a class that is gone", r.all("wrote").equals(List.of("b/Tom.dex")) && !Files.exists(out.resolve("b/Tom.dex")));
             var merged = work.resolve(name + ".merged"); ok(Tools.step("tandoor.D8Tool$Merge", "d8"), "in", out, "out", merged, "debug", true, "minSdk", min, "d8", list("builder")); check(min + ": merged into one", tree(merged).keySet().equals(Set.of("classes.dex")));
+            var merge = Tools.step("tandoor.D8Tool$Merge", "d8");
+            var inputs = new Object[] { "in", out, "out", merged, "d8", list("builder"), "remember", true };
+            var request = plus(inputs, "debug", true, "minSdk", min);
+            var original = tree(merged);
+            check("ordinary merge did not seed history", ok(merge, request).all("restored").isEmpty());
+            Files.write(out.resolve("b/Tom.dex"), changed.get("b/Tom.dex"));
+            check("extra class is a miss", ok(merge, request).all("restored").isEmpty());
+            var alternative = tree(merged);
+            check("different merge", !equal(original, alternative));
+            Files.delete(out.resolve("b/Tom.dex"));
+            Files.write(merged.resolve("classes2.dex"), new byte[1]);
+            check("undo replaces every output", ok(merge, request).one("restored").equals("true") && equal(original, tree(merged)));
+            Files.write(out.resolve("b/Tom.dex"), changed.get("b/Tom.dex"));
+            check("redo restores second merge", ok(merge, request).one("restored").equals("true") && equal(alternative, tree(merged)));
+            check("release never restores", ok(merge, plus(inputs, "debug", false, "minSdk", min)).all("restored").isEmpty());
+            check("different min SDK", ok(merge, plus(inputs, "debug", true, "minSdk", min + 1)).all("restored").isEmpty());
+            Files.write(out.resolve("b/User.dex"), firstUser);
+            check("same paths, different bytes", ok(merge, request).all("restored").isEmpty() && !equal(alternative, tree(merged)));
         }
     }
     static void dexOld() throws Exception {
