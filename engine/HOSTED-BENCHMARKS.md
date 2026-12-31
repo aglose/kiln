@@ -229,6 +229,54 @@ javac also count as "other steps", and lint and KotlinConf's fatal lint check as
 6. **Converted libraries in the CI cache.** A job that keeps only the store's `files` converts all libraries again. Keep its `dex` folder
    too, or the action cache.
 
+### Kotlin: what was tried and left out
+
+Three ideas to shorten the Kotlin part of clean HomeSafe builds. None saved 2%, so the engine did not change.
+
+[A profile](https://github.com/aglose/tandoor/actions/runs/52926716161) of one debug build with Kotlin's own timers,
+on a slow runner (221 s), splits the chain of modules that all others wait for. Seconds while other steps run:
+
+| Module | Frontend and IR | Lowering and class files |
+|---|---:|---:|
+| `:resources` | 49.0 | 7.3 |
+| `:core-model` | 5.2 | 2.1 |
+| `:core-data` | 12.4 | 9.1 |
+| `:shared` | 10.9 | 3.9 |
+| `:kit` | 4.0 | 2.1 |
+
+- **Work repeated for each module.** Setting up the compiler (class path, plugins) took 2.9 s for all 17 modules
+  together, of 758 s of processor time. No snapshots or caches for later builds are written with `--once`. Samples show no
+  single place in the compiler that takes much. There is nothing worth sharing.
+- **Kotlin's header mode** (`-Xheader-mode`, 2.5.0) to publish declarations early. The compiler failed in 9 of the
+  17 modules of HomeSafe. Where it did not, metadata differed from that of the full compile, except for `:resources`: private
+  members are missing, for example. That can change what consumers compile to.
+- **Declarations before classes** for modules with nothing but generated Compose resources
+  ([code](https://github.com/aglose/tandoor/tree/a73291d1e2ff9c2352bec464da3e269fdc5236e0)). The generated accessors
+  are compiled without their values first, the modules above start, and the real classes must then give the same
+  `abi.jar`. All results were the same, but the chain gets only 1 to 4 s shorter, because the second compile slows down
+  what runs next to it.
+- **Three steps at a time** instead of four, as the runners have two cores with two threads each
+  ([code](https://github.com/aglose/tandoor/commit/32035172776b012c53fd8465d5b402c27f5436c6)). In one debug pair
+  `:finance` compiled in 23 instead of 40 s, but the threads together got less done.
+- **Guessing a step's length from the size of its sources** in a first build, to start the longest chain first. A
+  simulation with measured times gave less than 1%. It was not built.
+
+Each against main at the time, three alternating pairs on one runner per case, without an action cache. Negative is
+faster. Outputs did not differ in any pair.
+
+| Change | Case | Main, median (s) | Time, each pair | Processor time, median | Peak memory, median |
+|---|---|---:|---|---:|---:|
+| [Declarations first, real compile beside them](https://github.com/aglose/tandoor/actions/runs/52929058168) | debug | 139.5 | +2.1%, +2.5%, +1.4% | +5.5% | +1.1% |
+| | optimized | 336.7 | +2.8%, +2.2%, +1.1% | +4.4% | +1.4% |
+| [Declarations first, real compile after them](https://github.com/aglose/tandoor/actions/runs/52938494918) | debug | 164.1 | +2.3%, -1.9%, -2.1% | +8.5% | +6.5% |
+| | optimized | 263.0 | -1.8%, -1.5%, +1.0% | +3.1% | +0.4% |
+| [Three steps at a time](https://github.com/aglose/tandoor/actions/runs/52944217657) | debug | 134.4 | -1.4%, +2.5%, +6.9% | -7.1% | -2.6% |
+| | optimized | 241.7 | +0.7%, +0.3%, -0.2% | -1.2% | +0.1% |
+
+**What limits it.** Main's debug builds here used 3.2 to 3.4 of the four processors on average. With all four busy from
+start to end they would take 15 to 20% less, and half of Gradle's time needs 23% less. So a better order alone cannot get
+there: the compilers and D8 have to use less processor time. In the optimized APK R8 takes about 60% of the time.
+
 ### Every pair, downloads present
 
 [HomeSafe debug](https://github.com/aglose/tandoor/actions/runs/52876683691),
