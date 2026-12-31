@@ -40,7 +40,7 @@ TOOLS = ("gradle", "tandoor")
 PAIRS = {"offline": 3, "job": 2}
 CACHES = ("none", "usual")
 # What Tandoor's store has from libraries: downloads by checksum, unpacked, or converted. The rest can come from the app's own modules.
-LIBRARIES = ("files", "aar", "aapt2", "resources", "dex", "synthetics", "desugaring", "desugared", "library-r", "compiler-plugins", "worker")
+LIBRARIES = ("files", "aar", "aapt2", "resources", "dex", "synthetics", "desugaring", "desugared", "library-r", "snapshots", "compiler-plugins", "worker")
 HOMESAFE, KOTLINCONF = "homesafe", "kotlinconf"
 
 # Case: Gradle's task, Tandoor's variant, whether R8 runs.
