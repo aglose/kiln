@@ -70,7 +70,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
     e.notes.lock().unwrap().extend(notes);
     let app = e.module(&name)?;
-    let (reports, reused) = analyze(&e, app, vital, how.offline)?;
+    let (reports, reused) = prepare(&e, app, vital, how.offline)?.run(&e)?;
     e.finish_actions();
     let ok = reports.iter().all(|r| r["ok"] == true);
     let notes = e.notes.lock().unwrap();
@@ -83,15 +83,32 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     if ok { Ok(()) } else { Err(String::new()) }
 }
 
-pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
-    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(()); }
+pub struct Prepared { tool: PathBuf, sdk: PathBuf, commands: Vec<Invocation> }
+
+pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res<Option<Prepared>> {
+    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(None); }
+    let job = prepare(e, app, true, offline)?;
+    if e.threads >= 4 && crate::engine::machine_memory() >= 15 * 1024 && job.commands.len() == 1 && e.minified(app)? {
+        return Ok(Some(job));
+    }
+    job.check(e)?;
+    Ok(None)
+}
+
+impl Prepared {
+    fn run(&self, e: &Engine) -> Res<(Vec<serde_json::Value>, usize)> {
+        e.run_lint(&self.tool, &self.sdk, &self.commands)
+    }
+
+    pub fn check(&self, e: &Engine) -> Res {
     let mut errors = vec![];
-    for r in analyze(e, app, true, offline)?.0 {
+    for r in self.run(e)?.0 {
         let text = r["text"].as_str().unwrap().trim();
         if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
         else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
     }
     if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
+}
 }
 
 enum Report { Module, Combined, Test }
@@ -193,8 +210,8 @@ fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
     Ok(tool)
 }
 
-/// The reports, and how many of them are from an earlier run.
-fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<serde_json::Value>, usize)> {
+/// Build all classes and manifests that lint needs before scheduling its checks.
+fn prepare(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Prepared> {
     let sdk = e.sdk_root()?;
     let version = std::env::var_os("TANDOOR_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
@@ -358,7 +375,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<ser
         }
     }
     if combined { invocations.insert(0, e.lint_invocation(app, &production, Report::Combined, None, &sdk, vital, offline)?); }
-    e.run_lint(&tool, &sdk, &invocations)
+    Ok(Prepared { tool, sdk, commands: invocations })
 }
 
 fn escape(s: &str) -> String {
