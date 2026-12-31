@@ -265,14 +265,21 @@ the Tandoor thread budget leaves the compilation up to date. Other tests ran con
 so use this run to check output parity. See the [KotlinConf APK comparison](KOTLINCONF.md#compare-fresh-kotlin-edits)
 for alternating timings on an application.
 
-### Repeated edits to a shared string
+### Edits to a string
 
-After a full build of an edited file, the warm server can compile just that
-file for a subsequent change to one plain string in a function body. Look
+After a full build of a library, the warm server can compile just the edited
+file if one plain string in a function body changed. Look
 for `KMP string edit, compiled one file`. This covers standard Kotlin 2.5.0
-libraries with two source sets and known bundled plugins. The source must
-be an existing `commonMain/kotlin` file of at most 64 KiB. The remaining
+libraries with known bundled plugins and any hierarchy of source sets. The
+file may have at most 64 KiB and no warnings of its own. The remaining
 sources, compiler inputs and dependencies must match the saved build.
+
+The server saves the text of all sources, the warnings and a digest of the
+classes and lookups in `whole.json` beside the outputs. The first edit after a build, a
+dependency change or a restart of the server can therefore use it, also if the
+build restored the classes from the action cache. If the outputs were
+touched, the edit gets a full build. Warnings of other files are reported
+again, as a full build would.
 
 Exactly one emitted class may change, and only in the expected runtime
 string. Every other emitted class, including nested classes, must match

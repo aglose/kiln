@@ -108,7 +108,7 @@ impl Engine {
         collect_sources(java, common, self.folders_in(m, "kotlin", sets.collect()))
     }
     fn hashed(&self, f: &[PathBuf], of: impl Fn(&Path) -> Res<String>) -> Res<BTreeMap<String, String>> { f.iter().map(|p| Ok((s(p), of(p)?))).collect() }
-    fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
+    pub fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
 
     /// A jar on the compiler's class path is warm for later calls. Only the
     /// module's separate "plugin" list turns into -Xplugin arguments.
@@ -995,18 +995,11 @@ impl Engine {
         // together, without trusting any files left by the failed compiler.
         let can_restore = old.is_some() || (!incremental && missing_record && !emit
             && !busy.exists() && self.ver(&step).is_some());
-        // Consider one existing, ordinary common source. Keep the standard
-        // source sets, known tool versions and whole-target compiler only.
-        let edited = match modified.as_slice() {
-            [file] if !incremental && !emit && removed.is_empty()
-                && old.as_ref().is_some_and(|o| o.files.contains_key(file) && o.saw == r.saw)
-                && self.sets(m).len() == 2 && m.sources.is_empty()
-                && !self.kotlin_preload(m, "kotlin").is_empty()
-                && Path::new(file).starts_with(self.p.root.join(&m.dir).join("src/commonMain/kotlin"))
-                && file.ends_with(".kt") && !file.contains([',', ':'])
-                && !out.to_string_lossy().contains([',', ':']) => Some(file.clone()),
-            _ => None,
-        };
+        // One existing file of a known whole-target compile may only need
+        // that file. See kotlin_history::edit for what it is compared with.
+        let isolated = kmp && stays && !incremental && !emit && !self.kotlin_preload(m, "kotlin").is_empty()
+            && !out.to_string_lossy().contains([',', ':']);
+        let one_edit = isolated && modified.len() == 1 && removed.is_empty() && old.as_ref().is_some_and(|o| o.saw == r.saw);
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
@@ -1106,17 +1099,19 @@ impl Engine {
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && (app || kmp)
             && !reports;
-        let mut source = None;
+        let mut jars = vec![];
         let key = if remember {
             let request = crate::kotlin_history::key(&r, &q);
             // For IC the ordered snapshot paths already identify the jars.
             // A full compile still needs their bytes in the undo key.
             Some(if incremental { request } else {
-                let jars = c.libs.iter().map(|f| self.content(f)).collect::<Res<Vec<_>>>()?;
-                source = edited.and_then(|file| crate::kotlin_history::edit::Source::read(&file, &r, &q, &jars));
-                hash(std::iter::once(request).chain(jars))
+                jars = c.libs.iter().map(|f| self.content(f)).collect::<Res<Vec<_>>>()?;
+                hash(std::iter::once(&request).chain(&jars))
             })
         } else { None };
+        let whole = (isolated && remember).then(|| q.clone());
+        // Before an undo replaces the outputs it describes.
+        let mut edit = if one_edit && whole.is_some() && hit.is_none() { self.whole_edit(&at, &r, &q, &jars) } else { None };
         let restored = if hit.is_none() && !seeded {
             if let Some(key) = key.as_ref().filter(|_| can_restore) {
                 self.kotlin_history.lock().unwrap().restore(&at, key)?
@@ -1124,23 +1119,25 @@ impl Engine {
         } else { false };
         if old.is_none() && !restored && hit.is_none() { remove(&at.join("ic"))?; }
         let cached = hit.is_some();
-        let (snapshot, restored_classes) = match hit.take() {
-            Some(h) => (h.snapshot, h.classes),
-            None => (None, None),
+        let (snapshot, restored_classes, restored_notes) = match hit.take() {
+            Some(h) => (h.snapshot, h.classes, h.notes),
+            None => (None, None, vec![]),
         };
         let mut cache_notes = None;
         let mut edit_tools = None;
-        if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
-            edit_tools = self.kotlin_string_edit(&at, &q, input)?;
+        self.forget_whole(&at)?;
+        if !restored {
+            if let Some(e) = &edit { edit_tools = self.kotlin_string_edit(&at, &q, e)?; }
         }
+        let edited = edit_tools.is_some();
         let mut compile_tools = None;
+        let mut whole_notes = vec![];
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
             why = crate::cache::RESTORED.into();
         } else if edit_tools.is_some() {
             why = "KMP string edit, compiled one file".into();
-            source = None;
         } else {
             if old.is_none() {
                 for d in ["kotlin", "names"] { remove(&at.join(d))?; }
@@ -1157,7 +1154,7 @@ impl Engine {
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
-            if !a.notes.is_empty() { source = None; }
+            whole_notes = a.notes.iter().map(|n| n.text.clone()).collect();
             cache_notes = Some(a.notes);
         }
         self.new_names(&m.path);
@@ -1186,11 +1183,16 @@ impl Engine {
                 self.save_seed("kotlin", sk, &at, &["kotlin", "names", "ic"], &r);
             }
         }
+        // What the next edit is compared with.
+        if edited || restored {
+            if let Some(edit) = edit.take() { self.keep_edited(&at, &r, edit); }
+        } else if let Some(q) = whole {
+            self.keep_whole(&at, &r, &q, &jars, if cached { restored_notes } else { whole_notes });
+        }
         remove(&busy)?;
-        // A verified edit is complete enough for exact undo. Only the whole
-        // compiler can provide a reference for a new string edit.
+        // A verified edit is complete enough for exact undo.
         if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
-            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source);
+            self.kotlin_history.lock().unwrap().remember(&at, key, incremental);
         }
         if let Some((sources, _)) = fixed {
             if let Some(cache) = self.kmp_ic_digest(&at) { r.gives = vec![sources, cache]; }

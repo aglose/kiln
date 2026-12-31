@@ -32,17 +32,16 @@ struct ResultFiles {
     key: String,
     size: u64,
     files: BTreeMap<PathBuf, Arc<Vec<u8>>>,
-    source: Option<edit::Source>,
 }
 
 /// Include the ordered request (tools, options, sources, output locations and
 /// class path) and full source and dependency content, not just ABI snapshots.
 /// Only the delta relative to the preceding compilation differs on undo.
 pub fn key(r: &Rec, request: &Msg) -> String {
-    inputs(r, request, None)
+    inputs(r, request)
 }
 
-fn inputs(r: &Rec, request: &Msg, edited: Option<&str>) -> String {
+fn inputs(r: &Rec, request: &Msg) -> String {
     let args = request
         .0
         .iter()
@@ -51,9 +50,7 @@ fn inputs(r: &Rec, request: &Msg, edited: Option<&str>) -> String {
     hash(
         std::iter::once(r.key.as_str())
             .chain(args.map(String::as_str))
-            .chain(r.files.iter().flat_map(|(p, h)| {
-                [p.as_str(), if Some(p.as_str()) == edited { "" } else { h.as_str() }]
-            }))
+            .chain(r.files.iter().flat_map(|(p, h)| [p.as_str(), h.as_str()]))
             .chain(r.saw.iter().flat_map(|(p, v)| [p.as_str(), v.all.as_str()])),
     )
 }
@@ -130,7 +127,6 @@ impl ResultFiles {
             key,
             size: LIMIT - left,
             files,
-            source: None,
         })
     }
 
@@ -182,17 +178,12 @@ impl History {
         }
     }
 
-    pub fn remember(&mut self, at: &Path, key: String, incremental: bool, source: Option<edit::Source>) {
+    pub fn remember(&mut self, at: &Path, key: String, incremental: bool) {
         self.recent.retain(|r| r.key != key);
-        let extra = source.as_ref().map_or(0, edit::Source::size);
-        if let Ok(mut result) = ResultFiles::read(at, key, incremental, |size| {
-            self.reserve((size + extra).min(LIMIT));
+        if let Ok(result) = ResultFiles::read(at, key, incremental, |size| {
+            self.reserve(size);
             self.recent.back()
         }) {
-            if result.size + extra <= LIMIT {
-                result.size += extra;
-                result.source = source;
-            }
             self.recent.push_back(result);
         }
     }
@@ -266,10 +257,10 @@ mod tests {
             }
         };
         save(b"first");
-        h.remember(&at, "first".into(), true, None);
+        h.remember(&at, "first".into(), true);
         save(b"second");
         put(&at.join("kotlin/Extra.class"), b"extra").unwrap();
-        h.remember(&at, "second".into(), true, None);
+        h.remember(&at, "second".into(), true);
         assert!(!h.restore(&at, "other").unwrap());
         remove(&at.join("ic")).unwrap();
         remove(&at.join("names")).unwrap();
@@ -294,13 +285,13 @@ mod tests {
             for path in ["kotlin/A.class", "ic/cache", "names"] {
                 put(&dir.join(path), key.as_bytes()).unwrap();
             }
-            h.remember(&dir, key, true, None);
+            h.remember(&dir, key, true);
         }
         let dir = at.join("module0");
         put(&dir.join("kotlin/A.class"), b"edited").unwrap();
         assert!(h.restore(&dir, "module0").unwrap());
         assert_eq!(fs::read(dir.join("kotlin/A.class")).unwrap(), b"module0");
-        h.remember(&dir, "extra".into(), true, None);
+        h.remember(&dir, "extra".into(), true);
         assert_eq!(h.recent.len(), ENTRIES);
         assert!(!h.restore(&at.join("module1"), "module1").unwrap());
         // Model two maximum-size entries without allocating 128 MiB.
@@ -316,10 +307,10 @@ mod tests {
         let at = std::env::temp_dir().join(unique());
         let mut history = History::default();
         put(&at.join("kotlin/A.class"), b"original").unwrap();
-        history.remember(&at, "missing".into(), false, None);
+        history.remember(&at, "missing".into(), false);
         assert!(history.recent.is_empty());
         put(&at.join("names"), b"lookups").unwrap();
-        history.remember(&at, "full".into(), false, None);
+        history.remember(&at, "full".into(), false);
         put(&at.join("kotlin/A.class"), b"changed").unwrap();
         put(&at.join("kotlin/stale/Extra.class"), b"stale").unwrap();
         put(&at.join("ic/last-build.bin"), b"stale").unwrap();
@@ -338,7 +329,7 @@ mod tests {
         let names = at.join("names");
         put(&class, b"original").unwrap();
         put(&names, b"lookups").unwrap();
-        history.remember(&at, "full".into(), false, None);
+        history.remember(&at, "full".into(), false);
 
         remove(&class).unwrap();
         remove(&names).unwrap();
@@ -360,7 +351,7 @@ mod tests {
         for revision in ["first", "other"] {
             put(&at.join(edited), revision.as_bytes()).unwrap();
             put(&at.join("names"), revision.as_bytes()).unwrap();
-            history.remember(&at, revision.into(), false, None);
+            history.remember(&at, revision.into(), false);
         }
         let (a, b) = (&history.recent[0], &history.recent[1]);
         assert_eq!(a.size, b.size);

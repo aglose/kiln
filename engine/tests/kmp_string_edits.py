@@ -49,7 +49,7 @@ fun label(): String = Label().text()
 
     reset()
     build("first")
-    build("second")
+    build("second", fast=True)
     build("third", fast=True)
     result = build("fourth", fast=True)
     reset()
@@ -64,6 +64,41 @@ fun label(): String = Label().text()
     finally:
         subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
         os.environ.pop("TANDOOR_OUT")
+
+
+def hierarchy(root):
+    """Shared code between commonMain and the platform, and warnings of files that are not compiled again."""
+    write(root, "peer/tandoor.xdl", '''kmpLibrary {
+  jvm { java 21 }
+  customSourceSets [middleMain: { dependsOn ["commonMain"] }]
+  serialization {}
+  commonMain { implementation ["org.jetbrains.kotlinx:kotlinx-serialization-core:1.12.0"] }
+  jvmMain { dependsOn ["commonMain", "middleMain"] }
+}''')
+    shutil.rmtree(root / "peer/src")
+    write(root, "peer/src/commonMain/kotlin/Name.kt", "package sample\nexpect fun platform(): String\n"
+          "@Deprecated(\"old\") fun old() = 1\nfun use() = old()\n")
+    write(root, "peer/src/jvmMain/kotlin/Name.jvm.kt", "package sample\nactual fun platform() = \"jvm\"\nfun onlyJvm() = 1\n")
+    middle = root / "peer/src/middleMain/kotlin/Label.kt"
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
+
+    def build(body, fast=False, ok=True):
+        write(middle.parent, middle.name, f"package sample\nfun label(): String = {body} + platform()\n")
+        report = tandoor(root, "build", ":peer", "--target", "jvm", "--locked", "--offline", ok=ok)
+        if not ok:
+            return report
+        step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
+        assert ("KMP string edit" in step["why"]) == fast, step
+        return Path(report["jar"]).read_bytes(), report["warnings"]
+
+    build('"first"')
+    _, warnings = second = build('"second"', fast=True)
+    assert any("'fun old(): Int' is deprecated" in w["message"] for w in warnings), warnings
+    error = build("onlyJvm()", ok=False)
+    assert "onlyJvm" in str(error) and "unresolved reference" in str(error).lower(), error
+    subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+    shutil.rmtree(root / ".tandoor")
+    assert build('"second"') == second
 
 
 def check(root):
@@ -108,7 +143,7 @@ def check(root):
         assert build(marker) == expected, f"clean build differs for {marker}"
 
     initial = build("revision-000", offline=False)
-    warmup = build("copper-brown")
+    warmup = build("copper-brown", fast=True)
     first = build("autumn-brown", fast=True)
     second = build("bright-green", fast=True)
     assert len({r[0] for r in (initial, warmup, first, second)}) == 4
@@ -122,7 +157,7 @@ def check(root):
     (classes / "Screen0Kt.class").write_bytes(b"partial")
     stale = write(classes, "Stale.class", "partial")
     names.write_bytes(b"partial")
-    repaired = build("forest-green", fast=True)
+    repaired = build("forest-green")
     assert not stale.exists() and repaired[2] == warmup[2]
     busy = names.parent / "compiling"
     busy.touch()
@@ -133,7 +168,7 @@ def check(root):
 
     # A retained session must release jar indexes when the class path changes,
     # even with the same path, length and modification time.
-    build("sunset-green")
+    build("sunset-green", fast=True)
     build("meadow-green", fast=True, dependency=b"first")
     stamp = jar_path.stat()
     assert updated.stat().st_size == stamp.st_size
@@ -143,7 +178,9 @@ def check(root):
     clean("valley-green", changed)
 
     # The previous platform classes on the worker must not make this legal.
-    build("winter-green")
+    build("winter-green", fast=True)
+    # The next server has the reference, too.
+    subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
     build("summer-green", fast=True)
     banner.write_text(source.replace('"revision-000"', "onlyOnJvm()"))
     error = tandoor(root, *command, "--offline", ok=False)
@@ -193,6 +230,7 @@ def check(root):
         with ZipFile(report["jar"]) as jar:
             assert value.encode() in jar.read("sample/UseKt.class")
     without_metro(root)
+    hierarchy(root)
     print("Shared JVM string edits, clean parity, recovery and full-compile fallbacks passed.")
 
 
