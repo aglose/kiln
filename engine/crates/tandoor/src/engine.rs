@@ -100,6 +100,7 @@ impl std::ops::Deref for Engine {
 struct Compiler {
     workers: Workers,
     native: crate::native::Program,
+    shrink: crate::native::Shrink,
     shared_kotlin: std::sync::atomic::AtomicBool,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
@@ -409,6 +410,7 @@ impl Engine {
         }
         Ok(w)
     }
+    pub fn native_r8(&self) -> &crate::native::Shrink { &self.compiler.shrink }
     pub fn native_d8(&self) -> &crate::native::Program { &self.compiler.native }
     pub(crate) fn publish_warnings(&self, a: &Answer) {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
@@ -416,7 +418,12 @@ impl Engine {
     pub fn call(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         if !stays {
-            if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
+            let native = if m.get("step") == Some("shrink") {
+                self.native_r8().call(self, &m, &self.compiler.workers, &self.compiler.dirs)?
+            } else {
+                self.native_d8().call(self, &m, &self.compiler.dirs)?
+            };
+            if let Some(a) = native {
                 self.publish_warnings(&a);
                 return Ok(a);
             }

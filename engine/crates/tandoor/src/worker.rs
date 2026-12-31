@@ -53,14 +53,19 @@ impl Workers {
         }
     }
 
+    pub fn exclusive(&self) -> impl Drop + '_ {
+        let mut slot = self.0.write().unwrap();
+        drop(slot.take());
+        slot
+    }
+
     pub fn request(&self, m: Msg, stays: bool, start: impl Fn(bool) -> Result<Worker, String>)
         -> Result<Result<Answer, Failed>, String>
     {
         if !stays && m.get("step") == Some("shrink") {
             // Shrink reserves the whole scheduler budget. Wait for the old
             // process to exit before granting the new one the same -Xmx.
-            let mut slot = self.0.write().unwrap();
-            drop(slot.take());
+            let _slot = self.exclusive();
             let r8 = start(true)?;
             return Ok(r8.call(m));
         }
