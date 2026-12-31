@@ -708,6 +708,45 @@ limits the change to large builds and is not a measured break-even point.
 The measured policy was carried onto `297751f` after the clean debug and
 compiler-plugin cache changes landed.
 
+## Compiling for clean lint
+
+Standalone, non-vital lint can now use the [shared Kotlin compiler](DESIGN.md#sharing-the-kotlin-compiler)
+on large mixed Metro projects. This changes only how the worker loads plugins
+and compiles hot code. The [comparison](https://github.com/aglose/tandoor/commit/09a3f5a)
+ran HomeSafe at `5c903fa` against `438a8a0` on two four-CPU Linux runners
+([0](https://github.com/aglose/tandoor/actions/runs/52926820760),
+[1](https://github.com/aglose/tandoor/actions/runs/52931201219)). Each timed
+`lint :androidApp --variant debug --once --locked --json --offline` started
+from downloads alone with the action cache off, Temurin 21 and SDK tools 24.0.
+
+Median wall time fell from 229.4 to 215.2 s. The median paired change was
+−5.8%, with all six pairs faster. CPU time rose in every pair. The new
+compiler takes advantage of spare CPU early in the build, leaving less
+room to overlap analysis with compilation. The highest observed memory
+use rose from 9,730 to 10,512 MiB. The server, vital lint, two-thread
+runs and the default 3 GiB compiler heap on an 8 GiB machine keep their
+previous policy.
+
+Each cell gives base / change. The split is the creation of `LintJobs.java`
+after compiling and preparing reports. CPU is machine-wide busy time and
+memory is the largest drop in available memory sampled every 250 ms.
+
+| Runner | Pair | First | Wall (s) | Change | Before lint (s) | Lint and finish (s) | CPU (s) | Memory (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | base | 245.3 / 225.1 | -8.3% | 119.0 / 95.7 | 126.3 / 129.4 | 778.2 / 801.9 | 9730 / 10512 |
+| 0 | 2 | change | 246.5 / 229.7 | -6.8% | 118.3 / 99.1 | 128.2 / 130.7 | 782.3 / 822.8 | 9505 / 9475 |
+| 0 | 3 | base | 252.1 / 231.1 | -8.3% | 119.2 / 102.5 | 133.0 / 128.6 | 812.3 / 818.5 | 9492 / 9453 |
+| 1 | 1 | change | 211.7 / 201.5 | -4.8% | 97.8 / 86.7 | 113.9 / 114.9 | 686.6 / 732.8 | 9398 / 9516 |
+| 1 | 2 | base | 213.5 / 205.3 | -3.9% | 95.7 / 87.8 | 117.8 / 117.4 | 698.5 / 746.9 | 9513 / 9425 |
+| 1 | 3 | change | 206.6 / 201.1 | -2.6% | 97.8 / 87.2 | 108.7 / 113.9 | 667.7 / 731.1 | 9385 / 9413 |
+
+Every run reproduced the same 8,237 files on its runner, including classes,
+17 reports, their text and status, and derived baselines. The complete JSON
+including warnings matched byte for byte. Source baselines and locks stayed
+unchanged. The worker ran with C1 on the base and a 40-byte hot inlining
+limit on the change. The [compiler fixture](tests/lint_keep.py) also counts
+compiler loads with both policies.
+
 ## Lint that skips
 
 Tandoor used to analyse all 17 lint reports of HomeSafe again on every run. The
