@@ -369,25 +369,6 @@ impl Out<'_> {
         self.buf.clear();
         Ok(())
     }
-    /// Copy packed bytes directly between files where supported. Both
-    /// cursors are explicit so a short copy can continue through the buffer.
-    fn packed(&mut self, from: &File, name: &Path, at: u64, len: u64) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if len >= 128 << 10 {
-            self.flush()?;
-            let mut src = at;
-            let mut left = len;
-            while left != 0 {
-                match rustix::fs::copy_file_range(from, Some(&mut src), self.file, Some(&mut self.pos), left as usize) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => left -= n as u64,
-                }
-            }
-            return self.copy(from, name, src, left, |_| {});
-        }
-        self.copy(from, name, at, len, |_| {})
-    }
-
     /// Copies a range of another file.
     fn copy(&mut self, from: &File, name: &Path, mut at: u64, mut len: u64, mut each: impl FnMut(&[u8])) -> Result<()> {
         while len > 0 {
@@ -473,7 +454,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
                         known.extend_from_slice(&last.chunks[first..limit]);
                     }
                 }
-                out.packed(&last.file, temp, old.data, end - old.data)?;
+                out.copy(&last.file, temp, old.data, end - old.data, |_| {})?;
                 report.reused += olds.len() - i;
                 continue;
             }
@@ -491,7 +472,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
                 Source::Zip(a, z) if e.stored == (a.entries[*z].method == STORED) && (e.stored || deflate_java(e, o.level, deflate_versions) || a.entries[*z].packed < a.entries[*z].size) => {
                     let x = &a.entries[*z];
                     let at = a.data_offset(x)?;
-                    place(&mut out, e, &keys[i], x.method, x.crc, x.packed, x.size, |out| out.packed(&a.file, &a.path, at, x.packed))?
+                    place(&mut out, e, &keys[i], x.method, x.crc, x.packed, x.size, |out| out.copy(&a.file, &a.path, at, x.packed, |_| {}))?
                 }
                 Source::File(p) => store_file(&mut out, e, &keys[i], p)?,
                 Source::Bytes(b) => store_bytes(&mut out, e, &keys[i], b)?,
