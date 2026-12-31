@@ -70,7 +70,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
     e.notes.lock().unwrap().extend(notes);
     let app = e.module(&name)?;
-    let (reports, reused) = prepare(&e, app, vital, how.offline)?.run(&e)?;
+    let mode = if vital { Mode::Vital } else { Mode::Full };
+    let (reports, reused) = prepare(&e, app, mode, how.offline)?.run(&e)?;
     e.finish_actions();
     let ok = reports.iter().all(|r| r["ok"] == true);
     let notes = e.notes.lock().unwrap();
@@ -120,10 +121,11 @@ fn beside_shrink(threads: usize, memory_mb: u32, commands: usize) -> bool {
 
 pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res<Option<Vital>> {
     if !app.lint.check_release_builds || e.debuggable(app) { return Ok(None); }
-    let check = Vital { job: prepare(e, app, true, offline)?, result: Default::default() };
+    let mode = if e.minified(app).unwrap_or(false) { Mode::BeforeShrink } else { Mode::Vital };
+    let check = Vital { job: prepare(e, app, mode, offline)?, result: Default::default() };
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     if beside_shrink(e.threads.min(cpus), crate::engine::machine_memory(), check.job.commands.len())
-        && e.minified(app).unwrap_or(false) {
+        && mode == Mode::BeforeShrink {
         return Ok(Some(check));
     }
     check.check(e)?;
@@ -229,8 +231,12 @@ fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
     Ok(tool)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Full, Vital, BeforeShrink }
+
 /// Build all classes and manifests that lint needs before scheduling its checks.
-fn prepare(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Prepared> {
+fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared> {
+    let vital = mode != Mode::Full;
     let sdk = e.sdk_root_without_ndk()?;
     let version = std::env::var_os("TANDOOR_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
@@ -301,7 +307,7 @@ fn prepare(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Prepared
     crate::solve::fetch(&e.p, &e.lock, lint_inputs, &e.store, offline)?;
     roots.extend(&features);
     roots.extend(used);
-    e.prepare_lint(app, &roots, vital)?;
+    e.prepare_lint(app, &roots, mode)?;
     let mut checks = BTreeMap::new();
     for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
     // Lint loads each registry once in an aggregate app analysis. An
@@ -776,17 +782,22 @@ impl Engine {
     }
 
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
-    fn prepare_lint(&self, app: &Module, roots: &[&Module], vital: bool) -> Res {
+    fn prepare_lint(&self, app: &Module, roots: &[&Module], mode: Mode) -> Res {
         let all = self.needed(roots)?;
         let manifests: BTreeSet<_> = self.parts(app)?.0.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str()).collect();
         let mut plan = Plan::default();
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
             0.5, 50, || self.manifest(app));
-        // Vital lint can run inside a release build that still needs this worker.
-        if !vital { self.plan_compiler(&plan); }
+        // A release with fatal checks compiles here, before packaging sees
+        // the saved Kotlin steps. Standalone --vital keeps its usual loaders.
+        match mode {
+            Mode::Full => self.plan_compiler(&plan),
+            Mode::BeforeShrink => self.plan_shared_compiler(&plan, true),
+            Mode::Vital => {}
+        }
         let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
-        if !vital { self.finish_compiler_plan(); }
+        if mode != Mode::Vital { self.finish_compiler_plan(); }
         let moved = self.drop_moved();
         self.save()?;
         if !moved.is_empty() { return Err("sources changed during compilation. Run lint again".into()); }

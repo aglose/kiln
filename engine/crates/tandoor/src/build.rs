@@ -314,8 +314,9 @@ impl Engine {
         let (p, _) = self.checked_apk_plan(app, bundle, vital)?;
         let app = self.module(app)?;
         let shrink = p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink"));
+        if shrink { self.plan_compiler(&p); }
         if shrink || (!bundle && vital.is_none() && self.v.build_type == "debug" && self.debuggable(app)) {
-            self.plan_package_compiler(&p, shrink);
+            self.plan_shared_compiler(&p, shrink);
         }
         let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
         self.finish_compiler_plan(); // Also on failure or when shrink was restored.
