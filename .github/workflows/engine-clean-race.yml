@@ -54,6 +54,11 @@ jobs:
           }
           build tandoor
           rsync -aci --delete --exclude=target/ ../trial/engine/ engine/
+          touch engine/crates/tandoor/src/main.rs
           build candidate
+          if cmp -s "$RUNNER_TEMP/engine/tandoor" "$RUNNER_TEMP/engine/candidate"; then
+            echo "Candidate does not differ from baseline"
+            exit 1
+          fi
           cd ..
           python3 -Bu harness/engine/tests/dex_pairs.py
