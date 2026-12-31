@@ -102,6 +102,8 @@ def pr_seed():
                     if file.is_file() and not to.exists():
                         to.parent.mkdir(parents=True, exist_ok=True)
                         file.rename(to)
+            # Libraries that the last arm converted would otherwise be missing from the actions of the next one.
+            race.wipe(race.STORE)
         race.wipe(race.RACE)
     for folder in (*(kept / a / n for a in ("old", "new") for n in SAVED), *sorted((race.gradle_home() / "caches").iterdir())):
         print(folder, sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()) // 2**20, "MiB", flush=True)

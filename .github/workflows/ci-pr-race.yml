@@ -29,7 +29,8 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { app: homesafe, case: 'stability', runner: 0 }
+          - { app: homesafe, case: 'debug,stability', runner: 0 }
+          - { app: kotlinconf, case: 'debug', runner: 0 }
     env:
       APP: ${{ matrix.app }}
       CASES: ${{ matrix.case }}
@@ -68,6 +69,10 @@ jobs:
       max-parallel: 3
       matrix:
         include:
+          - { app: homesafe, case: debug, change: private, runner: 0, first: gradle, second: old, third: new }
+          - { app: homesafe, case: debug, change: private, runner: 1, first: new, second: old, third: gradle }
+          - { app: kotlinconf, case: debug, change: private, runner: 0, first: gradle, second: old, third: new }
+          - { app: kotlinconf, case: debug, change: private, runner: 1, first: new, second: old, third: gradle }
           - { app: homesafe, case: stability, change: private, runner: 0, first: gradle, second: old, third: new }
           - { app: homesafe, case: stability, change: private, runner: 1, first: new, second: old, third: gradle }
           - { app: homesafe, case: stability, change: body, runner: 0, first: gradle, second: old, third: new }
