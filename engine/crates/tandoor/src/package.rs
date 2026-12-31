@@ -814,7 +814,7 @@ impl Engine {
             if let Some(warnings) = &previous.dex_warnings { warnings.replay(&at, &mut self.notes.lock().unwrap()); }
             return Ok(());
         }
-        let reusable = |r: &Rec| r.dex_warnings.as_ref().is_none_or(|w| w.unambiguous());
+        let reusable = |o: &Rec| o.dex_warnings.as_ref().is_none_or(|w| w.can_update(o, &r));
         let old = old.filter(reusable);
         let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?;
         let parts = ["dex-classes", "dex", "dex-graph"];
@@ -862,30 +862,54 @@ impl Engine {
             }
         }
         // An application for users is made in one piece in the end, so there is nothing to gain from doing single classes, and what they leave behind would stay.
-        if let Some(o) = old.as_ref().filter(|_| joined) { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
+        if let Some(o) = old.as_ref().filter(|_| joined) {
+            let mut changed = o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>();
+            changed.retain(|n| o.files.get(*n) != r.files.get(*n));
+            if o.dex_warnings.is_some() {
+                // Include enough real inputs to follow the same D8 scheduling
+                // path as the clean build. Let D8 update their graph as usual.
+                crate::dex_warnings::complete_batch(&r, &mut changed);
+            }
+            q = q.all("changed", changed.into_iter().map(String::as_str));
+        } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
         if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
+        let mut retained = BTreeSet::new();
         let mut notes = vec![];
         for d in &folders { q = q.with("in", s(d)); }
         fs::create_dir_all(&each).map_err(err(&each))?;
         if !r.files.is_empty() {
             let previous = old.as_mut().and_then(|o| o.dex_warnings.take());
             if previous.is_some() { q = q.with("trackWarnings", "true"); }
-            let answer = self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?;
+            q = q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2");
+            // A first metadata failure may arrive on a partial edit. Its
+            // scheduling mode is unknown until a complete invocation.
+            let retry = (joined && previous.is_none() && q.get("changed").is_some()).then(|| q.clone());
+            let mut answer = self.call_unpublished(q)?;
             if joined {
-                r.dex_warnings = crate::dex_warnings::Metadata::collect(&at, answer.notes.iter().map(|n| n.text.as_str()));
+                let collect = |a: &crate::worker::Answer| crate::dex_warnings::Metadata::collect(&at, a.notes.iter().map(|n| n.text.as_str()));
+                r.dex_warnings = collect(&answer);
+                if let Some(mut full) = retry.filter(|_| r.dex_warnings.is_some() && answer.msg.get("full") == Some("false")) {
+                    full.0.retain(|(k, _)| k != "changed");
+                    answer = self.call_unpublished(full)?;
+                    r.dex_warnings = collect(&answer);
+                }
                 if let Some(mut kept) = previous.filter(|_| answer.msg.get("full") == Some("false")) {
                     kept.retain(&answer.msg.list("rechecked").collect());
                     if !kept.is_empty() {
-                        kept.replay(&at, &mut self.notes.lock().unwrap());
+                        kept.replay(&at, &mut retained);
+                        self.notes.lock().unwrap().extend(retained.iter().cloned());
                         if let Some(fresh) = r.dex_warnings.take() { kept.extend(*fresh); }
                         r.dex_warnings = Some(kept);
                     }
                 }
             }
+            self.publish_warnings(&answer);
             notes.extend(answer.notes);
         }
         if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
-        self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text));
+        // A local seed can populate an exact action entry. Its diagnostics
+        // include unchanged classes as well as those D8 just checked.
+        self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text).chain(retained));
         if old.is_none() && !seeded {
             if let Some(sk) = &seed_key {
                 self.save_seed("dex", sk, &at, &parts, &r);
