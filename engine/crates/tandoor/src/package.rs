@@ -355,9 +355,19 @@ impl Engine {
     }
     /// The compiled resources of a library, or nothing if it has none.
     pub fn library_resources(&self, name: &str) -> Res<Option<PathBuf>> {
-        let l = self.library(name)?; let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) }; if android(list_res(res))?.is_empty() { return Ok(None); }
+        let l = self.library(name)?;
+        let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) };
         let pseudo = self.pseudo_locales();
-        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2"), pseudo.to_string()]); Ok(Some(self.shared_step(&format!("{name} res"), "resources", &key, |d| android(self.aapt()?.compile_aar_resources(res, &d.join("res.zip"), pseudo)).map(|_| ()))?.join("res.zip")))
+        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2"), pseudo.to_string()]);
+        // The unpack directory is keyed by the AAR contents. Only nonempty,
+        // validated resource sets produce an archive, published atomically.
+        let archive = self.shared_path("resources", &key).join("res.zip");
+        if archive.is_file() { return Ok(Some(archive)); }
+        if android(list_res(res))?.is_empty() { return Ok(None); }
+        self.shared_step(&format!("{name} res"), "resources", &key, |d| {
+            android(self.aapt()?.compile_aar_resources(res, &d.join("res.zip"), pseudo)).map(|_| ())
+        })?;
+        Ok(Some(archive))
     }
 
     pub fn manifest(&self, m: &Module) -> Res {
@@ -1581,6 +1591,45 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn library_resource_hits_follow_the_aar_contents() {
+        let root = std::env::temp_dir().join(format!("tandoor-aar-res-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        write(&root.join("app/tandoor.xdl"), br#"androidApplication {
+          namespace "sample.app"
+          applicationId "sample.app"
+          compileSdk 36
+          minSdk 24
+        }"#).unwrap();
+        let project = || tandoor_xdl::load(&root, &[]).unwrap();
+        let p = project();
+        let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
+        let mut store = Store::open();
+        store.dir = root.join("store");
+        let mut e = Engine::open_in(p, Lock::default(), v, ":app", Arc::new(store), root.join("out")).unwrap();
+        let name = "./local.aar";
+        let replace = |file: &str| {
+            let entries = BTreeMap::from([
+                ("AndroidManifest.xml".into(), br#"<manifest package="sample.lib"/>"#.to_vec()),
+                (file.into(), b"<resources/>".to_vec()),
+            ]);
+            write(&root.join(name), &tandoor_android::aar::write_deterministic_zip(&entries).unwrap()).unwrap();
+        };
+        replace("res/values/strings.xml");
+        let key = hash([e.sum(name), e.tool_sum("aapt2"), e.pseudo_locales().to_string()]);
+        let zip = e.shared("resources", &key, |d| write(&d.join("res.zip"), b"cached")).unwrap().join("res.zip");
+        assert_eq!(e.library_resources(name).unwrap(), Some(zip));
+        // Replacing a project-local archive must still validate its new files,
+        // even when the old archive is available in the shared store.
+        replace("res/invalid/strings.xml");
+        e.again(project(), Lock::default(), ":app").unwrap();
+        assert!(e.library_resources(name).unwrap_err().contains("not a kind of resource folder"));
+        replace("res/values/.ignored");
+        e.again(project(), Lock::default(), ":app").unwrap();
+        assert_eq!(e.library_resources(name).unwrap(), None);
+        remove(&root).unwrap();
     }
 
     #[test]
