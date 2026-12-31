@@ -1,0 +1,38 @@
+name: KotlinConf lookup evidence
+on:
+  push:
+    branches: [bench/fresh-lookup-evidence-5dd0676]
+permissions: {contents: read}
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      APP: kotlinconf
+      CASE: debug
+      RUNNER_INDEX: '0'
+      GRADLE_USER_HOME: /home/runner/gradle-kotlinconf-profile
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {path: harness, persist-credentials: false, fetch-depth: 0}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: {distribution: temurin, java-version: 21}
+      - name: Compile instrumented engines
+        run: |
+          mkdir "$RUNNER_TEMP/engine"
+          for c in db31f665998cf6644cb495f2ba5cbd6a36f84ccb 5dd0676ccb0df8f8addfb240a0060672993d7a88; do
+            mkdir "$c"
+            git -C harness archive "$c" engine | tar -xf - -C "$c"
+            python3 -B harness/engine/tests/lookup_profile.py probe "$c"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target-$c" cargo build --locked --release -p tandoor --manifest-path "$c/engine/Cargo.toml"
+            cp "$RUNNER_TEMP/target-$c/release/tandoor" "$RUNNER_TEMP/engine/${c:0:7}"
+          done
+          cp "$RUNNER_TEMP/engine/5dd0676" "$RUNNER_TEMP/engine/tandoor"
+      - name: Classify private-function misses on pinned KotlinConf
+        run: python3 -Bu harness/engine/tests/lookup_profile.py run
