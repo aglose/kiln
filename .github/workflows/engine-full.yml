@@ -301,7 +301,7 @@ jobs:
 
   lint-keep:
     name: Lint skips only what has not changed
-    needs: plan
+    needs: [plan, lint]
     if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'lint')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
