@@ -83,32 +83,51 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     if ok { Ok(()) } else { Err(String::new()) }
 }
 
-pub struct Prepared { tool: PathBuf, sdk: PathBuf, commands: Vec<Invocation> }
-
-pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res<Option<Prepared>> {
-    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(None); }
-    let job = prepare(e, app, true, offline)?;
-    if e.threads >= 4 && crate::engine::machine_memory() >= 15 * 1024 && job.commands.len() == 1 && e.minified(app)? {
-        return Ok(Some(job));
-    }
-    job.check(e)?;
-    Ok(None)
-}
+struct Prepared { tool: PathBuf, sdk: PathBuf, commands: Vec<Invocation> }
 
 impl Prepared {
     fn run(&self, e: &Engine) -> Res<(Vec<serde_json::Value>, usize)> {
         e.run_lint(&self.tool, &self.sdk, &self.commands)
     }
-
-    pub fn check(&self, e: &Engine) -> Res {
-    let mut errors = vec![];
-    for r in self.run(e)?.0 {
-        let text = r["text"].as_str().unwrap().trim();
-        if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
-        else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
-    }
-    if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
 }
+
+/// Holds one invocation's result until the release command has reported it.
+/// A failure elsewhere in the plan can stop the scheduler before lint starts.
+pub struct Vital {
+    job: Prepared,
+    result: std::sync::OnceLock<Res>,
+}
+
+impl Vital {
+    pub fn check(&self, e: &Engine) -> Res {
+        self.result.get_or_init(|| {
+            let mut errors = vec![];
+            for r in self.job.run(e)?.0 {
+                let text = r["text"].as_str().unwrap().trim();
+                if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
+                else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
+            }
+            if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
+        }).clone()
+    }
+}
+
+// One lint command has a separate 2 GiB JVM. Keep the serial path on
+// smaller machines and when lint can start several analyses together.
+fn beside_shrink(threads: usize, memory_mb: u32, commands: usize) -> bool {
+    threads >= 4 && memory_mb >= 15 * 1024 && commands == 1
+}
+
+pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res<Option<Vital>> {
+    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(None); }
+    let check = Vital { job: prepare(e, app, true, offline)?, result: Default::default() };
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if beside_shrink(e.threads.min(cpus), crate::engine::machine_memory(), check.job.commands.len())
+        && e.minified(app).unwrap_or(false) {
+        return Ok(Some(check));
+    }
+    check.check(e)?;
+    Ok(None)
 }
 
 enum Report { Module, Combined, Test }
@@ -1193,6 +1212,15 @@ fn descriptor_size(modules: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::versioned;
+
+    #[test]
+    fn one_fatal_report_can_share_a_large_runner_with_r8() {
+        use super::beside_shrink;
+        assert!(beside_shrink(4, 15_701, 1));
+        assert!(!beside_shrink(2, 15_701, 1));
+        assert!(!beside_shrink(4, 8192, 1));
+        assert!(!beside_shrink(4, 15_701, 2));
+    }
 
     #[test]
     fn only_native_code_and_assets_are_left_out() {

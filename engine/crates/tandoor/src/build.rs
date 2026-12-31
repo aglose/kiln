@@ -148,7 +148,7 @@ impl Engine {
     }
     /// An error comes with the step that failed; `tandoor` stands for what happens before the first one.
     pub fn build(&self, app: &str, bundle: bool) -> Result<Built, Vec<(String, String)>> { self.build_checked(app, bundle, None) }
-    pub fn build_checked(&self, app: &str, bundle: bool, vital: Option<crate::lint::Prepared>) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle, vital).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("tandoor".into(), e)] }) }
+    pub fn build_checked(&self, app: &str, bundle: bool, vital: Option<&crate::lint::Vital>) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle, vital).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("tandoor".into(), e)] }) }
     /// Compiles and packages one or more library modules into deterministic JAR/AAR artifacts.
     pub fn build_libraries(&self, targets: &[&str]) -> Result<LibraryBuilt, Vec<(String, String)>> {
         self.go_libraries(targets).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("tandoor".into(), e)] })
@@ -238,6 +238,10 @@ impl Engine {
     }
     /// The plan and its D8 request key, for sharing compatible dex steps across APKs.
     pub(crate) fn apk_plan(&self, app: &str, bundle: bool) -> Res<(Plan<'_>, String)> {
+        self.checked_apk_plan(app, bundle, None)
+    }
+
+    fn checked_apk_plan<'a>(&'a self, app: &str, bundle: bool, vital: Option<&'a crate::lint::Vital>) -> Res<(Plan<'a>, String)> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
         if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
         if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
@@ -278,7 +282,12 @@ impl Engine {
             }
             if small {
                 p.add(self, n(a, "java files"), code.clone(), 0.5, 100, move || self.java_files(app)); p.add(self, n(a, "profile rules"), code.clone(), 2.0, 300, move || self.whole_profile(app));
-                // R8 needs most of the memory that there is, so it asks for all of it and runs alone.
+                if let Some(check) = vital {
+                    // All classes and manifests are final. Start alongside profile expansion.
+                    // The pack step below waits for every step, including this check.
+                    p.add(self, n(a, "vital lint"), code.clone(), 50.0, 0, move || check.check(self));
+                }
+                // Reserve the entire compiler heap for R8. Lint has a JVM of its own.
                 p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]).chain(features.iter().map(|f| n(&f.path, "java files"))), 40.0, self.step_memory(), move || self.shrink(app));
             } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
             p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
@@ -301,18 +310,8 @@ impl Engine {
         Ok((p, common.1.clone()))
     }
 
-    fn go(&self, app: &str, bundle: bool, vital: Option<crate::lint::Prepared>) -> Res<Built> {
-        let (mut p, _) = self.apk_plan(app, bundle)?;
-        if let Some(check) = vital {
-            // Same inputs as profile expansion. Lint has a separate heap, so it can
-            // overlap R8 without reserving a share of the compiler's heap.
-            let after = p.steps[p.at[&format!("{app} profile rules")]].after.clone();
-            let pack = p.at[&format!("{app} {}", if bundle { "bundle" } else { "apk" })];
-            let lint = p.steps.len();
-            p.add(self, format!("{app} vital lint"), [], 50.0, 0, move || check.check(self));
-            p.steps[lint].after = after;
-            p.steps[pack].after.push(lint);
-        }
+    fn go(&self, app: &str, bundle: bool, vital: Option<&crate::lint::Vital>) -> Res<Built> {
+        let (p, _) = self.checked_apk_plan(app, bundle, vital)?;
         let app = self.module(app)?;
         self.plan_compiler(&p);
         let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
