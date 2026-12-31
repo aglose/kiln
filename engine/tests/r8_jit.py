@@ -34,7 +34,7 @@ def check(engine, offline=True, small=False):
     env = race.environment("tandoor")
     events = race.RACE / "events"
     if small:
-        command = limits.scoped(command, env, events, scope=["MemoryMax=8G", "MemorySwapMax=0", "CPUQuota=200%"])
+        command = limits.scoped(command, env, events)
     # Record only the flags under test. The worker for R8 lives for one step.
     seen, done = set(), Event()
 
@@ -102,6 +102,7 @@ def main():
 
 
 if __name__ == "__main__":
+    limits.SCOPE = ["MemoryMax=8G", "MemorySwapMax=0", "CPUQuota=200%"]
     race.prepare()
     try:
         main()

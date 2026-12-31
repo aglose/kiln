@@ -33,10 +33,10 @@ def runs(shard):
     return [name for i in range(2 if shard == SMALL else 3) for name in order(["manual", "unset"], shard + i)]
 
 
-def scoped(command, env, events, *, scope=SCOPE):
+def scoped(command, env, events):
     """sudo starts the scope and drops the environment, so env passes it on."""
     return ["sudo", "systemd-run", "--scope", "--quiet", f"--uid={os.getuid()}", f"--gid={os.getgid()}",
-            *(x for p in scope for x in ("-p", p)), "env", "-i", *(f"{k}={v}" for k, v in env.items()),
+            *(x for p in SCOPE for x in ("-p", p)), "env", "-i", *(f"{k}={v}" for k, v in env.items()),
             f"SCOPE_EVENTS={events}", "sh", "-c", COUNT, "sh", *map(str, command)]
 
 
