@@ -56,7 +56,9 @@ def main():
     rows = []
     for trial, opts in [
         ("main",""), ("split-2","-Dtest.shards=2"), ("split-3","-Dtest.shards=3"),
-        ("two backend threads","-Dtest.parallel=true"), ("fold paths",""), ("main","")]:
+        ("two backend threads","-Dtest.parallel=true"), ("fold paths",""), ("main",""),
+        *(("C1 "+str(n), "-XX:C1MaxInlineSize="+str(n)) for n in [15, 8, 20, 4, 12, 15]),
+        ("main","")]:
         race.environment = lambda tool: dict(normal(tool), TANDOOR_JAVA_OPTIONS=opts, **({"TEST_LITERAL":"1"} if trial=="fold paths" else {}))
         print(trial,flush=True)
         done, threads = Event(), {}
