@@ -1009,7 +1009,7 @@ impl Engine {
         };
         // Only the local debug server can carry an isolated edit reference
         // across sessions. The rest of the eligibility checks are unchanged.
-        let edit_reference = old.as_ref().filter(|_| edited.is_some() && self.cache_enabled()
+        let edit_reference = old.as_ref().filter(|_| edited.is_some() && m.features.compose.is_some() && self.cache_enabled()
             && self.v.build_type == "debug" && self.p.module(&self.app).is_some_and(|app| self.debuggable(app)))
             .map(|o| o.gives.clone());
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).

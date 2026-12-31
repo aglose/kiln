@@ -276,7 +276,7 @@ sources, compiler inputs and dependencies must match the saved build.
 
 For debuggable Android applications using the debug build type, a local
 server with its action cache enabled keeps one reference per eligible
-module in the module output directory under `.kmp-edit`. This allows the
+Compose module in its output directory under `.kmp-edit`. This allows the
 next edit to use the same checks after a server restart. The directory
 is private to the current user. It contains the last edited source file
 (up to 64 KiB) and the corresponding whole compilation's classes and
