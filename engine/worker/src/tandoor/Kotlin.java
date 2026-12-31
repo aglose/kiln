@@ -104,7 +104,9 @@ final class Kotlin {
         var names = in.m.containsKey("names") ? new Names(in) : null;
         var op = Calls.compile(kt, in, dest, args, names);
         execute(kt, in, session -> {
-            var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
+            CompilationResult r;
+            var trace = new Trace(in);
+            try { r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log)); } finally { trace.stop(names); }
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
         if (names != null) {

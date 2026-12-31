@@ -69,6 +69,7 @@ final class Names implements CompilerLookupTracker {
     private List<String> witnesses = List.of();
 
     Names() { verify = false; }
+    Set<String> files() { return of.keySet(); }
     Names(Msg in) {
         verify = in.on("verify-metro");
         if (verify) modified = Set.copyOf(in.all("modified"));
