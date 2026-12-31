@@ -271,8 +271,7 @@ def environment(tool):
         # Tandoor also takes downloads from Gradle's cache if it finds one. Here it must bring its own.
         env.update(GRADLE_USER_HOME=str(NOTHING), TANDOOR_STORE=str(STORE), TANDOOR_CACHE="off",
                    TANDOOR_CMDLINE_TOOLS=LINT_SDK.split(";")[1])
-        if case != "stability":
-            env["TANDOOR_STRICT_IMPORT"] = "1"
+        env["TANDOOR_STRICT_IMPORT"] = "1"
     if (app, case) == (HOMESAFE, "bundle"):
         env.update(ANDROID_KEYSTORE_FILE=str(RACE / "key.p12"), ANDROID_KEYSTORE_PASSWORD="only-here",
                    ANDROID_KEY_ALIAS="race", ANDROID_KEY_PASSWORD="only-here")
@@ -289,11 +288,9 @@ def command(tool, offline, settings=None, engine="tandoor", profile=False):
 
 
 def fresh(tool):
-    wipe(APP, RACE / "stability")
+    wipe(APP)
     APP.mkdir()
     subprocess.run(["tar", "-xf", RACE / f"{tool}.tar", "-C", APP], check=True)
-    if tool == "tandoor":
-        (RACE / "stability").mkdir()
 
 
 def one(root):
@@ -312,6 +309,9 @@ def keep(tool, output):
     report = json.loads(output) if tool == "tandoor" else {}
     if tool == "tandoor" and report.get("ok") is not True:
         raise Failed("Tandoor reported a failure")
+    if app == HOMESAFE:
+        # Lint returns early, but its Kotlin compilation must produce the same reports too.
+        (folder / "stability").write_bytes(pickle.dumps(stability_reports(tool, variant)))
     if case == "lint":
         found = lint_findings(app, tool, report)
         (folder / "lint").write_bytes(pickle.dumps(found))
@@ -329,8 +329,6 @@ def keep(tool, output):
             if (reports / name).is_file():
                 (folder / name).parent.mkdir(exist_ok=True)
                 shutil.copyfile(reports / name, folder / name)
-    if case == "stability":
-        (folder / "stability").write_bytes(pickle.dumps(stability_reports(tool)))
     return dict(result=payload(folder / "made.zip"), mb=round(made.stat().st_size / 1e6, 1), **({"chosen": report["settings"]} if "settings" in report else {}))
 
 
@@ -342,14 +340,11 @@ def payload(path):
     return sha256(repr(rows).encode()).hexdigest()[:16]
 
 
-def stability_reports(tool):
+def stability_reports(tool, variant):
+    import local_stability
     sys.path.insert(0, str(RACE / "source"))
-    from scripts.ci import tandoor_stability as gate
-    found = {}
-    for module in gate.MODULES:
-        path = (APP / module / "build/stability/compileAndroidMain" if tool == "gradle" else RACE / "stability" / module) / "stability-info.json"
-        found[module] = sorted(gate.report(path.read_text(encoding="utf-8")))
-    return found
+    from scripts.ci import tandoor_stability_native as native
+    return local_stability.findings(native, APP, None if tool == "gradle" else APP / ".tandoor", variant)
 
 
 def lint_findings(app, tool, report):
@@ -389,6 +384,10 @@ def check(tool_env):
     apks = [folder / "made.zip" for folder in (left, right)]
     notes = []
     try:
+        if app == HOMESAFE:
+            a, b = (pickle.loads((folder / "stability").read_bytes()) for folder in (left, right))
+            if not a or a != b:
+                raise Failed(f"stability reports differ in {sum(a.get(m) != b.get(m) for m in a.keys() | b.keys())} modules")
         if case == "lint":
             a, b = (pickle.loads((folder / "lint").read_bytes()) for folder in (left, right))
             if a != b:
@@ -398,10 +397,6 @@ def check(tool_env):
                           for issue, n in sorted(Counter(key[0] for key in rest.elements()).items())]
         elif app == HOMESAFE and case in ("debug", "stability"):
             from homesafe import Blocked, compare
-            if case == "stability":
-                a, b = (pickle.loads((folder / "stability").read_bytes()) for folder in (left, right))
-                if a != b:
-                    raise Failed(f"stability reports of {sum(a[m] != b[m] for m in a)} modules differ")
             try:
                 compare(*apks, env)
             except Blocked as error:
@@ -495,7 +490,7 @@ def prepare():
         prepare_optimized(trees)
     elif case == "bundle":
         prepare_bundle(trees, env)
-    elif case == "stability":
+    if app == HOMESAFE:
         prepare_stability(trees["tandoor"], env)
     for tool, tree in trees.items():
         subprocess.run(["tar", "-cf", RACE / f"{tool}.tar", "-C", tree, "."], check=True)
@@ -544,15 +539,12 @@ def prepare_bundle(trees, env):
 
 
 def prepare_stability(tree, env):
-    """HomeSafe's own way to give Tandoor the analyzer that its Gradle build always applies, once, as if it were checked in."""
-    sys.path.insert(0, str(RACE / "source"))
-    from scripts.ci import tandoor_stability_native as native
-    jars = RACE / "jars"
-    jars.mkdir()
-    # The lock names modules by their place in the project, and the reports go to one fixed folder.
+    """Pin the analyzer for all variants. HomeSafe checks that only plugin declarations and pins changed."""
+    import local_stability
     tree.rename(APP)
-    native.overlay(APP, RACE / "stability", native.artifact(jars, "compose-stability-compiler"))
-    run(APP, env, [Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor", "lock", ":androidApp", "--variant", "debug"], "lock with the analyzer")
+    local_stability.prepare(RACE / "source", APP, RACE, lambda root: run(
+        root, env, [Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor", "lock", ":androidApp", "--variant", "debug"],
+        "lock with the analyzer"))
     shutil.rmtree(APP / ".tandoor", ignore_errors=True)
     APP.rename(tree)
 
@@ -824,6 +816,8 @@ def seed():
 
 def write(result, kind):
     app, case, *_ = config()
+    if app == HOMESAFE and kind != "tune":
+        result["stability"] = True
     metrics = dict(app=app, case=case, kind=kind, runner=int(os.environ["RUNNER_INDEX"]), engine=os.environ["ENGINE_COMMIT"], harness=os.environ["GITHUB_SHA"],
                    run=os.environ["GITHUB_RUN_ID"], cpu=cpu_model(), cpu_count=os.cpu_count(), memory_mib=memory_total(), image=os.getenv("ImageVersion"), **result)
     Path("metrics.json").write_text(json.dumps(metrics, indent=1))
@@ -891,6 +885,8 @@ def missing(metrics, planned, caches):
 
 def summary(metrics):
     lines = []
+    unmatched = {(m["app"], m["case"], m["kind"]) for m in metrics
+                 if m["app"] == HOMESAFE and m["case"] != "stability" and not m.get("stability")}
     differences = {(m["app"], m["case"], m["kind"]) for m in metrics if m.get("differences")}
     groups = group(m for m in metrics if m["kind"] in ("offline", "job"))
     if groups:
@@ -913,7 +909,7 @@ def summary(metrics):
                 runners[runner].append(gap <= 0)
             counts = ", ".join(f"R{i} {sum(hits)}/{len(hits)}" for i, hits in runners.items())
             notes = []
-            if app == HOMESAFE and case != "stability":
+            if (app, case, "offline" if kind == "offline" else "job") in unmatched:
                 notes.append("Gradle alone runs stability analysis")
             if (app, case, "offline" if kind == "offline" else "job") in differences:
                 notes.append("output differences reported")

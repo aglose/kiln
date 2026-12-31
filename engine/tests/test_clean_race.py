@@ -23,6 +23,40 @@ def metrics(**more):
 
 
 class CleanRace(unittest.TestCase):
+    def test_homesafe_rejects_changed_stability_findings_before_comparing_each_artifact(self):
+        import pickle
+        with TemporaryDirectory() as tmp, patch.object(race, "OUT", Path(tmp)):
+            for tool in race.TOOLS:
+                folder = race.OUT / tool
+                folder.mkdir()
+                (folder / "stability").write_bytes(pickle.dumps({"shared": tool}))
+            for case in race.CASES[race.HOMESAFE]:
+                with self.subTest(case=case), patch.dict("os.environ", APP=race.HOMESAFE, CASE=case, ANDROID_HOME="/sdk"):
+                    with self.assertRaisesRegex(race.Failed, "stability reports differ in 1 modules"):
+                        race.check({})
+
+    def test_homesafe_lint_keeps_reports_and_requires_a_fresh_output(self):
+        from collections import Counter
+        with TemporaryDirectory() as tmp, patch.object(race, "OUT", Path(tmp)), \
+                patch.dict("os.environ", APP=race.HOMESAFE, CASE="lint", ANDROID_HOME="/sdk"), \
+                patch.object(race, "lint_findings", return_value=Counter()), \
+                patch.object(race, "stability_reports", return_value={"app": b"same"}) as reports:
+            for tool in race.TOOLS:
+                race.keep(tool, '{"ok":true}')
+                reports.assert_called_with(tool, "debug")
+            self.assertEqual(race.check({}), [])
+            reports.side_effect = FileNotFoundError()
+            with self.assertRaises(FileNotFoundError):
+                race.keep("tandoor", '{"ok":true}')
+            self.assertFalse((race.OUT / "tandoor/stability").exists())
+
+    def test_older_homesafe_timings_keep_their_workload_warning(self):
+        rows = [sample("gradle", 100), sample("tandoor", 40, place=2)]
+        old = dict(metrics(samples=rows), app=race.HOMESAFE)
+        new = dict(old, stability=True, runner=1)
+        self.assertIn("Gradle alone runs stability analysis", "\n".join(race.summary([old, new])))
+        self.assertNotIn("Gradle alone runs stability analysis", "\n".join(race.summary([new])))
+
     def test_never_builds_off_a_hosted_runner(self):
         with patch.dict("os.environ", {}, clear=True):
             for command in ("prepare", "offline", "tune", "seed", "begin", "finish"):

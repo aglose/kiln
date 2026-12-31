@@ -33,13 +33,13 @@ def declare_outputs(tree, reports, modules):
         model.write_text(text.replace(option, "").replace(end, '"strongSkipping=true"], outputs ["stabilityOutputDir"] }]'))
 
 
-def findings(native, root, out):
+def findings(native, root, out, variant="debug"):
     result = {}
     for module in native.gate.MODULES:
         if out is None:
             folder = root / module / "build/stability/compileAndroidMain"
         else:
-            folder = Path(out) / "debug" / Path(module).name / "plugins" / native.PLUGIN / "stabilityOutputDir"
+            folder = Path(out) / variant / Path(module).name / "plugins" / native.PLUGIN / "stabilityOutputDir"
         rows = sorted(native.gate.report((folder / "stability-info.json").read_text(encoding="utf-8")))
         # Retain only a digest between edits, never the project's findings.
         result[module] = sha256(json.dumps(rows).encode()).digest()

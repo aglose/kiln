@@ -261,6 +261,11 @@ class LocalRace(unittest.TestCase):
         reference = stability.findings(native, self.folder, None)
         actual = stability.findings(native, self.folder, out)
         self.assertEqual(actual, reference)
+        for variant in ("benchmarkRelease", "release"):
+            with self.assertRaises(FileNotFoundError):
+                stability.findings(native, self.folder, out, variant)
+            write(out / variant / report.relative_to(out / "debug"), "a\nb\na")
+            self.assertEqual(stability.findings(native, self.folder, out, variant), reference)
         with self.assertRaises(FileNotFoundError):
             stability.findings(native, self.folder, self.folder / "clean")
         arms = {name: SimpleNamespace(reports={"edit": reference, "final": actual}) for name in (*TOOLS, "gradle-ic")}
