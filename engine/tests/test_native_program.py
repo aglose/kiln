@@ -81,3 +81,35 @@ class NativeProgram(unittest.TestCase):
                     recipe.compare_shrink(files, control, {**candidate, path: "changed"})
                 with self.assertRaises(RuntimeError):
                     recipe.compare_shrink(files, {**control, path: "changed"}, candidate)
+
+    def test_reflection_covers_untraced_implementations_and_annotated_fields(self):
+        import shutil
+        from zipfile import ZipFile
+
+        if not shutil.which("javac"):
+            self.skipTest("requires a JDK")
+        spec = importlib.util.spec_from_file_location("native_r8", recipe.WORKER.parent / "native_r8.py")
+        scanner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scanner)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api, impl = root / "Api.java", root / "Impl.java"
+            api.write_text("package com.android.tools.r8.metadata; public interface Api {}")
+            impl.write_text("""package renamed;
+class Impl implements com.android.tools.r8.metadata.Api { }
+class Indirect extends Impl { }
+class Fields { static final long tag = 123L; @Deprecated String value; }
+class Derived extends Fields { }
+class Other { }
+""")
+            recipe.subprocess.run(["javac", "-proc:none", "-d", root, api, impl], timeout=30, check=True)
+            jar = root / "locked.jar"
+            with ZipFile(jar, "w") as archive:
+                for compiled in root.rglob("*.class"):
+                    archive.write(compiled, compiled.relative_to(root))
+            found = scanner.records([jar])["reflection"]
+            self.assertEqual({item["type"] for item in found}, {
+                "com.android.tools.r8.metadata.Api", "renamed.Impl", "renamed.Indirect",
+                "renamed.Fields", "renamed.Derived"})
+            self.assertTrue(all(item["allDeclaredFields"] and item["allDeclaredConstructors"]
+                                and item["allDeclaredMethods"] for item in found))
