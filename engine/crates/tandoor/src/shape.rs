@@ -261,7 +261,7 @@ fn metro_key(mut hash: Hasher, text: &str, package: &str, imports: &str, refs: &
         | "provideDelegate" | "contains" | "compareTo" | "equals" | "rangeTo" | "rangeUntil"
         | "plus" | "minus" | "times" | "div" | "rem" | "unaryPlus" | "unaryMinus" | "not" | "inc" | "dec"
         | "plusAssign" | "minusAssign" | "timesAssign" | "divAssign" | "remAssign");
-    let plugin = |scope: &str| scope.starts_with("dev.zacsweers.metro") || scope.starts_with("androidx.compose.runtime");
+    let plugin = |scope: &str| scope.starts_with("dev.zacsweers.metro") || scope.starts_with("androidx.compose.runtime") || scope.starts_with("javax.inject");
     // A star import can change a declaration without changing its text.
     // Keep graph declarations and plugin imports in the structural hash.
     // For other stars the caller also checks the Kotlin member snapshot.

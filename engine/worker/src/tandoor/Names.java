@@ -95,7 +95,7 @@ final class Names implements CompilerLookupTracker {
     );
 
     private static boolean plugin(String scope) {
-        return scope.startsWith("dev.zacsweers.metro") || scope.startsWith("androidx.compose.runtime");
+        return scope.startsWith("dev.zacsweers.metro") || scope.startsWith("androidx.compose.runtime") || scope.startsWith("javax.inject");
     }
 
     // Compare against the original row throughout. A swap, fan-out or

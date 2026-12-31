@@ -19,10 +19,15 @@ def run(root, compose, kotlin, metro, check, files):
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 28 }]
 }
 """.replace("KOTLIN", kotlin))
+    # Match the pinned DuckDuckGo app, including a Javax constructor.
+    javax = compose and kotlin == "2.4.21"
+    options = ', options ["interop-include-javax-annotations": "true"]' if javax else ""
     plugin = """
   compose { addLibraries false }
   dependencies { implementation ["androidx.compose.runtime:runtime:1.11.4"] }
 """ if compose else ""
+    if javax:
+        plugin = plugin.replace('implementation [', 'implementation ["javax.inject:javax.inject:1", ')
     write(root / "app/tandoor.xdl", """androidApplication {
   namespace "demo.app"
   applicationId "demo.app"
@@ -30,20 +35,21 @@ def run(root, compose, kotlin, metro, check, files):
   versionName "1"
   targetSdk 36
   buildTypes [debug: { unsigned true }]
-  metro { version "METRO" }
-""".replace("METRO", metro) + plugin + "}\n")
+  metro { version "METRO"OPTIONS }
+""".replace("METRO", metro).replace("OPTIONS", options) + plugin + "}\n")
     main = root / "app/src/main"
     write(main / "AndroidManifest.xml", "<manifest><application/></manifest>")
     src = main / "kotlin"
     # Every file uses trim initially. The first replacement must retire
     # only Screen.kt's trim reads, even though the old hashes were universal.
+    service = "class Service @javax.inject.Inject constructor()" if javax else "@Inject class Service"
     write(src / "Graph.kt", """package demo.app
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Inject
 fun graphText(s: String): String = s.trim()
-@Inject class Service
+SERVICE
 @DependencyGraph interface AppGraph { val service: Service }
-""")
+""".replace("SERVICE", service))
     for n in range(files):
         write(src / f"Service{n}.kt", f"""package demo.app
 import dev.zacsweers.metro.Inject

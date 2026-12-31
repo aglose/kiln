@@ -65,6 +65,8 @@ pub struct State {
 struct Previous {
     inputs: String,
     output: String,
+    #[serde(default)]
+    known: bool,
 }
 
 pub fn known(providers: &[&str]) -> bool {
@@ -129,7 +131,14 @@ pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>>
 }
 
 fn inputs(r: &Rec) -> String {
-    hash(r.files.iter().flat_map(|(path, content)| [path, content]))
+    // A downstream processor can read dependency bodies, even when Kotlin
+    // sees no API change. Only restore the exact ordered class path.
+    hash(["ksp-undo-v2", &r.key].into_iter()
+        .chain(r.files.iter().flat_map(|(path, content)| [path.as_str(), content.as_str()]))
+        .chain(["dependencies"])
+        .chain(r.saw.iter().flat_map(|(id, v)| [
+            id.as_str(), v.all.as_str(), v.snap.as_str(), v.classes.as_str(),
+        ])))
 }
 
 impl Engine {
@@ -158,7 +167,8 @@ impl Engine {
 
     /// After forget() has marked this step busy, keep at most one earlier
     /// result beside the live one. Neither is trusted after an interrupted swap.
-    /// The caller checks the tool, processor, option and class path keys.
+    /// The caller checks tool, processor and option keys and the live outputs.
+    /// The saved record also authenticates the old dependency versions.
     pub fn rotate_ksp(
         &self,
         at: &Path,
@@ -181,6 +191,7 @@ impl Engine {
             r.ksp.get_or_insert_with(State::default).previous = Some(Previous {
                 inputs: inputs(o),
                 output: o.ksp.as_ref().unwrap().output.clone(),
+                known: o.ksp.as_ref().unwrap().known(),
             });
         }
         for name in dirs {
@@ -229,8 +240,8 @@ impl State {
         }
     }
 
-    pub fn forget_previous(&mut self) {
-        self.previous = None;
+    pub fn previous_known(&self) -> bool {
+        self.previous.as_ref().is_some_and(|p| p.known)
     }
 }
 
@@ -284,6 +295,24 @@ mod tests {
         assert!(!known(&[]));
         assert!(!known(&[room, "custom.SourceReader"]));
         assert!(!known(&["androidx.room.NotRoom"]));
+    }
+
+    #[test]
+    fn undo_requires_the_exact_ordered_dependency_contents() {
+        use crate::engine::Ver;
+        let mut r = Rec::default();
+        r.saw.push(("a".into(), Ver { all: "first".into(), ..Ver::default() }));
+        r.saw.push(("b".into(), Ver { all: "second".into(), ..Ver::default() }));
+        let original = inputs(&r);
+        r.saw.reverse();
+        assert_ne!(original, inputs(&r));
+        r.saw.reverse();
+        r.saw[0].1.all = "changed body".into();
+        assert_ne!(original, inputs(&r));
+        r.saw[0].1.all = "first".into();
+        assert_eq!(original, inputs(&r));
+        r.key.push_str("different processor");
+        assert_ne!(original, inputs(&r));
     }
 
     #[test]

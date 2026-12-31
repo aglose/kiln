@@ -6,9 +6,10 @@ use crate::{
     files::{put, remove},
     worker::Msg,
 };
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs, io,
+    fs, io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -18,6 +19,9 @@ pub mod edit;
 // Per result, independent of the number of libraries or variants. Larger
 // results still use Kotlin's normal incremental compiler.
 const LIMIT: u64 = 64 << 20;
+// Bound the input work too. Large Metro applications can have more IC
+// state and repeated lookup rows than bytecode.
+const MAX_INPUT: u64 = 3 * LIMIT;
 // Keep the original two-result budget across all modules and targets.
 const BUDGET: u64 = 2 * LIMIT;
 const ENTRIES: usize = 8;
@@ -32,6 +36,7 @@ struct ResultFiles {
     key: String,
     size: u64,
     files: BTreeMap<PathBuf, Arc<Vec<u8>>>,
+    compressed: bool,
     source: Option<edit::Source>,
     warnings: Vec<String>,
 }
@@ -89,7 +94,8 @@ impl ResultFiles {
         reserve: impl FnOnce(u64) -> Option<&'a Self>,
     ) -> io::Result<Self> {
         let mut paths = vec![];
-        let mut left = LIMIT;
+        let cap = if incremental { MAX_INPUT } else { LIMIT };
+        let mut left = cap;
         for part in PARTS {
             // Whole-target compiles have no IC state. On restore the normal
             // stale-file cleanup still removes any previous IC contents.
@@ -112,13 +118,25 @@ impl ResultFiles {
         // exceeds the limit should not pay for a partial copy on every edit.
         // Charge the full size even for shared bytes. Evicting an older
         // result must never leave the new result undercounted.
-        let previous = reserve(LIMIT - left);
+        let input = cap - left;
+        let compressed = input > LIMIT;
+        let previous = reserve(input.min(LIMIT)).filter(|old| old.compressed == compressed);
+        let mut encoder = compressed.then(|| ZlibEncoder::new(Vec::new(), Compression::fast()));
+        let mut stored = 0;
         let mut files = BTreeMap::new();
         for (path, size) in paths {
             let data = fs::read(at.join(&path))?;
             if data.len() as u64 != size {
                 return Err(io::Error::other("Kotlin output changed"));
             }
+            let data = if let Some(encoder) = &mut encoder {
+                encoder.write_all(&data)?;
+                let mut bytes = encoder.reset(Vec::new())?;
+                bytes.shrink_to_fit();
+                bytes
+            } else { data };
+            stored += data.capacity() as u64 + 128 + path.as_os_str().len() as u64;
+            if stored > LIMIT { return Err(io::Error::other("Kotlin result too large")); }
             // Full KMP builds rewrite hundreds of unchanged classes per edit.
             // Share a buffer only after comparing every byte. Names and IC
             // state still belong to this exact set of outputs.
@@ -129,8 +147,9 @@ impl ResultFiles {
         }
         Ok(Self {
             key,
-            size: LIMIT - left,
+            size: stored,
             files,
+            compressed,
             source: None,
             warnings: vec![],
         })
@@ -169,8 +188,16 @@ impl ResultFiles {
                 remove(&path)?;
             }
         }
+        let mut buffer = Vec::new();
         for (path, bytes) in &self.files {
-            put(&at.join(path), bytes)?;
+            if self.compressed {
+                buffer.clear();
+                ZlibDecoder::new(bytes.as_slice()).read_to_end(&mut buffer)
+                    .map_err(|e| format!("cannot restore Kotlin output {}: {e}", path.display()))?;
+                put(&at.join(path), &buffer)?;
+            } else {
+                put(&at.join(path), bytes)?;
+            }
         }
         Ok(())
     }
@@ -385,6 +412,31 @@ mod tests {
     }
 
     #[test]
+    fn large_incremental_results_fit_without_raising_the_history_budget() {
+        let at = std::env::temp_dir().join(unique());
+        let mut h = History::default();
+        for revision in ["first", "second"] {
+            put(&at.join("kotlin/Graph.class"), revision.as_bytes()).unwrap();
+            put(&at.join("names"), revision.as_bytes()).unwrap();
+            put(&at.join("ic/cache"), revision.as_bytes()).unwrap();
+            fs::OpenOptions::new().write(true).open(at.join("ic/cache")).unwrap()
+                .set_len(LIMIT).unwrap();
+            h.remember(&at, revision.into(), true, None, vec![revision.into()]);
+        }
+        assert_eq!(h.recent.len(), 2);
+        assert!(h.recent.iter().all(|r| r.compressed && r.size < LIMIT));
+        remove(&at).unwrap();
+        assert_eq!(h.restore(&at, "first").unwrap().unwrap(), ["first"]);
+        assert_eq!(fs::read(at.join("kotlin/Graph.class")).unwrap(), b"first");
+        assert_eq!(fs::read(at.join("names")).unwrap(), b"first");
+        let cache = fs::read(at.join("ic/cache")).unwrap();
+        assert_eq!(cache.len() as u64, LIMIT);
+        assert_eq!(&cache[..5], b"first");
+        assert!(cache[5..].iter().all(|&x| x == 0));
+        remove(&at).unwrap();
+    }
+
+    #[test]
     fn incomplete_linked_or_oversize_outputs_are_not_saved() {
         let at = std::env::temp_dir().join(unique());
         put(&at.join("kotlin/A.class"), b"ok").unwrap();
@@ -400,7 +452,7 @@ mod tests {
         remove(&at.join("names")).unwrap();
         fs::File::create(at.join("names"))
             .unwrap()
-            .set_len(LIMIT)
+            .set_len(MAX_INPUT)
             .unwrap();
         assert!(read().is_err());
         remove(&at).unwrap();

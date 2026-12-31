@@ -476,12 +476,10 @@ impl Engine {
         if let Some(old) = last.as_ref().filter(|o| o.key == r.key) {
             if self.ksp_intact(&at, dirs, old)? {
                 let state = old.ksp.as_ref().unwrap();
-                if old.saw == r.saw { valid = Some(old); }
-                if state.same_sources(old, &r)? && (valid.is_some() || (state.known() && !self.ksp_reached(m, old, &r)?)) {
-                    if valid.is_none() || old.files != r.files {
-                        let mut state = state.clone();
-                        if valid.is_none() { state.forget_previous(); }
-                        r.ksp = Some(state);
+                valid = Some(old);
+                if state.same_sources(old, &r)? && (old.saw == r.saw || (state.known() && !self.ksp_reached(m, old, &r)?)) {
+                    if old.saw != r.saw || old.files != r.files {
+                        r.ksp = Some(state.clone());
                         self.done(&step, r);
                     }
                     return Ok(());
@@ -538,7 +536,7 @@ impl Engine {
         let mut notes = None;
         let mut decl_action = None;
         if restored {
-            known = valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known);
+            known = valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::previous_known);
         } else if self.recall(&step, exact_action.as_ref(), &at, dirs)?.is_some() {
             cached = true;
             // An exact hit does not establish which KSP providers ran.
@@ -946,7 +944,12 @@ impl Engine {
                 let evidence = crate::why::kotlin(o, &r, &names, ns);
                 if !names.any(ns) {
                     self.skipped.lock().unwrap().insert(step.clone(), evidence);
-                    r.compiled = o.compiled.clone(); self.done(&step, r); return Ok(());
+                    // The compiler didn't run. Preserve the source fingerprints
+                    // and cache digest alongside the last compiled snapshots.
+                    // A later edit still has to match those exact snapshots.
+                    r.compiled = o.compiled.clone();
+                    r.gives = o.gives.clone();
+                    self.done(&step, r); return Ok(());
                 }
                 reason = Some(evidence);
             }
@@ -969,7 +972,11 @@ impl Engine {
         // invocation would overwrite them with just the recompiled sources.
         let reports = q.list("plugin-option").any(writes_reports);
         let metro_ic = metro && m.kotlin.kmp.is_none() && !m.is_synthetic()
-            && m.features.metro.as_ref().is_some_and(|x| x.options.is_empty())
+            // DuckDuckGo's Javax interop changes the annotations Metro recognizes.
+            // Their declarations and the plugin options remain part of the keys.
+            && m.features.metro.as_ref().is_some_and(|x| x.options.is_empty()
+                || (self.p.kotlin_version == "2.4.21" && x.version == "1.6.0"
+                    && matches!(x.options.as_slice(), [(key, value)] if key == "interop-include-javax-annotations" && value == "true")))
             && !reports && m.features.compose.as_ref().is_none_or(|c| c.stability_files.is_empty())
             && !m.features.kotlin_serialization && !m.features.parcelize
             && m.features.compiler_plugins.is_empty() && m.kotlin.arguments.is_empty()
@@ -1057,8 +1064,13 @@ impl Engine {
         } else { None };
         let metro_edit = old.as_ref().zip(metro_inputs.as_ref())
             .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
+        // Local delegates still require a whole compile. Keep an exact result
+        // for undo in the same bounded history as the application.
+        let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
+        let delegation = (old.is_some() || delegated_library)
+            && ksp::may_delegate(&at.join("ksp"), old.as_ref().unwrap_or(&r), &r, &c.jars)?;
         let old = match old {
-            Some(o) if ksp::may_delegate(&at.join("ksp"), &o, &r, &c.jars)? => {
+            Some(o) if delegation => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
                 None
@@ -1134,9 +1146,7 @@ impl Engine {
         // other files. A test-only plugin is absent from a production request.
         let app = m.path == self.app && m.kind == ModuleKind::AndroidApplication
             && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty();
-        let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
-            && (app || kmp)
-            && !reports;
+        let remember = stays && (app || kmp || (delegated_library && delegation)) && !reports;
         let mut source = None;
         let key = if remember {
             let request = crate::kotlin_history::key(&r, &q);

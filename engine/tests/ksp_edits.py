@@ -177,6 +177,25 @@ class Provider : SymbolProcessorProvider {
     shutil.rmtree(root / ".tandoor/debug")
     assert build(root, "external clean", *flags)[2] == edited
 
+    # A project processor can inspect dependency bodies. Each new version
+    # must run it, even with the same ABI. Only exact undo can restore.
+    dependency = root / "api/src/main/kotlin/Api.kt"
+    base = dependency.read_text()
+    def revision(value):
+        write(dependency, base + f'\nfun marker(): String = "{value}"\n')
+    revision("one")
+    assert ":app ksp" in build(root, "dependency one", *flags)[1]
+    revision("two")
+    _, steps, two = build(root, "dependency two", *flags)
+    assert ":app ksp" in steps
+    revision("three")
+    assert ":app ksp" in build(root, "dependency three", *flags)[1]
+    revision("two")
+    _, steps, undo = build(root, "dependency undo", *flags)
+    assert "restore" in steps and undo == two
+    shutil.rmtree(root / ".tandoor/debug")
+    assert build(root, "dependency clean", *flags)[2] == undo
+
 
 def run(root, args):
     source = project(root, args.files)
