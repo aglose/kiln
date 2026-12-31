@@ -47,10 +47,10 @@ jobs:
         with: { persist-credentials: false, path: main, ref: "${{ inputs.baseline }}" }
       - name: Build the baseline
         run: |
-          cargo build --release --locked -p tandoor --manifest-path main/engine/Cargo.toml
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
           mkdir -p "$RUNNER_TEMP/bin/main"
-          cp main/engine/target/release/tandoor "$RUNNER_TEMP/bin/main/"
-          rm -rf main/engine/target
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/bin/main/"
+          rm -rf harness/engine/target
       # Match the public DuckDuckGo workflow's exact keys and cache paths.
       # Neither cache contains compilations, a saved configuration or a lock.
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5

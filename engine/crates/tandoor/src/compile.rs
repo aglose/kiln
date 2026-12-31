@@ -1018,6 +1018,9 @@ impl Engine {
         } else {
             true
         };
+        let trial = m.tests.is_some() && self.dir.join("profile-no-ic").exists();
+        let force = m.tests.is_some() && self.dir.join("profile-force").exists();
+        let incremental = incremental && !trial;
         let fill_snapshots = |r: &mut Rec| -> Res {
             if !incremental || !r.compiled.is_empty() { return Ok(()); }
             let mut project = BTreeMap::new();
@@ -1124,7 +1127,7 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
+        let (action, config) = if old.is_none() && !force { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
         let seed_key = (can_seed && incremental && action.is_some()).then(|| {
             hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });

@@ -213,6 +213,7 @@ class Arm:
                 if (data["passed"], data["failed"], data["skipped"]) != (1, 0, 0):
                     raise ValueError("wrong test result")
                 check_test(self.root / data["modules"][0]["xml"], revision)
+                self.warnings = data["warnings"]
             else:
                 apk = (self.root / data["apk"]).resolve(strict=True)
                 if not data["signed"] or not apk.is_relative_to(Path(env["TANDOOR_OUT"])):
