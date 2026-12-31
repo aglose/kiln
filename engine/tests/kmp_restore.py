@@ -1,4 +1,5 @@
 """An action restore brings Kotlin classes and lookups, but no incremental graph."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,13 +17,16 @@ def check(root, target):
     # the second restore requires lookup-based reuse in an Android debug build.
     lookup = target == "android"
     config = 'android { namespace "sample.lib", compileSdk 36, minSdk 28 }' if lookup else 'jvm { java 21 }'
-    write(root, "tandoor.xdl", 'project { name "restore", tools { kotlin "2.5.0" } }')
+    # Use the builder that supports Kotlin 2.5 metadata (see d8_metadata.py).
+    tools = 'kotlin "2.5.0"' + (', androidBuilder "9.5.3"' if lookup else '')
+    write(root, "tandoor.xdl", f'project {{ name "restore", tools {{ {tools} }} }}')
     write(root, "lib/tandoor.xdl", f'kmpLibrary {{ {config}, commonMain {{ implementation [:projects.leaf] }} }}')
     write(root, "leaf/tandoor.xdl", f'kmpLibrary {{ {config.replace("sample.lib", "sample.leaf")} }}')
     leaf = write(root, "leaf/src/commonMain/kotlin/Leaf.kt", 'package leaf\nfun text() = "leaf"')
     common = write(root, "lib/src/commonMain/kotlin/Common.kt", f'package demo\nfun common() = leaf.text() // {tag}')
     src = root / f"lib/src/{target}Main/kotlin"
-    edit = write(src, "Edit.kt", 'package demo\nfun value() = common()')
+    declaration = 'package demo\n@Deprecated("use newValue") fun value() = '
+    edit = write(src, "Edit.kt", declaration + "common()")
     caller = write(src, "Caller.kt", 'package demo\nfun caller() = value()')
     if lookup:
         write(root, "app/tandoor.xdl", """androidApplication {
@@ -46,7 +50,11 @@ def check(root, target):
         folder, = [p.parent for p in out.rglob("names") if (p.parent / "kotlin/demo/CallerKt.class").exists()]
         classes = {p.relative_to(folder): p.read_bytes() for p in (folder / "kotlin").rglob("*") if p.is_file()}
         print(target, step["why"], flush=True)
-        return step["why"], folder / "ic", record, (classes, (folder / "names").read_bytes(), report["warnings"])
+        if lookup:
+            assert report["signed"]
+        artifact = Path(report["apk" if lookup else "jar"])
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        return step["why"], folder / "ic", record, (classes, (folder / "names").read_bytes(), report["warnings"], digest)
 
     os.environ["TANDOOR_CACHE"] = "on"
     original, use = common.read_text(), caller.read_text()
@@ -63,14 +71,18 @@ def check(root, target):
     if lookup:
         leaf.write_text(leaf.read_text() + '\nfun unrelated() = 2')
     why, _, record, restored = build()
-    assert why == "restored from the action cache" and restored == baseline
+    assert why == "restored from the action cache", why
+    assert restored[0] == baseline[0], "restored classes differ"
+    assert restored[1] == baseline[1], "restored lookup bytes differ"
+    assert sum("use newValue" in w["message"] for w in restored[2]) == 1, restored[2]
+
     def snapshots(r):
         return [v["snap"] for _, v in r["saw"]]
 
     assert (snapshots(first) != snapshots(record)) == lookup
     assert not ic.exists() and not record.get("gives") and not record.get("compiled"), record
     # Only A's graph knows to rewrite CallerKt when the return type changes.
-    edit.write_text('package demo\nfun value() = 42')
+    edit.write_text(declaration + "42")
     why, _, _, result = build()
     assert "full compilation for Kotlin Multiplatform" in why and (ic / "last-build.bin").is_file()
     if target == "jvm":
@@ -81,10 +93,21 @@ def check(root, target):
     }
 }""")
         subprocess.run(["java", "-cp", ic.parent / "kotlin", probe], check=True)
-    subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
-    shutil.rmtree(out)
-    os.environ["TANDOOR_CACHE"] = "off"
-    assert build()[3] == result, "classes, lookups or warnings differ from a clean compile"
+
+    def compare_clean(label, actual):
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(out)
+        os.environ["TANDOOR_CACHE"] = "off"
+        clean = build()[3]
+        assert actual[0] == clean[0], (label, "classes differ")
+        assert actual[1] == clean[1], (label, "lookup bytes differ")
+        assert actual[2] == clean[2], (label, actual[2], clean[2])
+        assert actual[3] == clean[3], (label, actual[3], clean[3])
+
+    # Compare each revision with exactly the same :leaf as the warm build.
+    compare_clean("changed return type", result)
+    edit.write_text(declaration + "common()")
+    compare_clean("restored caller", restored)
 
 
 if __name__ == "__main__":
