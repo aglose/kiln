@@ -9,6 +9,7 @@ inputs:
   source: { description: "true: where there is no published binary for this pin or machine, compile the commit. Never set it in a release job", required: false, default: "false" }
   sdk-packages: { description: "Android SDK packages to install as well, one per line", required: false, default: "" }
   ndk-later: { description: "true: do not wait for the NDK. tandoor waits for it where it needs it, usually at the very end of a build. Only for jobs in which nothing else uses the NDK", required: false, default: "false" }
+  step: { description: "start: begin and return at once. finish: wait for what start began, with no other input but ndk-later. Steps between them, such as those that restore caches, cost no extra time. Default: both", required: false, default: "" }
   token: { description: "Reads the attestation. The job's own token is enough", required: false, default: "${{ github.token }}" }
 outputs:
   path: { description: "Full path of the program", value: "${{ steps.pin.outputs.path }}" }
@@ -19,7 +20,7 @@ runs:
   steps:
     # The packages come beside the steps below.
     - id: sdk
-      if: inputs.sdk-packages != ''
+      if: inputs.sdk-packages != '' && inputs.step != 'finish'
       shell: bash
       env:
         PACKAGES: ${{ inputs.sdk-packages }}
@@ -35,10 +36,12 @@ runs:
         SHA256: ${{ inputs.sha256 }}
         PIN_FILE: ${{ inputs.pin-file }}
         SOURCE: ${{ inputs.source }}
+        STEP: ${{ inputs.step }}
+        ARRIVING: ${{ steps.sdk.outputs.arriving }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" pin
 
     # Checked again in every job, never taken from a cache, and nothing else takes its place if a check fails.
-    - if: steps.pin.outputs.from == 'prebuilt'
+    - if: steps.pin.outputs.from == 'prebuilt' && inputs.step == ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
@@ -47,14 +50,29 @@ runs:
         PROGRAM: ${{ steps.pin.outputs.path }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/../../engine/install_prebuilt.py" "$COMMIT" --sha256 "$SHA256" --to "$PROGRAM"
 
+    # The same beside the next steps. `finish` puts the program on PATH only after its checks have passed.
+    - if: steps.pin.outputs.from == 'prebuilt' && inputs.step == 'start'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        COMMIT: ${{ steps.pin.outputs.commit }}
+        SHA256: ${{ steps.pin.outputs.sha256 }}
+        PROGRAM: ${{ steps.pin.outputs.path }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" fetch
+    - if: steps.pin.outputs.from == 'prebuilt' && inputs.step == 'finish'
+      shell: bash
+      env:
+        PROGRAM: ${{ steps.pin.outputs.path }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" fetched
+
     - id: saved
-      if: steps.pin.outputs.from == 'source'
+      if: steps.pin.outputs.from == 'source' && inputs.step != 'finish'
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       continue-on-error: true
       with:
         path: ~/.cache/tandoor-engine
         key: ${{ steps.pin.outputs.cache-key }}
-    - if: steps.pin.outputs.from == 'source'
+    - if: steps.pin.outputs.from == 'source' && inputs.step != 'finish'
       shell: bash
       env:
         COMMIT: ${{ steps.pin.outputs.commit }}
@@ -62,21 +80,22 @@ runs:
         SAVED: ${{ steps.saved.outputs.cache-hit }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" compile
     # A pull request saves for itself alone. On the default branch only runs that nobody else can take part in save.
-    - if: steps.pin.outputs.from == 'source' && steps.saved.outputs.cache-hit != 'true' && (github.ref != format('refs/heads/{0}', github.event.repository.default_branch) || contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name))
+    - if: steps.pin.outputs.from == 'source' && inputs.step != 'finish' && steps.saved.outputs.cache-hit != 'true' && (github.ref != format('refs/heads/{0}', github.event.repository.default_branch) || contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name))
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
       continue-on-error: true
       with:
         path: ~/.cache/tandoor-engine
         key: ${{ steps.pin.outputs.cache-key }}
 
-    - shell: bash
+    - if: inputs.step != 'start'
+      shell: bash
       env:
         PROGRAM: ${{ steps.pin.outputs.path }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" ready
-    - if: inputs.sdk-packages != ''
+    - if: steps.pin.outputs.arriving != '' && inputs.step != 'start'
       shell: bash
       env:
         PROGRAM: ${{ steps.pin.outputs.path }}
         NDK_LATER: ${{ inputs.ndk-later }}
-        TANDOOR_SDK_ARRIVING: ${{ steps.sdk.outputs.arriving }}
+        TANDOOR_SDK_ARRIVING: ${{ steps.pin.outputs.arriving }}
       run: python3 -I -B "$GITHUB_ACTION_PATH/engine.py" packages
