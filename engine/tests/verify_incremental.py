@@ -38,6 +38,17 @@ def check(root):
         prediction = step["lookup_prediction"]
         assert prediction["directReaders"] == ["use/src/main/kotlin/Use.kt"], prediction
         assert prediction["sources"] == 2, prediction
+        # A warm server must reread the lock even when its size and mtime match.
+        lock = root / "tandoor.lock"
+        original_lock = lock.read_bytes()
+        stamp = lock.stat()
+        lock.write_bytes(b"!" + original_lock[1:])
+        os.utime(lock, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert "tandoor.lock" in str(build("--locked", "--offline", ok=False))
+        lock.unlink()
+        assert "tandoor.lock" in str(build("--locked", "--offline", ok=False))
+        lock.write_bytes(original_lock)
+        assert not build("--locked", "--offline")["steps"]
         stop()
         assert not build("--once")["steps"]
         other = root.parent / "second-checkout"
