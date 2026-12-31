@@ -98,9 +98,27 @@ impl Worker {
     }
     /// A pinned program that cannot handle a request must not leave the build waiting forever.
     pub fn bounded(&self, m: Msg, seconds: u64) -> Result<Answer, Failed> {
-        self.exchange(m, Some(std::time::Duration::from_secs(seconds)))
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        std::thread::scope(|scope| {
+            // A request can fill the pipe before we even start waiting for
+            // a reply. A shorter deadline on a queued writer must also break
+            // that write. Reap the child before any caller discards outputs.
+            let (cancel, timer) = mpsc::channel::<()>();
+            let watch = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if timer.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    != Err(mpsc::RecvTimeoutError::Timeout) { return false; }
+                let mut child = self.child.lock().unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            }).map_err(|e| Failed(vec![Note { error: true, text: e.to_string() }]))?;
+            let result = self.exchange(m, Some(deadline));
+            drop(cancel);
+            if watch.join().unwrap() { return Err(Failed(vec![Note { error: true, text: "native worker timed out".into() }])); }
+            result
+        })
     }
-    fn exchange(&self, m: Msg, timeout: Option<std::time::Duration>) -> Result<Answer, Failed> {
+    fn exchange(&self, m: Msg, timeout: Option<std::time::Instant>) -> Result<Answer, Failed> {
         let gone = || {
             if timeout.is_some() { let _ = self.child.lock().unwrap().kill(); }
             // Without the exit code it could look like a mistake in the project: 137 and 9 mean that the system stopped it, mostly for lack of memory.
@@ -112,7 +130,7 @@ impl Worker {
         { let mut g = self.waiting.lock().unwrap(); if g.1 { return Err(gone()); } g.0.insert(id, tx); }
         { let mut i = self.input.lock().unwrap(); if i.write_all(&b).and_then(|_| i.flush()).is_err() { return Err(gone()); } }
         let msg = match timeout {
-            Some(limit) => rx.recv_timeout(limit).map_err(|_| gone())?,
+            Some(end) => rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).map_err(|_| gone())?,
             None => rx.recv().map_err(|_| gone())?,
         };
         let mut notes: Vec<Note> = vec![];
@@ -128,6 +146,32 @@ impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap
 mod tests {
     use super::*;
     #[test] fn text_survives_the_trip() { for t in ["a\\nb", "a\nb\tc\\", "\\", "é\\t"] { let mut o = vec![]; escape(t, &mut o); let s = String::from_utf8(o).unwrap(); assert!(!s.contains(['\n', '\t'])); assert_eq!(plain(&s), t); } }
+
+    #[test]
+    fn stalled_reader_times_out_while_another_request_owns_the_pipe() {
+        use std::time::{Duration, Instant};
+        let log = std::env::temp_dir().join(crate::files::unique());
+        let script = r#"
+            read -r key id && read -r key step && read -r blank
+            printf 'id\t%s\nok\ttrue\n\n' "$id"
+            exec sleep 12
+        "#;
+        let w = Worker::run(Command::new("/bin/sh").args(["-c", script]), &log).unwrap();
+        assert!(w.bounded(Msg::step("ping"), 3).is_ok());
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let writing = scope.spawn(|| w.bounded(Msg::step("dex").with("in", "x".repeat(4 << 20)), 10));
+            while w.input.try_lock().is_ok() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(w.bounded(Msg::step("dex-merge"), 1).is_err());
+            assert!(writing.join().unwrap().is_err());
+        });
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(w.child.lock().unwrap().try_wait().unwrap().is_some());
+        std::fs::remove_file(log).unwrap();
+    }
 
     #[test]
     fn only_one_shot_shrink_replaces_the_compiler() {
