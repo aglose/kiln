@@ -43,7 +43,11 @@ public final class Tools {
         } catch (java.io.IOException e) { throw new AssertionError(e); }
     }
 
+    /** The tool-side classes of a program that was compiled together with its tools and cannot load others. Empty in a JVM. */
+    static final Map<String, Callable<Object>> BUILT_IN = new HashMap<>();
+
     static URLClassLoader loader(List<String> jars) {
+        if (!BUILT_IN.isEmpty()) throw new Failed("this program has only the tools it was made with");
         if (jars.isEmpty()) throw new Failed("the request names no tool jars");
         for (var j : jars) if (!Files.isRegularFile(Path.of(j))) throw new Failed("tool jar is missing: " + j);
         var all = new ArrayList<>(jars);
@@ -52,6 +56,7 @@ public final class Tools {
     }
     /** Makes an object of a tool-side class. Its constructor takes the request, or nothing. */
     static <T> T make(Class<T> type, String cls, List<String> jars, Msg in) throws Exception {
+        var here = BUILT_IN.get(cls); if (here != null && in == null) return type.cast(here.call());
         var l = loader(jars);
         return with(l, cls, () -> { var c = l.loadClass(cls); return type.cast(in == null ? c.getConstructor().newInstance() : c.getConstructor(Map.class).newInstance(in.m)); });
     }
