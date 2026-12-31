@@ -9,7 +9,7 @@ on:
     inputs:
       app: { description: Application, type: choice, options: [all, homesafe, kotlinconf], default: all }
       cases: { description: "all, or a list of debug,optimized,bundle,lint,stability. Only HomeSafe has stability", type: string, default: all }
-      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune], default: both }
+      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune, single], default: both }
       tandoor: { description: Commit or branch of the Tandoor engine, type: string, default: main }
       caches: { description: "job: both states of the cache, or only builds with the usual one", type: choice, options: [both, usual], default: both }
       runners: { description: How many runners for each case, type: choice, options: ['1', '2', '3', '4'], default: '2' }
@@ -19,6 +19,7 @@ permissions: { contents: read }
 
 jobs:
   rules:
+    if: inputs.kind != 'single'
     name: Test the harness
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -197,3 +198,35 @@ jobs:
           filled=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | startswith("Fill the caches")) | .completed_at] | max // ""')
           python3 -B harness/engine/tests/clean_race.py caches caches.tsv "$started" "$([[ "$REF" == "$MAIN" ]] && echo main || echo branch)" "$filled" |
             while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done
+
+  single:
+    if: inputs.kind == 'single'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      APP: kotlinconf
+      CASE: lint
+      RUNNER_INDEX: 0
+      GRADLE_USER_HOME: /home/runner/gradle-kotlinconf-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: '2e543d696f2916d1de652fd6df1772d370f7c65d'
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, path: baseline, ref: 'f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6' }
+      - name: Build pinned engine
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          cargo build --locked --release --manifest-path baseline/engine/Cargo.toml -p tandoor
+          cp baseline/engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          grep 'model name' /proc/cpuinfo | head -1
+      - name: Profile a single report
+        run: python3 -Bu harness/engine/tests/single_screen.py
