@@ -205,6 +205,8 @@ jobs:
         run: python3 -u engine/tests/kmp_shared.py --check-backend
       - name: Check isolated shared Kotlin edits, diagnostics and clean output parity
         run: python3 -u engine/tests/kmp_string_edits.py
+      - name: Compare shared declaration edits and new files with clean builds
+        run: python3 -u engine/tests/kmp_declaration_edits.py
       - name: Compare ordinary shared Kotlin edits with clean signed APKs
         run: python3 -u engine/tests/kmp_fragments.py
       - name: Compare ordinary shared edits beside a Metro graph with clean builds

@@ -181,6 +181,24 @@ that it checks.
   the server, also if the branches have different files. In a later race
   of eight rounds its median was 28 ms, with 232 ms for Buck2, 510 ms for
   Bazel and 262 ms for Tandoor before the change.
+- *Branch return, `core`.* Tandoor compiles the multiplatform module as a
+  whole again when it comes back from a branch.
+- *Signature, low signature and new file, `core`.* In this race Tandoor
+  compiled the whole module for these. It now [compiles only the files
+  that matter](KMP.md#changed-and-new-declarations). A later race of eight
+  rounds against Bazel and Buck2
+  ([all timings](benchmarks/kotlinconf/jvm-declaration-edits-core.json))
+  gave these medians in milliseconds:
+
+  | Job | Tandoor | Bazel | Buck2 | Tandoor's range |
+  |---|---:|---:|---:|---:|
+  | Signature | **217** | 450 | 293 | 192–347 |
+  | Low signature | **416** | 527 | 1,072 | 388–541 |
+  | New file | **121** | 477 | 278 | 98–199 |
+
+  The one-minute load ranged from 5 to 29, and Buck2 was slower than in
+  the table above. Its best signature round took 195 ms, so that lead is
+  small.
 
 **Equal work.** After every build the runner looks for the new text in the
 class files and compares the classes of all tools: 3,500 in `modules` and

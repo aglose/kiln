@@ -75,14 +75,15 @@ def initializer_edits(root):
         prop.write_text(f'package sample\nval title: Regex = Regex("{value}")\n')
         report = tandoor(root, "build", ":peer", "--target", "jvm", "--locked", "--offline")
         step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
-        assert ("KMP string edit" in step["why"]) == fast, step
+        # A file with only this property can be compiled alone in any case.
+        assert ("KMP string edit" in step["why"] or "KMP declaration edit" in step["why"]) == fast, step
         assert (step["why"] == "restored previous Kotlin outputs") == undo, step
         with ZipFile(report["jar"]) as jar:
             assert value.encode() in jar.read("sample/TitleKt.class")
         return Path(report["jar"]).read_bytes()
 
     original = build("original")
-    build("warmup")
+    build("warmup", fast=True)
     assert build("original", undo=True) == original
     first = build("first", fast=True)
     assert build("original", undo=True) == original
