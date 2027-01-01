@@ -1,0 +1,66 @@
+name: Android four-way race
+run-name: Android race of ${{ inputs.tools }} at ${{ inputs.revision }}, ${{ inputs.cpus }} CPUs
+on:
+  workflow_dispatch:
+    inputs:
+      revision: { description: Tandoor to measure, type: string, default: main }
+      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,gradle:project,bazel" }
+      cpus: { type: choice, options: ['4', '2'], default: '4' }
+      rounds: { type: string, default: '5' }
+permissions: { contents: read }
+jobs:
+  race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      TOOLS: ${{ inputs.tools }}
+      CPUS: ${{ inputs.cpus }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - run: python3 -B -m unittest discover -s harness/engine/tests/android_fourway
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: source, ref: "${{ inputs.revision }}" }
+      - run: |
+          cargo build --release --locked -p tandoor --manifest-path source/engine/Cargo.toml
+          echo "Tandoor $(git -C source rev-parse HEAD)"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - run: python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Download the other tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          get() {
+            curl -fsSL --retry 3 -o "$2" "$1"
+            echo "$3  $2" | sha256sum --check --strict
+          }
+          if [[ ",$TOOLS," == *,gradle* ]]; then
+            get https://services.gradle.org/distributions/gradle-9.9.4-bin.zip gradle.zip b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b
+            unzip -q gradle.zip
+          fi
+          if [[ ",$TOOLS," == *,bazel,* ]]; then
+            get https://github.com/bazelbuild/bazel/releases/download/9.4.0/bazel-9.4.0-linux-x86_64 bazel f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685
+            chmod +x bazel
+          fi
+      - name: Race
+        run: |
+          tools="$RUNNER_TEMP/tools"
+          settings=(PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY"
+            TANDOOR="$PWD/source/engine/target/release/tandoor" GRADLE="$tools/gradle-9.9.4/bin/gradle" BAZEL="$tools/bazel" BUCK2="$tools/buck2"
+            TANDOOR_STORE="$RUNNER_TEMP/store" GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home")
+          command=(python3 -Bu harness/engine/tests/android_fourway/race.py --tools "$TOOLS" --rounds "$ROUNDS" --threads "$CPUS"
+            --work "$RUNNER_TEMP/race" --out android-fourway.json)
+          if [[ "$CPUS" == 2 ]]; then
+            sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
+              -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 env -i "${settings[@]}" "${command[@]}"
+          else
+            env -i "${settings[@]}" "${command[@]}"
+          fi
+      - name: Last builds of a failed race
+        if: failure()
+        run: tail -c 20000 "$RUNNER_TEMP/race/builds.log" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with: { name: "android-fourway-${{ inputs.cpus }}cpu", path: android-fourway.json, if-no-files-found: warn, retention-days: 30 }
