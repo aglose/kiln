@@ -89,6 +89,11 @@ Memory is how far the machine's available memory fell, in GiB.
 
 ### A fresh CI job without a cache
 
+The historical tables below timed engine installation after cache restore and SDK setup. The current harness starts
+the pinned download and attestation check inside the timer, alongside restore and SDK setup, as in the
+[CI action](CI.md#the-engine). The restore interval includes launching the installer. `engine wait` measures only
+the remaining wait for verification before building. The race still builds with the requested revision.
+
 Every build starts with no downloads. The time also includes the Android SDK packages that the runner lacks and, for
 Tandoor, the download and attestation check of its program, 4 to 6 s. Checkout and `setup-java` are the same for both
 and not included. Four pairs per case for HomeSafe and eight for KotlinConf, 52 in all. Tandoor was faster in each.
