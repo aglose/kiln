@@ -195,11 +195,25 @@ The local server can pass Kotlin 2.5.0 changes in a mixed target to the
 incremental compiler with metadata for each source set. This keeps platform
 declarations out of shared code. Look for `KMP fragment metadata changes`.
 The path requires the action cache, the debug build type and known plugins
-in a Compose or serialization library. Libraries applying Metro stay on
-the whole-target path because a partial compile can omit plugin lookups
-that apply to the entire module. A classpath change uses Kotlin's
-snapshot comparison. A skip preserves the last compiled snapshots so that
-a later edit still sees any pending difference.
+in a Compose or serialization library. Without Metro, a classpath change
+uses Kotlin's snapshot comparison. A skip preserves the last compiled
+snapshots so that a later edit still sees any pending difference.
+
+With Metro 1.6.1 and an intermediate source set, the server can recompile a
+single existing common file containing ordinary top-level functions with
+no imports. It also recognizes an existing `@Suppress("unused")` when both
+compiles record `kotlin.Suppress`. Look for `verified Metro fragment`.
+The package and graph inputs must stay fixed. A pending dependency
+change must have already passed the lookup check. The compiler
+must report just that file and its fresh lookups. A changed declaration
+must be a package member with no previous readers anywhere in the target,
+including platform plugin reads. Otherwise Tandoor discards the attempt
+and compiles the whole target. The [Metro test](tests/kmp_fragment_metro.py)
+compares classes, lookup records and signed APKs with clean builds.
+
+In this configuration a debug Metro app and the eligible KMP libraries
+share the loaded Kotlin compiler with non-Metro modules. Each operation
+loads Metro separately and keeps its own plugin arguments.
 
 A change in source membership, a file with `expect` or `actual`, or generated
 inputs requires a complete result. Local interface delegation, an unknown

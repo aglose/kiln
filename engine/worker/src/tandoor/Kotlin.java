@@ -158,6 +158,12 @@ final class Kotlin {
             if (in.on("verify-readers") && !names.of.keySet().equals(new HashSet<>(out.all("compiled"))))
                 return;
             boolean merge = in.m.containsKey("ic") && in.one("changes").equals("known");
+            if (in.on("verify-readers") && in.on("common-ic")) {
+                var row = names.of.get(in.one("modified"));
+                if (row == null || row.isEmpty()) return;
+                out.put("fragment-tracked", "true");
+                if (row.contains(Names.hash("kotlin", "Suppress"))) out.put("fragment-suppress", "true");
+            }
             if (merge) {
                 // Resolving a delegated supertype records a lookup in its
                 // source. Check implicit inputs before accepting this compile.

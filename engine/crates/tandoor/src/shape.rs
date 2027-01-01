@@ -266,6 +266,22 @@ pub fn frame(text: &str) -> Option<String> {
     Some(h.finalize().to_hex()[..32].to_string())
 }
 
+/// Keep the package and annotation mode fixed on both sides of a Metro
+/// fragment edit. The compiler must also report kotlin.Suppress before and
+/// after. No imports, plugin entry points, local classes or inline bodies.
+pub fn metro_fragment(text: &str) -> Option<String> {
+    let (package, imports, _) = metro_header(text);
+    if package.is_empty() || !imports.trim().is_empty() || text.contains(['$', '`'])
+        || ["inline", "expect", "actual", "metro", "createGraph", "by"].iter().any(|word| text.contains(word)) {
+        return None;
+    }
+    let suppressed = text.contains('@');
+    let plain = text.replace(r#"@Suppress("unused")"#, "");
+    if plain.contains('@') || !plain.contains("fun ") { return None; }
+    let empty = frame(&format!("package {package}\n"))?;
+    (frame(&plain)? == empty).then(|| format!("functions {package} {suppressed}"))
+}
+
 /// The end of a comment, string or character at `i`; None if there is none there.
 fn skip(s: &[u8], i: usize) -> Option<usize> {
     let r = &s[i..];
@@ -1185,6 +1201,23 @@ mod tests {
     }
     fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
+    #[test]
+    fn metro_fragments_keep_the_package_and_exclude_graph_changes() {
+        let key = |body| super::metro_fragment(&format!("package example\n{body}"));
+        let plain = "fun value(): String = \"hello\"";
+        assert!(key(plain).is_some());
+        assert_eq!(key(plain), key("private fun next(): Int { return 3 }"));
+        assert_ne!(key(plain), super::metro_fragment(&format!("package other\n{plain}")));
+        let annotated = key("@Suppress(\"unused\")\npublic fun value(): Int = 1");
+        assert!(annotated.is_some() && annotated != key(plain));
+        for body in [
+            "import a.b\nfun f(): Int = b()", "expect fun f(): Int", "actual fun f(): Int = 1",
+            "fun f(): Unit { class Local }", "inline fun f(): Int = 1", "@Inject class Service",
+            "fun f(): Graph = dev.zacsweers.metro.createGraph<Graph>()", "@Provides fun f(): Int = 1",
+            "fun f(): Int = 1\nclass A", "fun f(): String = \"$value\"",
+        ] { assert_eq!(key(body), None, "{body}"); }
+    }
+
     #[test] fn frames_leave_out_ordinary_functions() {
         let f = |code: &str| super::frame(&format!("package a\nimport b.Inject\nimport b.Other\n{code}"));
         let same = |a: &str, b: &str| { assert!(f(a).is_some()); assert_eq!(f(a), f(b), "{a}\n{b}"); };

@@ -873,9 +873,9 @@ impl Engine {
             && (m.features.compose.is_some() || m.features.kotlin_serialization)
             && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
-            // A partial compile cannot reconstruct Metro's module-wide
-            // lookups. Its own verified path excludes KMP modules.
-            && m.features.metro.is_none() && !m.features.parcelize && m.kotlin.kapt.is_none()
+            // Two-set Metro projects retain their isolated string compiler.
+            && m.features.metro.as_ref().is_none_or(|x| x.version == "1.6.1" && self.sets(m).len() > 2)
+            && !m.features.parcelize && m.kotlin.kapt.is_none()
             && !self.kotlin_preload(m, "kotlin").is_empty()
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
     }
@@ -886,7 +886,7 @@ impl Engine {
     fn fragment_inputs(&self, m: &Module, files: &BTreeMap<String, String>) -> Option<String> {
         let dir = self.p.root.join(&m.dir).join("src");
         let generated = [true, false].map(|common| crate::compose::sources(&self.at(&m.path), common));
-        let mut fixed = vec!["fragment-metadata-v1"];
+        let mut fixed = vec!["fragment-metadata-v1".to_owned()];
         for (file, digest) in files {
             if !file.ends_with(".kt") || file.contains([',', ':']) { return None; }
             let text = fs::read_to_string(file).ok()?;
@@ -895,13 +895,21 @@ impl Engine {
             // lazy. They cannot delegate an interface, and their content is
             // fixed just like their paired expect/actual declarations.
             if m.features.compose_resources.is_some() && generated.iter().any(|d| Path::new(file).starts_with(d)) {
-                fixed.extend([file.as_str(), digest.as_str()]);
+                fixed.extend([file.clone(), digest.clone()]);
                 continue;
             }
             if text.contains("by") && !crate::shape::only_property_delegates(&text) { return None; }
             if text.contains("JvmPackageName") { return None; }
-            if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
-                fixed.extend([file.as_str(), digest.as_str()]);
+            if m.features.metro.is_some() {
+                if Path::new(file).starts_with(dir.join("commonMain/kotlin")) {
+                    if let Some(frame) = crate::shape::metro_fragment(&text) {
+                        fixed.extend([file.clone(), frame]);
+                        continue;
+                    }
+                }
+                fixed.extend([file.clone(), digest.clone()]);
+            } else if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
+                fixed.extend([file.clone(), digest.clone()]);
             }
         }
         Some(hash(fixed))
@@ -1089,7 +1097,7 @@ impl Engine {
             && src.iter().all(|f| f.extension().is_some_and(|e| e == "kt"));
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
-            !whole_test && (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
+            !whole_test && (!metro || metro_ic || fragments) && (stays || has_ic || can_seed) && (source_ic || !kmp)
         } else {
             true
         };
@@ -1159,7 +1167,12 @@ impl Engine {
                 // in project classpath snapshots. Preserve their order and
                 // membership, and pass libs-same=false for any pending diff.
                 // A different external dependency changes the request key.
-                let inputs = if fragments {
+                let inputs = if fragments && metro {
+                    // A lookup skip has already checked the current classpath
+                    // against every old row. Let Kotlin consume any pending
+                    // snapshot diff, but accept only the one requested file.
+                    modified.len() == 1 && o.saw == r.saw && o.compiled.len() == r.compiled.len()
+                } else if fragments {
                     o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id))
                         && o.compiled.len() == r.compiled.len()
                         && (!modified.is_empty() || o.compiled != r.compiled)
@@ -1217,7 +1230,7 @@ impl Engine {
             Some(o) if metro_edit.is_some() && (!reuse_contributions || local.is_some())
                 && o.gives.len() == o.files.len() + 1
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
-            Some(o) if metro => {
+            Some(o) if metro && !fragments => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for module-wide Metro lookups"));
                 None
@@ -1371,6 +1384,15 @@ impl Engine {
             // so its dependencies stay out of the shared compiler. Keep the
             // original plugin arguments and order, including in the key above.
             match self.kotlin_plan() {
+                // A warm Metro app and its mixed KMP libraries otherwise
+                // load a second Kotlin compiler on the first non-Metro edit.
+                // Keep Metro in the operation loader for this verified pool.
+                KotlinPlan::Default if stays && metro && self.p.kotlin_version == "2.5.0"
+                    && self.v.build_type == "debug" && self.cache_enabled()
+                    && !self.kotlin_preload(m, "kotlin").is_empty()
+                    && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.1" && x.options.is_empty())
+                    && (fragments || app && self.p.modules.iter().any(|dep|
+                        dep.features.metro.is_some() && self.fragment_ic(dep))) => separate_plugins(&mut q),
                 KotlinPlan::Long if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
                     && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
                 KotlinPlan::SharedC1 | KotlinPlan::DebugTiered if self.can_share_compiler(m) => {
@@ -1404,11 +1426,18 @@ impl Engine {
             // KT-93466). Only publish diagnostics from the whole compiler.
             } else if fragments && old.is_some() {
                 self.forget(&step)?;
-                let trial = self.worker()?.call(q.clone());
+                let trial = if metro {
+                    self.metro_fragment_compile(&at, &step, &q).map(|(answer, checked)| {
+                        snapshot = Some(checked);
+                        why.push_str(", verified Metro fragment");
+                        answer
+                    })
+                } else { self.worker()?.call(q.clone()).ok() };
                 match trial {
-                    Ok(a) if a.notes.is_empty() => Ok(a),
+                    Some(a) if a.notes.is_empty() => Ok(a),
                     _ => {
-                        why.push_str(", full compilation after fragment diagnostics");
+                        why.push_str(if metro { ", full compilation after Metro lookup check" }
+                            else { ", full compilation after fragment diagnostics" });
                         self.retry_kotlin(&at, q)
                     }
                 }
