@@ -1,114 +1,74 @@
-"""Tests for copying verified KotlinConf compiler inputs without a build or network."""
+"""Tests for copying the verified libraries of the race without a build or network."""
 import hashlib
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from .inputs import stage
-else:
-    from inputs import stage
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kotlinconf_fourway.fixture import COROUTINES, JUNIT  # noqa: E402
+from kotlinconf_fourway.inputs import FILES, libraries  # noqa: E402
 
 
-class StageInputs(unittest.TestCase):
+class Libraries(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name)
-        self.root = base / "project"
-        self.lock = base / "tandoor.lock"
-        self.store = base / "store"
-        gradle = base / "gradle"
-        env = patch.dict(os.environ, GRADLE_USER_HOME=str(gradle))
+        self.root, self.lock, self.store = base / "project", base / "tandoor.lock", base / "store"
+        env = patch.dict(os.environ, GRADLE_USER_HOME=str(base / "gradle"))
         env.start()
         self.addCleanup(env.stop)
-        self.cache = gradle / "caches/modules-2/files-2.1/g/dep/1"
-        self.sources = {}
-        rows = []
-        for name in ["alpha", "zulu", "plugin", "dep"]:
+        self.gradle = base / "gradle/caches/modules-2/files-2.1"
+        self.sources, rows = {}, []
+        for coordinate in FILES[COROUTINES] + FILES[JUNIT]:
+            _, name, version = coordinate.split(":")
             digest = hashlib.sha256(name.encode()).hexdigest()
-            path = self.store / "files" / digest / f"{name}.jar"
+            path = self.store / "files" / digest / f"{name}-{version}.jar"
             path.parent.mkdir(parents=True)
             path.write_bytes(name.encode())
             self.sources[name] = path
-            rows.append(f"library g:{name}:1 {path.name} {digest} ?")
-        self.text = "\n".join(rows) + """
-
-[compile :core debug]
-g:android-only:1
-
-[compile :core@jvm]
-g:dep:1
-g:alpha:1
-
-[tool kotlin]
-g:zulu:1
-g:alpha:1
-
-[tool serialization]
-g:plugin:1
-"""
+            rows.append(f"library {coordinate} {path.name} {digest} ?")
+        self.text = "\n".join(rows) + "\n"
         self.lock.write_text(self.text)
 
-    def test_order_hashes_and_independent_read_only_files(self):
-        result = stage(self.root, self.lock, self.store)
-        self.assertEqual(list(result), ["tools/compiler/0000-zulu.jar", "tools/compiler/0001-alpha.jar",
-                                       "tools/plugin/0000-plugin.jar", "tools/deps/0000-dep.jar",
-                                       "tools/deps/0001-alpha.jar"])
-        self.sources["alpha"].write_bytes(b"changed in the original store")
-        for name, digest in result.items():
-            path = self.root / name
-            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
-            self.assertEqual(path.stat().st_mode & 0o222, 0)
-        with self.assertRaises(FileExistsError):
-            stage(self.root, self.lock, self.store)
+    def fallback(self, folder, data):
+        path = self.gradle / "junit/junit/4.13.2" / folder / "junit-4.13.2.jar"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+
+    def test_verified_independent_read_only_copies(self):
+        result = libraries(self.root, [COROUTINES, JUNIT], self.lock, self.store)
+        self.assertEqual([p.name for p in result[JUNIT]], ["junit-4.13.2.jar", "hamcrest-core-1.3.jar"])
+        self.sources["junit"].write_bytes(b"changed in the original store")
+        self.assertEqual(result[JUNIT][0].read_bytes(), b"junit")
+        self.assertEqual(result[JUNIT][0].stat().st_mode & 0o222, 0)
 
     def test_only_a_verified_gradle_copy_can_fill_a_missing_jar(self):
-        self.sources["dep"].unlink()
-        for folder, data in [("a", b"wrong"), ("b", b"dep")]:
-            path = self.cache / folder / "dep.jar"
-            path.parent.mkdir(parents=True)
-            path.write_bytes(data)
-        stage(self.root, self.lock, self.store)
-        self.assertEqual((self.root / "tools/deps/0000-dep.jar").read_bytes(), b"dep")
+        self.sources["junit"].unlink()
+        with self.assertRaises(FileNotFoundError):
+            libraries(self.root / "a", [JUNIT], self.lock, self.store)
+        self.fallback("a", b"wrong")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            libraries(self.root / "b", [JUNIT], self.lock, self.store)
+        self.fallback("b", b"junit")
+        self.assertEqual(libraries(self.root / "c", [JUNIT], self.lock, self.store)[JUNIT][0].read_bytes(), b"junit")
 
     def test_damaged_tandoor_entry_cannot_fall_back_to_gradle(self):
-        self.sources["dep"].write_bytes(b"wrong")
-        path = self.cache / "b/dep.jar"
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"dep")
+        self.sources["junit"].write_bytes(b"wrong")
+        self.fallback("b", b"junit")
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-            stage(self.root, self.lock, self.store)
-        self.assertFalse((self.root / "tools").exists())
+            libraries(self.root, [JUNIT], self.lock, self.store)
 
-    def test_missing_and_corrupt_fallback_leave_no_partial_tools(self):
-        self.sources["dep"].unlink()
-        with self.assertRaises(FileNotFoundError):
-            stage(self.root, self.lock, self.store)
-        path = self.cache / "a/dep.jar"
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"wrong")
-        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-            stage(self.root, self.lock, self.store)
-        self.assertFalse((self.root / "tools").exists())
-
-    def test_incomplete_ambiguous_and_unsafe_lock_entries_fail_closed(self):
-        for old, new in [
-            ("[compile :core@jvm]", "[compile :core]"),
-            ("[tool kotlin]", "[tool kotlin]\n[tool kotlin]"),
-            ("[tool serialization]\ng:plugin:1", "[tool serialization]"),
-            ("[tool serialization]\ng:plugin:1", "[tool serialization]\ng:absent:1"),
-            ("[tool serialization]\ng:plugin:1", "[tool serialization]\ng:plugin:1\ng:plugin:1"),
-            ("dep.jar", "../dep.jar"), ("g:dep:1", "..:dep:1"),
-            (self.sources["dep"].parent.name, "bad-sha"),
-            ("library g:dep:1", "library g:dep:1 duplicate.jar abc ?\nlibrary g:dep:1"),
-        ]:
-            self.lock.write_text(self.text.replace(old, new))
+    def test_missing_ambiguous_and_unsafe_lock_entries_fail_closed(self):
+        row = self.text.splitlines()[1]
+        digest = self.sources["junit"].parent.name
+        for i, new in enumerate(["", row + "\n" + row, row.replace(" junit-", " ../junit-"), row.replace(digest, "bad-sha")]):
+            self.lock.write_text(self.text.replace(row, new))
             with self.subTest(new=new), self.assertRaises(ValueError):
-                stage(self.root, self.lock, self.store)
-            self.assertFalse((self.root / "tools").exists())
+                libraries(self.root / str(i), [JUNIT], self.lock, self.store)
 
 
 if __name__ == "__main__":
