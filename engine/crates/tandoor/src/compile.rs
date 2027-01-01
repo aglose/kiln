@@ -167,7 +167,7 @@ impl Engine {
     /// Only exact, tested class paths may share a compiler. Additional
     /// plugins can bundle their own copies of classes in the parent loader.
     /// A matching name or version alone does not establish compatibility.
-    pub(crate) fn can_share_debug(&self, m: &Module) -> bool {
+    pub(crate) fn can_share_compiler(&self, m: &Module) -> bool {
         if self.kotlin_pool_plugins().is_empty() || !m.kotlin.arguments.iter().all(|a| harmless(a)) {
             return false;
         }
@@ -1364,7 +1364,7 @@ impl Engine {
             match self.kotlin_plan() {
                 KotlinPlan::Long if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
                     && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
-                KotlinPlan::DebugC1 | KotlinPlan::DebugTiered if self.can_share_debug(m) => {
+                KotlinPlan::SharedC1 | KotlinPlan::DebugTiered if self.can_share_compiler(m) => {
                     // Custom plugins normally get just the base compiler.
                     // Adjust the loader only here, after all action keys and
                     // plugin checksum checks, never for kapt or edit sessions.
