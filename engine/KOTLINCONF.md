@@ -184,11 +184,11 @@ that it checks.
 
   | Job | Tandoor | Bazel | Buck2 | Tandoor's range |
   |---|---:|---:|---:|---:|
-  | Signature | **217** | 450 | 294 | 192–347 |
+  | Signature | **217** | 450 | 293 | 192–347 |
   | Low signature | **416** | 527 | 1,072 | 388–541 |
-  | New file | **120** | 476 | 278 | 98–199 |
+  | New file | **121** | 477 | 278 | 98–199 |
 
-  The one-minute load ranged from 5 to 20, and Buck2 was slower than in
+  The one-minute load ranged from 5 to 29, and Buck2 was slower than in
   the table above. Its best signature round took 195 ms, so that lead is
   small.
 
