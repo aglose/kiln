@@ -17,7 +17,7 @@ from zipfile import ZipFile
 from kotlinconf_core import REVISION, digest
 from kotlinconf_fourway.bazel import BAZEL, RULES_KOTLIN, Bazel
 from kotlinconf_fourway.buck import Buck2
-from kotlinconf_fourway.fixture import COLD, JUNIT, KOTLIN, WARM, generate
+from kotlinconf_fourway.fixture import CLEAN, COLD, JUNIT, KOTLIN, WARM, generate
 from kotlinconf_fourway.inputs import libraries
 from kotlinconf_fourway.native import Gradle, Tandoor
 
@@ -75,10 +75,12 @@ class Race:
                 break
             except FileExistsError:
                 time.sleep(2)
+        start = time.monotonic()
         try:
             (self.args.lock / "owner").write_text("jvm-fourway\n")
             yield
         finally:
+            print(f"Held the lock for {time.monotonic() - start:.0f} s", flush=True)
             shutil.rmtree(self.args.lock)
 
     def create(self, name, root):
@@ -168,25 +170,29 @@ class Race:
             expected = tool.edits.body(500 + index) if job == "cold-edit" else ()
             self.record(tool, job, index, *self.build(tool, "body", expected))
 
-    def clean(self, name, index):
+    def clean(self, index):
         """Build fresh checkouts, in which only a module that nobody uses has been built."""
-        for job in ("clean-warm", "clean-cold"):
-            with TemporaryDirectory(prefix=f"{name}-", dir=self.work) as temp:
-                root = Path(temp).resolve() / "project"
-                if name == "buck2":
-                    # Buck2 compiles its Kotlin worker in every project, for minutes. Copy one that has done so.
-                    tool = self.copy(self.bootstrapped(), root)
-                else:
-                    tool = self.create(name, root)
-                try:
-                    self.build(tool, "prime")
-                    if job == "clean-cold":
-                        self.run(tool, tool.stop())
-                    with self.quiet():
-                        row, prints = self.build(tool, job)
-                finally:
+        with TemporaryDirectory(prefix="clean-", dir=self.work) as temp:
+            tools = {}
+            try:
+                for name in order(self.names, index - 1):
+                    for job in CLEAN:
+                        root = Path(temp).resolve() / job / name
+                        # Buck2 compiles its Kotlin worker in every project, for minutes. Copy one that has done so.
+                        tools[name, job] = self.copy(self.bootstrapped(), root) if name == "buck2" else self.create(name, root)
+                with self.quiet():
+                    for name in order(self.names, index - 1):
+                        # Cold first: stopping a Gradle server stops those of all projects.
+                        for job in CLEAN:
+                            tool = tools[name, job]
+                            self.build(tool, "prime")
+                            if job == "clean-cold":
+                                self.run(tool, tool.stop())
+                            self.record(tool, job, index, *self.build(tool, job))
+                            self.run(tool, tool.stop())
+            finally:
+                for tool in tools.values():
                     self.run(tool, tool.stop())
-                self.record(tool, job, index, row, prints)
 
     def bootstrapped(self):
         root = self.work / "buck2-bootstrapped"
@@ -199,6 +205,7 @@ class Race:
         return self.template
 
     def copy(self, tool, root):
+        root.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cp", *(["-cRp"] if platform.system() == "Darwin" else ["-a", "--reflink=auto"]), tool.root, root], check=True)
         # A new function in the unused module, so that building it starts a compiler here as it does for the others.
         with next((root / tool.project["prime"].main).glob("*.kt")).open("a") as f:
@@ -246,8 +253,7 @@ class Race:
             for tool in {"tandoor": tandoor, **tools}.values():
                 self.run(tool, tool.stop())
         for index in range(1, self.args.rounds + 1):
-            for name in order(self.names, index - 1):
-                self.clean(name, index)
+            self.clean(index)
         return report
 
 
