@@ -152,6 +152,14 @@ final class Kotlin {
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
         if (fanout != null) fanout.save(out);
+        if (names != null && in.m.containsKey("names-kept")) {
+            // Some files of a module, compiled next to the classes of the others. Without
+            // lookups of each one their old rows cannot be replaced.
+            if (!names.of.keySet().equals(new HashSet<>(in.all("source")))) return;
+            names.save(Path.of(in.one("names")), true, new HashSet<>(in.all("names-kept")));
+            out.put("names-kept", "true");
+            return;
+        }
         if (names != null) {
             // A later IC round may add callers beyond the requested roots.
             // An isolated signature needs fresh lookup rows for all of them.

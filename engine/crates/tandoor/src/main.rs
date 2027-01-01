@@ -24,6 +24,7 @@ mod jvm;
 mod lock;
 mod ksp;
 mod kmp;
+mod kmp_edit;
 mod konan_worker;
 mod kotlin_history;
 mod lint;
