@@ -192,7 +192,7 @@ struct State {
     chunks: Vec<String>,
 }
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const PIECE: usize = 512 << 10;
 /// How much unpacked data may wait for its turn to be written.
 const WINDOW: usize = 64 << 20;
@@ -228,7 +228,10 @@ pub fn write_with_version_deflate(out: &Path, mut entries: Vec<Entry>, o: &Optio
         let s = Stamp::of(&file).at(out)?; // after the rename, which changes the change time
         let chunks = chunks.iter().map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect();
         let state = State { version: STATE_VERSION, len: s.len, mtime: s.mtime_ns, ctime: s.ctime_ns, ino: s.ino, alg: signer.alg.name().into(), entries: olds, chunks };
-        write_atomic(path, &serde_json::to_vec(&state).at(path)?)?;
+        // A damaged entry offset or digest must never be used to sign a new APK.
+        let mut bytes = serde_json::to_vec(&state).at(path)?;
+        bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
+        write_atomic(path, &bytes)?;
     }
     Ok(report)
 }
@@ -323,7 +326,10 @@ struct Last {
 
 impl Last {
     fn open(apk: &Path, state: &Path, alg: Alg) -> Option<Last> {
-        let s: State = serde_json::from_slice(&std::fs::read(state).ok()?).ok()?;
+        let bytes = std::fs::read(state).ok()?;
+        let (data, check) = bytes.split_last_chunk::<4>()?;
+        if crc32fast::hash(data) != u32::from_le_bytes(*check) { return None; }
+        let s: State = serde_json::from_slice(data).ok()?;
         let file = File::open(apk).ok()?;
         let now = Stamp::of(&file).ok()?;
         let then = Stamp { len: s.len, mtime_ns: s.mtime, ctime_ns: s.ctime, ino: s.ino };
@@ -365,12 +371,15 @@ impl Out<'_> {
     }
     /// Copies a range of another file.
     fn copy(&mut self, from: &File, name: &Path, mut at: u64, mut len: u64, mut each: impl FnMut(&[u8])) -> Result<()> {
-        let mut block = vec![0; len.min(1 << 20) as usize];
         while len > 0 {
-            let n = len.min(1 << 20) as usize;
-            from.read_exact_at(&mut block[..n], at).at(name)?;
-            each(&block[..n]);
-            self.put(&block[..n])?;
+            if self.buf.len() == 1 << 20 { self.flush()?; }
+            let start = self.buf.len();
+            let n = len.min((1 << 20) - start as u64) as usize;
+            self.buf.resize(start + n, 0);
+            let data = &mut self.buf[start..];
+            from.read_exact_at(data, at).at(name)?;
+            each(data);
+            self.pos += n as u64;
             at += n as u64;
             len -= n as u64;
         }
@@ -390,17 +399,18 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
     let unmoved = (0..entries.len()).take_while(|&i| last.is_some_and(|l| l.entries.get(i).is_some_and(|e| e.name == entries[i].name)) && reusable(i).is_some()).count();
     let mut out = Out { file, path: temp, pos: 0, buf: Vec::new() };
     let mut olds: Vec<Old> = Vec::with_capacity(entries.len());
-    let mut same_until = 0;
+    let mut known = Vec::new();
     if let Some(l) = last.filter(|_| unmoved > 0) {
         olds.extend_from_slice(&l.entries[..unmoved]);
         let e = &olds[unmoved - 1];
-        same_until = e.data + e.packed as u64;
+        let same_until = e.data + e.packed as u64;
         // std::io::copy lets the kernel copy without a way through this process.
         let n = std::io::copy(&mut std::io::Read::take(&l.file, same_until), &mut &*file).at(temp)?;
         if n != same_until {
             return Err(Error::at(temp, "the last APK became shorter while it was read"));
         }
         out.pos = same_until;
+        known.extend_from_slice(&l.chunks[..l.chunks.len().min((same_until / CHUNK) as usize)]);
     }
     let mut report = Report { entries: entries.len(), unmoved, reused: unmoved, ..Default::default() };
 
@@ -412,15 +422,40 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
             s.spawn(|| packer.work());
         }
         for (i, e) in entries.iter().enumerate().skip(unmoved) {
+            if i < olds.len() { continue; }
             if out.pos >= u32::MAX as u64 {
                 return Err(Error::at(out.path, NO_ZIP64));
             }
             if let Some(old) = reusable(i) {
                 let last = last.unwrap();
-                olds.push(place(&mut out, e, &keys[i], old.method, old.crc, old.packed as u64, old.size as u64, |out| {
-                    out.copy(&last.file, temp, old.data, old.packed as u64, |_| {})
-                })?);
-                report.reused += 1;
+                // Regenerate the first header (its padding can change).
+                // A following header is identical when its offset changes
+                // by a multiple of its alignment. Copy a whole run at once.
+                let first = place(&mut out, e, &keys[i], old.method, old.crc, old.packed as u64, old.size as u64, |_| Ok(()))?;
+                olds.push(first);
+                let mut end = old.data + old.packed as u64;
+                while olds.len() < entries.len() {
+                    let Some(next) = reusable(olds.len()) else { break };
+                    let start = out.pos + (end - old.data);
+                    if next.start != end || next.data < end || next.method == STORED && start.abs_diff(end) % alignment(&next.name) != 0 {
+                        break;
+                    }
+                    if start >= u32::MAX as u64 { return Err(Error::at(temp, NO_ZIP64)); }
+                    olds.push(Old { start, data: start + (next.data - end), ..next.clone() });
+                    end = next.data + next.packed as u64;
+                }
+                // Only whole signing chunks inside this exact byte range
+                // qualify. Rehash both boundaries and all shifted ranges.
+                if old.data == out.pos {
+                    let first = old.data.div_ceil(CHUNK) as usize;
+                    let limit = last.chunks.len().min((end / CHUNK) as usize);
+                    if first < limit {
+                        known.resize_with(first, Vec::new);
+                        known.extend_from_slice(&last.chunks[first..limit]);
+                    }
+                }
+                out.copy(&last.file, temp, old.data, end - old.data, |_| {})?;
+                report.reused += olds.len() - i;
                 continue;
             }
             if needs_packing(e) {
@@ -450,7 +485,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
         return Err(Error::at(temp, NO_ZIP64));
     }
     out.flush()?;
-    let chunks = finish(&mut out, &olds, last.map_or(&[][..], |l| &l.chunks[..l.chunks.len().min((same_until / CHUNK) as usize)]), o)?;
+    let chunks = finish(&mut out, &olds, known, o)?;
     report.bytes = out.pos;
     Ok((report, olds, chunks))
 }
@@ -512,7 +547,7 @@ fn changed(path: &Path) -> Error {
 }
 
 /// The directory, the signature between the entries and it, and the end record. Gives the digests of the full pieces.
-fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result<Vec<Vec<u8>>> {
+fn finish(out: &mut Out, olds: &[Old], mut digests: Vec<Vec<u8>>, o: &Options) -> Result<Vec<Vec<u8>>> {
     let entries_end = out.pos;
     let mut cd = Vec::with_capacity(olds.len() * 100);
     for e in olds {
@@ -532,7 +567,8 @@ fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result
         return Ok(vec![]);
     };
     let alg = signer.alg;
-    let starts: Vec<u64> = (known.len() as u64..entries_end.div_ceil(CHUNK)).map(|c| c * CHUNK).collect();
+    digests.resize_with(entries_end.div_ceil(CHUNK) as usize, Vec::new);
+    let starts: Vec<u64> = digests.iter().enumerate().filter(|(_, d)| d.is_empty()).map(|(i, _)| i as u64 * CHUNK).collect();
     let (file, path) = (out.file, out.path);
     // Reuse one 1 MiB buffer per worker thread instead of allocating per chunk.
     let new = if starts.is_empty() {
@@ -564,7 +600,7 @@ fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result
         if let Some(e) = failed.into_inner().unwrap() { return Err(e); }
         slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
     };
-    let mut digests = [known, &new].concat();
+    for (at, digest) in starts.into_iter().zip(new) { digests[(at / CHUNK) as usize] = digest; }
     let full = (entries_end / CHUNK) as usize;
     let keep = digests[..full].to_vec();
     digests.extend(alg.chunks(&cd));

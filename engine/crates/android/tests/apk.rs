@@ -177,6 +177,50 @@ fn reuses_the_last_apk() {
 }
 
 #[test]
+fn reuses_runs_between_edits_and_rehashes_moved_bytes() {
+    let d = Dir::new();
+    let signer = signer();
+    let out = d.join("incremental.apk");
+    let fresh = d.join("fresh.apk");
+    let state = d.join("state");
+    let options = Options { signer: Some(&signer), min_sdk: 24, level: 3, threads: 2, state: Some(&state) };
+    // More than two full signing chunks on each side of the middle edit.
+    let large = d.file("input", noise(2_180_000, 7));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let dex = |name: &str| Entry { name: name.into(), source: Source::File(large.clone()), stored: true };
+    let build = |size: usize, change: u8, remove: bool| {
+        let mut entries = vec![
+            bytes("lib/x86/a.so", vec![change; size], true),
+            bytes("lib/x86/b.so", b"unaltered".to_vec(), true),
+            bytes("AndroidManifest.xml", vec![change; size], true),
+            dex("classes.dex"),
+            bytes("classes2.dex", vec![b'X'; 9000], false),
+            bytes("classes3.dex", vec![change; 1200], true),
+            dex("classes4.dex"),
+            bytes("classes5.dex", b"tail".to_vec(), true),
+        ];
+        if remove { entries.remove(4); }
+        let report = apk::write(&out, entries.clone(), &options).unwrap();
+        apk::write(&fresh, entries, &Options { state: None, ..options }).unwrap();
+        assert!(std::fs::read(&out).unwrap() == std::fs::read(&fresh).unwrap());
+        check_signature(&out);
+        report.reused
+    };
+    assert_eq!(build(103, 1, false), 0);
+    assert_eq!(build(103, 2, false), 5);
+    assert_eq!(build(104, 3, false), 5);
+    assert_eq!(build(112, 4, true), 4);
+    assert_eq!(build(103, 1, false), 4);
+    // A syntactically valid edit to one remembered signing digest is a miss.
+    let mut data = std::fs::read(&state).unwrap();
+    let name = br#""chunks":[""#;
+    let pos = data.windows(name.len()).position(|b| b == name).unwrap() + name.len();
+    data[pos] = if data[pos] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&state, data).unwrap();
+    assert_eq!(build(103, 2, false), 0);
+}
+
+#[test]
 fn a_file_changed_just_now_is_read_again() {
     let d = Dir::new();
     let s = signer();
