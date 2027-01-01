@@ -12,7 +12,7 @@ use crate::files::Store;
 use tandoor_resolve::{graph::File, model::Id, repos::{Repos, ANYWHERE}};
 use tandoor_xdl::{catalog::Library, project::{AndroidPlugin, Detekt, Ktlint, Module, Project}};
 use serde_json::Value;
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, fmt::Write, path::PathBuf, sync::Mutex};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, fmt::Write, path::PathBuf, sync::{Arc, Mutex, Weak}};
 
 pub const FILE: &str = "tandoor.lock";
 
@@ -21,8 +21,36 @@ pub struct Entry { pub file: String, pub sum: String, /// The repository's name;
     pub from: String, /// Its address relative to the folder of the version, if that is not its name.
     pub at: Option<String> }
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct Lock { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app demoDebug` to the names of modules and libraries in order.
+pub struct Lock(Arc<Contents>);
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Contents { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app demoDebug` to the names of modules and libraries in order.
     pub lists: BTreeMap<String, Vec<String>> }
+
+impl std::ops::Deref for Lock {
+    type Target = Contents;
+    fn deref(&self) -> &Contents { &self.0 }
+}
+impl std::ops::DerefMut for Lock {
+    fn deref_mut(&mut self) -> &mut Contents { Arc::make_mut(&mut self.0) }
+}
+
+/// Remember only the last text on the request thread. The running engine
+/// owns the parsed lists. Dropping or editing its lock ends reuse.
+#[derive(Default)]
+struct LastLock { text: String, parsed: Weak<Contents> }
+
+impl LastLock {
+    fn parse(&mut self, text: String) -> Result<Lock, String> {
+        if text == self.text {
+            if let Some(parsed) = self.parsed.upgrade() { return Ok(Lock(parsed)); }
+        }
+        let lock = Lock::parse(&text)?;
+        self.text = text;
+        self.parsed = Arc::downgrade(&lock.0);
+        Ok(lock)
+    }
+}
 /// The name of a list. A module without Android has no variant.
 pub fn key(kind: &str, module: &str, variant: &str) -> String { format!("{kind} {module} {variant}").trim_end().to_string() }
 
@@ -122,8 +150,16 @@ const TOOLS: &[(&str, &[&str])] = &[
 fn os() -> &'static str { if std::env::consts::OS == "macos" { "osx" } else { "linux" } }
 
 impl Lock {
+    pub fn from_file(text: String) -> Result<Lock, String> {
+        if !crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Self::parse(&text);
+        }
+        thread_local! { static LAST: std::cell::RefCell<LastLock> = Default::default(); }
+        LAST.with(|last| last.borrow_mut().parse(text))
+    }
+
     pub fn parse(text: &str) -> Result<Lock, String> {
-        let mut l = Lock::default(); let mut list: Vec<String> = vec![];
+        let mut l = Contents::default(); let mut list: Vec<String> = vec![];
         for (i, t) in text.lines().enumerate() {
             if t.is_empty() || t.starts_with('#') { continue; }
             // Variants with the same list share it: `[compile :core:data demoDebug prodDebug]`.
@@ -139,7 +175,7 @@ impl Lock {
             }
             l.libraries.entry(n.into()).or_default().push(Entry { file: f.into(), sum: s.into(), from: more.first().filter(|x| **x != "?").map_or(String::new(), |x| x.to_string()), at: more.get(1).map(|x| x.to_string()) });
         }
-        Ok(l)
+        Ok(Lock(Arc::new(l)))
     }
     pub fn text(&self) -> String {
         let mut o = String::from("# Written by Tandoor; do not edit. Every file from outside with its checksum and where it comes from, and the class paths in order.\n");
@@ -594,6 +630,29 @@ mod tests {
         assert_eq!(l.against(&model), (vec![], vec![]));
         model["modules"][0]["compile"][0]["snapshotSums"][0] = "different".into();
         assert!(l.against(&model).0[0].contains("SHA-256"));
+    }
+
+    #[test]
+    fn reuse_requires_identical_text_and_an_unmodified_owner() {
+        let mut last = LastLock::default();
+        let text = "[compile :app debug]\n:core\n";
+        let original = last.parse(text.into()).unwrap();
+        let mut second = last.parse(text.into()).unwrap();
+        assert!(Arc::ptr_eq(&original.0, &second.0));
+        second.lists.clear();
+        assert_eq!(last.parse(text.into()).unwrap(), original);
+        drop(original);
+        assert!(last.parsed.upgrade().is_none());
+        let mut only = last.parse(text.into()).unwrap();
+        only.lists.clear();
+        assert!(last.parsed.upgrade().is_none());
+        let fresh = last.parse(text.into()).unwrap();
+        assert_eq!(fresh.list("compile :app debug"), [":core"]);
+        assert!(last.parse("bad lock".into()).is_err());
+        let changed = last.parse(text.replace(":core", ":next")).unwrap();
+        assert_eq!(changed.list("compile :app debug"), [":next"]);
+        assert_ne!(fresh, changed);
+        assert_eq!(last.parse(text.into()).unwrap(), fresh);
     }
 
     #[test] fn reads_what_it_writes() {

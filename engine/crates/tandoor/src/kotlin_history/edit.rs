@@ -207,6 +207,14 @@ fn checked_class(
     before: &str,
     after: &str,
 ) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    verified_class(temp, classes, |old, new| shape::only_string_changed(old, new, before, after))
+}
+
+pub(crate) fn verified_class(
+    temp: &Path,
+    classes: &Path,
+    verify: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> Option<(std::path::PathBuf, Vec<u8>)> {
     // A file can contain both top-level functions and classes. Compare every
     // emitted class with the restored whole build, including generated siblings.
     // Only one may differ, and a new output has no reference to compare against.
@@ -237,7 +245,7 @@ fn checked_class(
     let (dest, old, new) = changed?;
     // A Utf8 entry can be shared between a runtime string and e.g. a
     // declaration name. Check what other classes see as well as the bytes.
-    if !shape::only_string_changed(&old, &new, before, after)
+    if !verify(&old, &new)
         || shape::class(&old).ok()?? != shape::class(&new).ok()??
     {
         return None;

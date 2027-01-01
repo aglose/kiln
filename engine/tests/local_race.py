@@ -391,11 +391,16 @@ def columns(samples):
 
 def ranking(samples):
     table = []
-    for case in samples[0]["gradle"]:
-        values = {tool: [s[tool][case]["seconds"] for s in samples] for tool in columns(samples)}
+    tools = columns(samples)
+    cases = samples[0]["gradle"].keys()
+    for session in samples:
+        if set(session) != set(tools) or any(rows.keys() != cases for rows in session.values()):
+            raise ValueError("incomplete race round")
+    for case in cases:
+        values = {tool: [s[tool][case]["seconds"] for s in samples] for tool in tools}
         mid = {tool: median(v) for tool, v in values.items()}
-        fastest = min(t for k, t in mid.items() if k.startswith("gradle"))
-        table.append((mid["candidate"] - fastest / 2, case, mid, values))
+        fastest = min((k for k in tools if k.startswith("gradle")), key=mid.get)
+        table.append((mid["candidate"] - mid[fastest] / 4, case, mid, values, fastest))
     return sorted(table, reverse=True)
 
 
@@ -406,14 +411,19 @@ def label(case):
     return "compose-string" if case == "compose" else case
 
 
-def report(samples):
+def report(samples, app=None):
     tools = columns(samples)
-    print("| Case | " + " | ".join(t + " s" for t in tools) + " | Seconds over half | Candidate vs main |")
-    print("|---|" + "---:|" * (len(tools) + 2))
-    for gap, case, mid, values in ranking(samples):
+    if app == "homesafe":
+        print("HomeSafe enables Compose stability analysis in Gradle only. Treat these timings as different workloads.\n")
+    print("The target is 25% of the fastest Gradle median for each edit. Positive gaps are seconds still to save. "
+          "Pairs use that same Gradle configuration in every round.\n")
+    print("| Case | " + " | ".join(t + " s" for t in tools) + " | Reference | Target s | Gap s | Pairs at target | Candidate vs main |")
+    print("|---|" + "---:|" * len(tools) + "---|---:|---:|---:|---:|")
+    for gap, case, mid, values, fastest in ranking(samples):
+        hits = sum(c <= g / 4 for c, g in zip(values["candidate"], values[fastest]))
         delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
         cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in tools)
-        print(f"| {label(case)} | {cells} | {gap:+.3f} | {delta:+.1f}% |")
+        print(f"| {label(case)} | {cells} | {fastest} | {mid[fastest] / 4:.3f} | {gap:+.3f} | {hits}/{len(samples)} | {delta:+.1f}% |")
     print("\nAll pairs in execution order, seconds. Each cell gives wall time and sampled peak MiB.\n")
     print("| Round | Case | " + " | ".join(f"Run {n+1}" for n in range(len(tools))) + " |")
     print("|---|---|" + "---|" * len(tools))
@@ -466,7 +476,7 @@ def race():
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         with redirect_stdout(summary):
-            report(samples)
+            report(samples, app)
 
 
 if __name__ == "__main__":

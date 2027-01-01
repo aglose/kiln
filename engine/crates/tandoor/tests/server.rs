@@ -25,6 +25,27 @@ impl Drop for Project {
 }
 
 #[test]
+fn changing_the_debug_keystore_environment_restarts_the_server() {
+    let root = std::env::temp_dir().join(format!("tandoor-signing-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let project = Project(root);
+    fs::write(project.0.join("tandoor.xdl"), "project { name \"signing\" }").unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_tandoor"), project.0.join("tandoor")).unwrap();
+    let log = project.0.join(".tandoor/server.log");
+    let keys = ["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR", "XDG_CONFIG_HOME"];
+    for key in keys {
+        for (value, restart) in [("first", true), ("first", false), ("second", true)] {
+            let mut command = project.client();
+            for other in keys { command.env_remove(other); }
+            let output = command.env(key, project.0.join(value)).args(["build", "--variant"]).output().unwrap();
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--variant"), "{output:?}");
+            assert_eq!(log.exists(), restart, "{key}={value}");
+            if restart { fs::remove_file(&log).unwrap(); }
+        }
+    }
+}
+
+#[test]
 fn same_timestamp_replacement_restarts_the_server_once() {
     let root = std::env::temp_dir().join(format!("tandoor-replace-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
