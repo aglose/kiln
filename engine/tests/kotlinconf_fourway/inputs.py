@@ -1,52 +1,28 @@
-"""Stage the three ordered JVM classpaths of the pinned KotlinConf core project."""
+"""Give Bazel and Buck2 the library JARs of Tandoor's lock, so that all tools compile against the same bytes."""
 import hashlib
 import os
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 
+from .fixture import COROUTINES, DATETIME, JUNIT, SERIALIZATION
 
-SECTIONS = {"tool kotlin": "compiler", "tool serialization": "plugin", "compile :core@jvm": "deps"}
+# What each library of the race brings along. Every tool adds Kotlin's standard library by itself.
+FILES = {
+    COROUTINES: ["org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0"],
+    SERIALIZATION: ["org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.12.0",
+                    "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.12.0"],
+    DATETIME: ["org.jetbrains.kotlinx:kotlinx-datetime-jvm:0.8.0"],
+    JUNIT: ["junit:junit:4.13.2", "org.hamcrest:hamcrest-core:1.3"],
+}
 
 
 def _entries(lock):
-    libraries = {}
-    sections = {}
-    current = None
-    for number, line in enumerate(lock.read_text().splitlines(), 1):
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1]
-            if current in SECTIONS:
-                if current in sections:
-                    raise ValueError(f"{lock}:{number}: duplicate [{current}]")
-                sections[current] = []
-        elif current is None:
-            fields = line.split()
-            if len(fields) < 4 or fields[0] != "library":
-                raise ValueError(f"{lock}:{number}: expected a library")
-            libraries.setdefault(fields[1], []).append(fields[2:4])
-        elif current in SECTIONS:
-            sections[current].append(line)
-
-    for section, folder in SECTIONS.items():
-        names = sections.get(section)
-        if not names or len(set(names)) != len(names):
-            raise ValueError(f"{lock}: missing, empty or repeated entries in [{section}]")
-        for index, name in enumerate(names):
-            # The benchmark uses ordinary JVM modules with a single jar per coordinate.
-            parts = name.split(":")
-            if len(parts) != 3 or any(not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", p) for p in parts):
-                raise ValueError(f"{lock}: unsupported classpath entry {name!r}")
-            if len(libraries.get(name, [])) != 1:
-                raise ValueError(f"{lock}: expected one library for {name}")
-            filename, digest = libraries[name][0]
-            if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*\.jar", filename):
-                raise ValueError(f"{lock}: invalid jar name {filename!r}")
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise ValueError(f"{lock}: invalid SHA-256 for {name}")
-            yield Path(folder) / f"{index:04}-{filename}", parts, filename, digest
+    entries = {}
+    for line in lock.read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[0] == "library":
+            entries.setdefault(fields[1], []).append(fields[2:4])
+    return entries
 
 
 def _copy(store, gradle, parts, filename, digest, output):
@@ -73,25 +49,25 @@ def _copy(store, gradle, parts, filename, digest, output):
     raise ValueError(f"SHA-256 mismatch for {filename}, expected {digest}")
 
 
-def stage(root: Path, lock: Path, store: Path):
-    """Publish read-only JARs as root/tools, returning relative paths and SHA-256s.
+def libraries(root: Path, names, lock: Path, store: Path):
+    """Copy the JARs of `names` to root/libraries. Returns their paths by library.
 
-    Sort each folder lexically to reproduce Tandoor's classpath order. The store
-    is TANDOOR_STORE or ~/.cache/tandoor. GRADLE_USER_HOME defaults to ~/.gradle.
+    The store is TANDOOR_STORE or ~/.cache/tandoor. GRADLE_USER_HOME defaults to ~/.gradle.
     """
-    target = root / "tools"
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(target)
-    gradle = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
-    gradle = gradle / "caches/modules-2/files-2.1"
-    root.mkdir(parents=True, exist_ok=True)
-    manifest = {}
-    with TemporaryDirectory(dir=root) as work:
-        tools = Path(work) / "tools"
-        for path, parts, filename, digest in _entries(lock):
-            output = tools / path
-            output.parent.mkdir(parents=True, exist_ok=True)
-            _copy(store, gradle, parts, filename, digest, output)
-            manifest[(Path("tools") / path).as_posix()] = digest
-        tools.rename(target)
-    return manifest
+    gradle = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle") / "caches/modules-2/files-2.1"
+    target, entries, result = root / "libraries", _entries(lock), {}
+    target.mkdir(parents=True)
+    for name in names:
+        result[name] = []
+        for coordinate in FILES[name]:
+            found = entries.get(coordinate, [])
+            if len(found) != 1:
+                raise ValueError(f"{lock}: expected one library for {coordinate}")
+            filename, digest = found[0]
+            if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*\.jar", filename) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"{lock}: invalid file or checksum for {coordinate}")
+            output = target / filename
+            if not output.exists():
+                _copy(store, gradle, coordinate.split(":"), filename, digest, output)
+            result[name].append(output)
+    return result

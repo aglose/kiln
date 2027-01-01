@@ -1,0 +1,65 @@
+name: JVM library race of four build systems
+# Started by hand only. Every download is checked: the Actions by commit, Bazelisk and Buck2 by SHA-256, and the
+# tools that these two download by the checksums that they carry.
+on:
+  workflow_dispatch:
+    inputs:
+      rounds: { description: 'Rounds per job, 4 or more so that every tool takes every position', default: '8' }
+permissions: { contents: read }
+concurrency:
+  group: engine-jvm-fourway-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  race:
+    name: Race on the ${{ matrix.fixture }} project
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: { fixture: [core, modules] }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: kotlinconf
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - name: Test the harness
+        run: |
+          python3 -m unittest discover -s engine/tests -p 'test_kotlinconf*.py'
+          python3 -m unittest discover -s engine/tests/kotlinconf_fourway
+      - name: Install Bazelisk and Buck2
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 5 -o bazelisk https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
+          curl -fsSL --retry 5 -o buck2.zst https://github.com/meta/buck2/releases/download/2027-01-01/buck2-x86_64-unknown-linux-gnu.zst
+          sha256sum --check --strict <<'SUMS'
+          37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  bazelisk
+          88a4c3a3ac1e3960a75fdccb252a126f558f6a50db5ceb720d2c3e4445497e39  buck2.zst
+          SUMS
+          zstd -d --rm buck2.zst
+          chmod +x bazelisk buck2
+          echo "$PWD" >> "$GITHUB_PATH"
+      # KotlinConf's own Gradle build of :core also configures its Android target.
+      - name: Install the Android SDK packages of KotlinConf
+        if: matrix.fixture == 'core'
+        run: python3 engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0'
+      - name: Build Tandoor
+        run: cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+      - name: Race
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          python3 -u engine/tests/kotlinconf_jvm.py kotlinconf --fixture ${{ matrix.fixture }} --rounds "$ROUNDS" \
+            --out "$RUNNER_TEMP/jvm-fourway-${{ matrix.fixture }}.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: jvm-fourway-${{ matrix.fixture }}
+          path: ${{ runner.temp }}/jvm-fourway-${{ matrix.fixture }}.json
+          if-no-files-found: warn
