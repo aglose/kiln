@@ -57,8 +57,8 @@ build from source. This flow is separate from the versioned archives below.
 
 A project can build its own D8 executable for one-shot builds. Tandoor never looks
 for a program in a checkout or downloads one. The ordinary JVM is the default.
-R8, L8, release builds, incremental class changes and plugin transforms always
-use the JVM. A persistent compiler server also stays on the JVM.
+A private D8 has no effect on R8, L8, release builds, incremental class changes
+or plugin transforms. A persistent compiler server also stays on the JVM.
 
 Use a trusted Linux x86-64-v3 build machine with at least four CPUs and 16 GB
 of RAM. Set `JAVA_HOME` to the project's JDK and `GRAALVM_HOME` to a GraalVM
@@ -110,6 +110,60 @@ engine checkout, run `python3 engine/tests/native_program.py --metadata` with
 `tandoor` on PATH and the same toolchain. Set `PREVIOUS_WORKER_DIR` to a previous
 `worker/src/tandoor` with different `Dex.java`, `Tools.java` and `D8Tool.java` to
 check each source change independently.
+
+## Experimental private R8 for optimized APKs
+
+R8 stays on the JVM by default, including when you use a private D8.
+To test R8 independently, use the same trusted build environment as for D8.
+Build the locked optimized APK once, then use its exact variant and module.
+The following example assumes a project that has a minified release variant.
+
+```sh
+export TANDOOR="$(command -v tandoor)"
+(cd "$PROJECT" && "$TANDOOR" build :app --variant release --once --locked)
+python3 engine/native_program.py make-r8 "$PROJECT" "$HOME/private-r8" release :app
+```
+
+Keep the printed `TANDOOR_NATIVE_R8_SHA256` separately in trusted CI settings.
+Only use this with a private program you built and checked yourself. Scope these
+variables to the optimized APK test. A bundle can request the same shrink step,
+and bundle builds have not been validated. Keep the ordinary release and
+signing pipeline on the JVM while evaluating the experiment.
+
+The [hosted results](benchmarks/native-r8.md) include all rounds and the cost
+of building and validating a private program. The shared builder source is
+part of the pin for both tools. Updating to this builder invalidates older
+D8 pins as well.
+
+```sh
+export TANDOOR_NATIVE_R8="$HOME/private-r8"
+# Supply TANDOOR_NATIVE_R8_SHA256 from trusted CI settings.
+(cd "$PROJECT" && "$TANDOOR" build :app --variant release --once --locked --json)
+python3 engine/native_program.py check-r8 "$PROJECT" "$TANDOOR_NATIVE_R8" release :app
+```
+
+Use a fresh build directory to measure this. A build that can reuse an existing
+shrink result may do no work. The private program handles only the
+whole-application shrink step. Feature
+splits, plugin transformations, L8 and persistent compilers use the JVM. The
+same machine and heap limits as for D8 apply. The Kotlin JVM exits before R8
+gets the six GiB heap. Unset both R8 variables to disable the experiment.
+
+The pin covers the entire project lock, module, variant, exact tool jars and
+worker sources. The builder traces the locked project and registers the XML
+input factory lookup. It also scans the locked jars for metadata interfaces,
+classes with annotated fields and implementations R8 may visit when writing
+`r8.json`. Strict reachability checks remain enabled. After training, two clean
+JVM builds and one native build must agree on every file and warning. Only the
+content of the [resource shrinker log](CI.md) may differ, and only if it differs
+between the two JVM controls too. All three builds must still produce the log
+if any build does. No report is removed or rewritten.
+
+Inspect `nativeR8.completed` and `nativeR8.fallback` in the JSON report. The
+worker stages its outputs separately. If it fails, omits a required output
+or produces different diagnostics from the checked build, Tandoor discards the
+staged files and repeats the request on the JVM. This only checks the specific
+inputs used for training. Recheck after changes to project code or keep rules.
 
 ## Release downloads
 

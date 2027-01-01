@@ -119,6 +119,7 @@ impl std::ops::Deref for Engine {
 struct Compiler {
     workers: Workers,
     native: crate::native::Program,
+    shrink: crate::native::Shrink,
     kotlin: Mutex<KotlinPlan>,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
@@ -504,6 +505,7 @@ impl Engine {
         }
         Ok(w)
     }
+    pub fn native_r8(&self) -> &crate::native::Shrink { &self.compiler.shrink }
     pub fn native_d8(&self) -> &crate::native::Program { &self.compiler.native }
     pub(crate) fn publish_warnings(&self, a: &Answer) {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
@@ -516,7 +518,11 @@ impl Engine {
     pub(crate) fn call_unpublished(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         if !stays {
-            if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
+            if m.get("step") == Some("shrink") {
+                if let Some(a) = self.native_r8().call(self, &m, &self.compiler.workers, &self.compiler.dirs)? {
+                    return Ok(a);
+                }
+            } else if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
                 // A warning always forced a JVM retry. Only clean answers reach here.
                 debug_assert!(a.notes.is_empty());
                 return Ok(a);
