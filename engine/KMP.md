@@ -412,10 +412,11 @@ On a matching undo or redo, the Kotlin step reports
 `restored previous Kotlin outputs`. For whole-target Kotlin 2.5.0 builds,
 this also works after a compilation error when the restored inputs exactly
 match a saved result. Tandoor restores the classes and dependency lookups
-together. Changes to related `expect` and `actual` declarations still
-compile the whole target. An active custom compiler plugin, a source
-processor, a custom build step or additional files written by Compose
-can prevent reuse. A plugin configured only for tests stays out of the
+together. The same holds for a return from a branch that added or removed
+files, as [the branch check](tests/kmp_branch_return.py) verifies. Changes to
+related `expect` and `actual` declarations still compile the whole target.
+An active custom compiler plugin, a source processor, a custom build step or
+additional files written by Compose can prevent reuse. A plugin configured only for tests stays out of the
 production invocation. See [the shared memory budget](DESIGN.md) and
 [the archive comparison](tests/kmp_incremental.py).
 

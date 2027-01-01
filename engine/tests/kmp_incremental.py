@@ -167,7 +167,7 @@ def check(root):
         extra = write(root, "shared/src/nonWebMain/kotlin/Extra.kt", "package sample\nclass Extra")
         assert product(name) != baseline
         extra.unlink()
-        assert product(name) == baseline
+        assert product(name, restored=True) == baseline
         print(f"{name} source-set changes rebuilt with the updated class inventory.")
 
     # Activate the same plugin on production. Its previous results must never
