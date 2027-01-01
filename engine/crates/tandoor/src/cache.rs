@@ -754,7 +754,7 @@ impl Engine {
         l.sort_by_key(|x| std::cmp::Reverse(x.0.as_os_str().len()));
         l.into_iter().map(|(p, n)| (p.to_string_lossy().into_owned(), n)).collect()
     }
-    fn anywhere(&self, text: &str) -> String {
+    pub(crate) fn anywhere(&self, text: &str) -> String {
         let mut t = text.to_string();
         for (p, name) in self.places() {
             if t == p {
@@ -1305,33 +1305,72 @@ mod tests {
         let store = root.join("store");
         // As in a new CI job, only `actions` is left of the store.
         let made = std::cell::Cell::new(0);
-        let step = |empty: bool| {
+        let step = |store: &Path, empty: bool, cache: bool, damaged: bool| {
             let project = tandoor_xdl::load(&root, &[]).unwrap();
             let variant = project.module(":core").unwrap().variants().remove(0);
             let mut own = Store::open();
-            own.dir = store.clone();
+            own.dir = store.to_owned();
             let e = Engine::open(project, Lock::default(), variant, ":core", std::sync::Arc::new(own)).unwrap();
-            e.actions.begin(true).unwrap();
+            if cache { e.actions.begin(true).unwrap(); }
             let action = || { let mut k = e.action("test")?; k.add("empty", [empty.to_string()]); Some(k.done()) };
-            let d = e.shared_action("lib dex", "dex", &empty.to_string(), action, &[], |d| {
+            // The pre-diagnostics entry may still be in use by an older engine.
+            let old = e.shared_path("dex", &empty.to_string()).join("classes.dex");
+            let first = made.get() == 0;
+            if first { write(&old, b"old").unwrap(); }
+            // A jar with the same checksum can come from another cache in this checkout.
+            let jar = if store.ends_with("moved") { e.store.gradle.join("x/lib/1/sum/lib.jar") } else { store.join("files/sum/lib.jar") };
+            let warning = format!("{}:pkg/Test.class: warning\nline 2", jar.display());
+            let d = e.shared_action("lib dex", "dex", &empty.to_string(), action, &[jar], |d| {
                 made.set(made.get() + 1);
                 if !empty { write(&d.join("classes.dex"), b"one")?; write(&d.join("a/b.globals"), b"two")?; }
-                Ok(())
+                let mut answer = crate::worker::Answer { msg: Default::default(), notes: vec![] };
+                if !empty {
+                    answer.notes.push(crate::worker::Note { error: false, text: warning.clone() });
+                    answer.notes.push(crate::worker::Note { error: false, text: format!("see {}/more", store.display()) });
+                }
+                e.publish_warnings(&answer);
+                Ok(answer)
             }).unwrap();
-            (d.clone(), files::list_all(&d).iter().map(|f| (f.strip_prefix(&d).unwrap().to_owned(), fs::read(f).unwrap())).collect::<Vec<_>>())
+            if first { assert_eq!(fs::read(&old).unwrap(), b"old"); }
+            let mut expected = BTreeSet::new();
+            if !empty {
+                expected.insert(warning);
+                expected.insert(format!("see {}/more", store.display()));
+            }
+            if damaged { expected.insert("removed a damaged action cache entry of lib dex".into()); }
+            assert_eq!(*e.notes.lock().unwrap(), expected);
+            let key = d.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
+            assert_eq!(e.library_dex_keys(), [key].into());
+            (d.strip_prefix(store).unwrap().to_owned(), files::list_all(&d).iter().map(|f| (f.strip_prefix(&d).unwrap().to_owned(), fs::read(f).unwrap())).collect::<Vec<_>>())
         };
         for empty in [false, true] {
             made.set(0);
-            let first = step(empty);
+            let first = step(&store, empty, true, false);
             assert_eq!((made.get(), first.1.len()), (1, if empty { 0 } else { 2 }));
-            remove(&store.join("dex")).unwrap();
-            assert_eq!(step(empty), first);
+            // The store alone works in a different location, with actions off.
+            let moved = root.join("moved");
+            fs::rename(&store, &moved).unwrap();
+            assert_eq!(step(&moved, empty, false, false), first);
             assert_eq!(made.get(), 1);
-            // Damaged bytes are found and the step runs again.
+            remove(&moved.join("dex")).unwrap();
+            assert_eq!(step(&moved, empty, true, false), first);
+            assert_eq!(made.get(), 1);
+            // An action restore must seed a complete local entry as well.
+            fs::rename(&moved, &store).unwrap();
+            assert_eq!(step(&store, empty, false, false), first);
+            assert_eq!(made.get(), 1);
+            let warnings = store.join(&first.0).parent().unwrap().join("warnings.json");
+            remove(&warnings).unwrap();
+            assert_eq!(step(&store, empty, false, false), first);
+            assert_eq!(made.get(), 2);
+            write(&warnings, b"[").unwrap();
+            assert_eq!(step(&store, empty, true, false), first);
+            assert_eq!(made.get(), 2);
+            // Damaged action bytes are still reported and the step runs again.
             remove(&store.join("dex")).unwrap();
             for f in files::list_all(&store.join("actions/ac")) { fs::write(f, b"no").unwrap(); }
-            assert_eq!(step(empty), first);
-            assert_eq!(made.get(), 2);
+            assert_eq!(step(&store, empty, true, true), first);
+            assert_eq!(made.get(), 3);
         }
         remove(&root).unwrap();
     }

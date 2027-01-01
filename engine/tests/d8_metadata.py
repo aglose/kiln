@@ -2,6 +2,7 @@
 """Exercise D8's Kotlin metadata limit and an explicitly selected compatible builder."""
 from difflib import unified_diff
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -95,8 +96,7 @@ def edits(root):
         assert actual[1] == expected[1], "\n".join(list(unified_diff(
             messages(expected), messages(actual), lineterm=""))[:40])
 
-    # Prime the same external library dex even when run in isolation. A
-    # first build may also report diagnostics from compiling those jars.
+    # The shared library store must replay the same warnings as the first conversion.
     cold = build(offline=False)
     assert any("supports Kotlin metadata through 2.4.0 but found 2.5.0." in w["message"] for w in cold[1])
     for name in ["Former", *(f"Stable{i}" for i in range(100))]:
@@ -104,7 +104,7 @@ def edits(root):
     reset()
     os.environ["TANDOOR_CACHE"] = "on"
     initial = build()
-    assert cold[0] == initial[0], "first cold signed APK differs"
+    same(initial, cold)
     assert any("Former.class:" in w["message"] for w in initial[1])
     same(build("skip"), initial)
     reset()
@@ -127,7 +127,12 @@ def edits(root):
         for name in ("SmallA", "SmallB", "SmallC", "LaterA"):
             assert any(f"{name}.class:" in w["message"] for w in actual[1]) == (name in text), name
         if text == empty:
-            assert not any("metadata" in w["message"].lower() for w in actual[1])
+            # The stdlib still reports the metadata mismatch. No project class
+            # or project-only hint may survive in the output or the dex record.
+            assert any("kotlin-stdlib-" in w["message"] and "kotlin/ArrayIntrinsicsKt.class:" in w["message"] for w in actual[1])
+            assert not any(f"{tag}/" in w["message"] and ".class:" in w["message"] for w in actual[1])
+            state, = (root / ".tandoor").glob("*/state.json")
+            assert not json.loads(state.read_text())["steps"][f":{tag} dex"].get("dex_warnings")
         same(build("skip"), actual)
         results.append((text, actual))
     reset()
