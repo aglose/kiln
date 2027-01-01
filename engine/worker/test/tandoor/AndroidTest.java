@@ -67,6 +67,16 @@ public final class AndroidTest {
                 "const val TEXT = \"a\" + OTHER + \"b\"", "const val TEXT = OTHER",
                 "/** /* nested */ enum class A { B }", "@Marker enum class A { B }"))
             check("unknown references", !Names.literalOnly(pkg + body));
+        String constants = "object Values {\n    // Values\n    const val A = \"a\"\n\n    const val B = \"https://example.org/\"\n}";
+        check("literal object", Names.literalOnly(pkg + constants));
+        check("internal and CRLF", Names.literalOnly(pkg + "internal " + constants.replace("\n", "\r\n")));
+        for (String extra : List.of("const val C = OTHER", "const val C = \"$OTHER\"", "const val C = \"x\" + OTHER + \"y\"",
+                "const val C: String = \"x\"", "@Marker const val C = \"x\"", "val c = other()", "init { other() }",
+                "// comment\rval c = other()", "// comment\u2028val c = other()", "/* comment */ val c = other()"))
+            check("unproven member", !Names.literalOnly(pkg + constants.replace("// Values", extra)));
+        check("supertype", !Names.literalOnly(pkg + constants.replace("Values {", "Values : Base {")));
+        check("imports", !Names.literalOnly(pkg + "import other.Values\n" + constants));
+        check("second declaration", !Names.literalOnly(pkg + constants + "\nobject Other {\n}"));
         Path file = work.resolve("Literal.kt"), saved = work.resolve("lookups");
         Files.writeString(file, pkg + "enum class A { B }");
         var names = new Names();
@@ -79,6 +89,21 @@ public final class AndroidTest {
         Files.writeString(file, pkg + "fun f() = external()");
         names.save(saved, true, sources);
         check("recheck on merge", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
+        Files.writeString(file, pkg + constants);
+        names.of.clear();
+        names.save(saved, false, sources);
+        check("silent tracker with object", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
+        names.of.put("Tracked.kt", Set.of(1L));
+        names.of.put(file.toString(), Set.of(2L));
+        names.save(saved, false, sources);
+        check("keep reported reads", Arrays.equals(Names.load(saved).get(file.toString()), new long[] {2L}));
+        names.of.remove(file.toString());
+        names.save(saved, false, sources);
+        long[] row = Names.load(saved).get(file.toString());
+        check("proved empty object", row != Names.UNKNOWN && row.length == 0);
+        Files.writeString(file, pkg + constants.replace("\"a\"", "EXTERNAL"));
+        names.save(saved, true, sources);
+        check("object now reads a dependency", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
         Files.delete(file);
         names.save(saved, true, sources);
         check("missing source", Names.load(saved).get(file.toString()) == Names.UNKNOWN);

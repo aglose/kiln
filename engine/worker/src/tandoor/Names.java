@@ -324,7 +324,7 @@ final class Names implements CompilerLookupTracker {
     }
 
     // Some compilers emit no lookups for a file that only declares enum
-    // entries or a literal String. Recognize only a closed grammar. Reject
+    // entries or literal strings. Recognize only a closed grammar. Reject
     // imports, interpolation, type references, annotations and nested comments.
     static boolean literalOnly(String source) {
         if (source.length() > 65536 || source.indexOf('$') >= 0) return false;
@@ -346,6 +346,21 @@ final class Names implements CompilerLookupTracker {
                 if (!entries[i].trim().matches("[A-Za-z_][A-Za-z0-9_]*")) return false;
             }
             return true;
+        }
+        if (body.startsWith("object ") && body.endsWith("}")) {
+            // A singleton of string constants has no external reads. Require
+            // one declaration per line. A comment cannot hide a line break.
+            String[] lines = body.split("\n");
+            if (!lines[0].trim().matches("object [A-Za-z_][A-Za-z0-9_]*[ \\t]*\\{")
+                    || !lines[lines.length - 1].trim().equals("}")) return false;
+            boolean found = false;
+            for (int i = 1; i < lines.length - 1; i++) {
+                String line = lines[i].trim();
+                if (line.isEmpty() || line.matches("//[ -~\\t]*")) continue;
+                if (!line.matches("const val [A-Za-z_][A-Za-z0-9_]*[ \\t]*=[ \\t]*\"[^\"\\\\\\r\\n]*\"")) return false;
+                found = true;
+            }
+            return found;
         }
         int equal = body.indexOf('=');
         if (equal < 0 || !body.substring(0, equal).trim().matches("const val [A-Za-z_][A-Za-z0-9_]*")) return false;
