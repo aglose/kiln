@@ -88,7 +88,8 @@ fn stamp(lock: &Lock, path: &str) -> String {
 pub fn record(lock: &mut Lock, model: &Value) {
     for x in applications(model).filter(|x| external(x)) {
         let path = x["path"].as_str().unwrap();
-        lock.lists.insert(format!("{PREFIX}{path}"), vec![stamp(lock, path)]);
+        let value = stamp(lock, path);
+        lock.lists.insert(format!("{PREFIX}{path}"), vec![value]);
     }
 }
 

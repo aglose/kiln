@@ -63,6 +63,11 @@ runner. These results are for engine
 on GitHub's `ubuntu-24.04` runners with four processors and 16 GB. Every pair of a finished job is listed.
 Compare seconds only within a runner: the same build took up to 1.8 times as long on another one.
 
+New reports use a target of 25% of each paired Gradle time. They show the median target and the median
+of the paired gaps in seconds, plus the number of pairs at or below target on each runner. The workflow
+lists missing results separately. Check [workload differences](#what-is-not-equal) and the output checks
+before treating any timing as a like-for-like result. The historical tables below retain their original metrics.
+
 ### Downloads present, nothing else
 
 No outputs, no build cache and nothing derived from libraries: Gradle keeps its distribution, `modules-2`, JDKs and
@@ -180,10 +185,12 @@ The tuning ran in [1](https://github.com/aglose/tandoor/actions/runs/52857965131
   Gradle does by default, and keeps preview tools out of the release. HomeSafe turns that lint check off.
 
 The checks of outputs passed for every pair: classes, resources, manifests, R8's inventory and lint findings of
-HomeSafe. Two clean Tandoor builds always had the same contents. In KotlinConf two differences remain. Lint reports three
-findings with each tool, but one `UnusedResources` and one `UnusedAttribute` at other places, and
-`NotShrinkingResources` only with Gradle, while Tandoor has a second `UnusedResources`. In the optimized APK 181 entries
-besides the manifest and resource table, which agree, have other bytes, such as the baseline profile.
+HomeSafe. Two clean Tandoor builds always had the same contents. In KotlinConf each tool reported three lint findings.
+Only Gradle reported `NotShrinkingResources`, while Tandoor reported a second `UnusedResources`. The race also reported
+different locations for one `UnusedResources` and one `UnusedAttribute`. Those location differences need a fresh comparison.
+The harness added `app/androidApp` twice to SDK lint's checkout-relative paths. It now resolves them from the checkout
+and compares the message and all locations, including columns. In the optimized APK 181 entries besides the manifest
+and resource table, which agree, have other bytes, such as the baseline profile.
 
 ### Where Tandoor's time goes
 

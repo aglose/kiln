@@ -363,12 +363,20 @@ def lint_findings(app, tool, report):
         if tool == "tandoor" and len(files) != 17:
             raise Failed("expected 17 lint reports")
         return findings(APP, files)
+    # AGP writes module-relative paths. SDK lint's project descriptor names
+    # the checkout as its root, so relative paths already include app/androidApp.
+    base = module if tool == "gradle" else APP
     found = Counter()
     for file in files:
-        for issue in ElementTree.parse(file).getroot().iter("issue"):
-            location = issue.find("location")
-            place = ("",) if location is None else ((module / location.get("file")).resolve().relative_to(APP).as_posix(), location.get("line"))
-            found[issue.get("id"), issue.get("severity"), *place] += 1
+        xml = ElementTree.parse(file).getroot()
+        if xml.tag != "issues" or xml.get("type") == "baseline":
+            raise Failed("expected lint results")
+        for issue in xml.findall("issue"):
+            locations = []
+            for location in issue.findall("location"):
+                path = (base / location.attrib["file"]).resolve().relative_to(APP.resolve())
+                locations.append(tuple(sorted(dict(location.attrib, file=path.as_posix()).items())))
+            found[issue.attrib["id"], issue.attrib["severity"], issue.attrib["message"], tuple(locations)] += 1
     return found
 
 
@@ -833,7 +841,10 @@ def paired(samples):
     """The change of each pair: Tandoor against the Gradle build next to it."""
     pairs = defaultdict(dict)
     for row in samples:
-        pairs[row["runner"], row["pair"]][row["tool"]] = row
+        pair = pairs[row["runner"], row["pair"]]
+        if row["tool"] not in TOOLS or row["tool"] in pair:
+            raise Failed(f"unexpected or duplicate tool on runner {row['runner']}, pair {row['pair']}")
+        pair[row["tool"]] = row
     return {key: pair for key, pair in sorted(pairs.items()) if len(pair) == 2}
 
 
@@ -858,20 +869,58 @@ KIND_TITLES = {"offline": "Downloads present, nothing else: pure build speed",
                "none": "A fresh CI job without a cache", "usual": "A fresh CI job with a cache of downloads and converted libraries"}
 
 
+def missing(metrics, planned, caches):
+    """Keep a failed runner visible even if it uploaded no artifact."""
+    found = {(m["app"], m["case"], m["kind"], m["runner"]): m["samples"] for m in metrics}
+    lines = []
+    for job in planned:
+        key = tuple(job[k] for k in ("app", "case", "kind", "runner"))
+        app, case, kind, runner = key
+        rows = found.get(key, [])
+        if not rows:
+            lines.append(f"- {app} {case}, {kind}, runner {runner} has no results.")
+        elif kind in PAIRS:
+            for cache in (caches if kind == "job" else ["offline"]):
+                seen = {(r["pair"], r["tool"]) for r in rows if r.get("cache", "offline") == cache}
+                for i in range(1, PAIRS[kind] + 1):
+                    absent = [tool for tool in TOOLS if (i, tool) not in seen]
+                    if absent:
+                        lines.append(f"- {app} {case}, {cache}, runner {runner}, pair {i} lacks {' and '.join(absent)}.")
+    return ["### Missing results", "", *lines, ""] if lines else []
+
+
 def summary(metrics):
     lines = []
+    differences = {(m["app"], m["case"], m["kind"]) for m in metrics if m.get("differences")}
     groups = group(m for m in metrics if m["kind"] in ("offline", "job"))
+    if groups:
+        lines += ["The time target is 25% of Gradle in the same pair. The gap is the median of Tandoor seconds minus that target. "
+                  "Positive gaps are seconds still to save. Counts by runner measure time only.", ""]
     for kind, title in KIND_TITLES.items():
         rows = [(key, paired(samples)) for key, samples in sorted(groups.items()) if key[2] == kind]
         if not rows:
             continue
-        lines += [f"### {title}", "", "|App|Case|Pairs|Gradle s|Tandoor s|Median change|Changes|Gradle memory|Tandoor memory|", "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+        lines += [f"### {title}", "", "|App|Case|Pairs|Gradle s|Tandoor s|Median change|Changes|Gradle memory|Tandoor memory|Target s|Gap s|At target by runner|Caveats|",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"]
         for (app, case, _), pairs in rows:
+            if not pairs:
+                lines.append(f"|{app}|{case}|0|No complete pairs|")
+                continue
             g, t = ([p[tool]["seconds"] for p in pairs.values()] for tool in TOOLS)
+            gaps = {key: p["tandoor"]["seconds"] - p["gradle"]["seconds"] / 4 for key, p in pairs.items()}
+            runners = defaultdict(list)
+            for (runner, _), gap in gaps.items():
+                runners[runner].append(gap <= 0)
+            counts = ", ".join(f"R{i} {sum(hits)}/{len(hits)}" for i, hits in runners.items())
+            notes = []
+            if app == HOMESAFE and case != "stability":
+                notes.append("Gradle alone runs stability analysis")
+            if (app, case, "offline" if kind == "offline" else "job") in differences:
+                notes.append("output differences reported")
             changes = [change(p) for p in pairs.values()]
             memory = [max(p[tool]["used_mib"] for p in pairs.values()) for tool in TOOLS]
             lines.append(f"|{app}|{case}|{len(pairs)}|{median(g):.1f} ({spread(g)})|{median(t):.1f} ({spread(t)})|{median(changes):+.1f}%"
-                         f"|{min(changes):+.1f} to {max(changes):+.1f}%|{memory[0]}|{memory[1]}|")
+                         f"|{min(changes):+.1f} to {max(changes):+.1f}%|{memory[0]}|{memory[1]}|{median(g) / 4:.2f}|{median(gaps.values()):+.2f}|{counts}|{', '.join(notes)}|")
         lines.append("")
     return lines
 
@@ -924,7 +973,12 @@ def tuning(metrics):
 
 def report(folder):
     metrics = sorted((json.loads(p.read_text()) for p in Path(folder).rglob("metrics.json")), key=lambda m: (m["app"], m["case"], m["kind"], m["runner"]))
-    head = [f"Engine {', '.join(sorted({m['engine'] for m in metrics}))}. Runners: {', '.join(sorted({m['cpu'] for m in metrics}))}.", ""]
+    planned = json.loads(os.getenv("PLANNED_RACES", "[]")) + json.loads(os.getenv("PLANNED_JOBS", "[]"))
+    head = missing(metrics, planned or metrics, ["usual"] if os.getenv("JOB_CACHES") == "usual" else CACHES)
+    if metrics:
+        head += [f"Engine {', '.join(sorted({m['engine'] for m in metrics}))}. Runners: {', '.join(sorted({m['cpu'] for m in metrics}))}.", ""]
+    elif not planned:
+        raise Failed("no race results")
     print("\n".join(head + tuning(metrics) + summary(metrics) + profiles(metrics) + details(metrics)))
 
 
