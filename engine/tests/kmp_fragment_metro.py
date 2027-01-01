@@ -30,9 +30,15 @@ def check(root):
   compileSdk 36
   minSdk 28
   targetSdk 36
+  metro { version "1.6.1" }
   dependencies { implementation [:projects.shared] }
+  testDependencies { unit { implementation ["junit:junit:4.13.2"] } }
 }""")
     write(root, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    main = write(root, "app/src/main/kotlin/Main.kt", 'package sample.app\nfun main(): String = "first"\n')
+    write(root, "app/src/test/kotlin/MainTest.kt", f'''package sample.app
+class MainTest {{ @org.junit.Test fun run() {{ check(main() != "{os.urandom(8).hex()}") }} }}
+''')
     # A restored action has no IC graph. Force a fresh initial compilation.
     write(common, "Witness.kt", f'package example\nfun number(): Int = 42 // {os.urandom(8).hex()}\n')
     write(common, "Another.kt", 'package example\nfun flag(): Boolean = true\n')
@@ -91,6 +97,20 @@ fun read(input: String): String = format(input)
     compare(False)
     edited.write_text(edited.read_text() + '\n@dev.zacsweers.metro.Inject class Extra\n')
     compare(False)
+
+    # An edit without Metro, one with it and the app's host tests all use
+    # the same warm compiler. Loading either again runs its code cold.
+    os.environ.update(TANDOOR_OUT=str(warm), TANDOOR_CACHE="on")
+    main.write_text(main.read_text().replace("first", os.urandom(8).hex()))
+    leaf.write_text(leaf.read_text() + f'fun another() = "{os.urandom(8).hex()}"\n')
+    report = tandoor(root, "build", ":app", "--locked", "--offline")
+    assert {":app kotlin", ":leaf kotlin"} <= {s["step"] for s in report["steps"]}, report["steps"]
+    assert tandoor(root, "test", ":app", "--locked", "--offline")["passed"] == 1
+    jcmd = Path(os.environ["JAVA_HOME"]) / "bin/jcmd"
+    pid = (warm / "debug/worker.pid").read_text().strip()
+    classes = subprocess.check_output([jcmd, pid, "VM.classloaders", "show-classes", "verbose"], text=True).split()
+    for name in ("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "dev.zacsweers.metro.compiler.MetroCompilerPluginRegistrar"):
+        assert classes.count(name) == 1, (name, classes.count(name))
 
 
 if __name__ == "__main__":
