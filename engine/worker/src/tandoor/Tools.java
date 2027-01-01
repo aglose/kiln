@@ -98,4 +98,27 @@ public final class Tools {
     }
     public interface Fn<A, B> { B of(A a) throws Exception; }
     public interface Sink<B> { void take(B b) throws Exception; }
+
+    /** Two results across all D8 loaders in this worker, at most 24 MiB each.
+     * The tool class identifies its loader. The engine fingerprints the locked inputs. */
+    public static final class DexMerge {
+        public record Key(Class<?> tool, String settings, int minSdk, String digest) { }
+        private static final Map<Key, Map<String, byte[]>> recent = Collections.synchronizedMap(
+            new LinkedHashMap<>(4, .75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<Key, Map<String, byte[]>> e) { return size() > 2; }
+            });
+        private Map<String, byte[]> files = new TreeMap<>();
+        private int remaining = 24 << 20;
+        public synchronized void discard() { files = null; }
+        public synchronized Map<String, byte[]> lookup(Key key) { return files == null ? null : recent.get(key); }
+        // The D8 consumer gives us its own byte copies, never views of D8's buffers.
+        public synchronized void remember(String name, byte[] bytes) {
+            if (files == null) return;
+            if (bytes.length > remaining || files.put(name, bytes) != null) { discard(); return; }
+            remaining -= bytes.length;
+        }
+        public synchronized void save(Key key, Set<String> names) {
+            if (files != null && !files.isEmpty() && files.keySet().equals(names)) recent.put(key, Map.copyOf(files));
+        }
+    }
 }
