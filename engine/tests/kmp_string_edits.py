@@ -66,6 +66,40 @@ fun label(): String = Label().text()
         os.environ.pop("TANDOOR_OUT")
 
 
+def initializer_edits(root):
+    common = root / "peer/src/commonMain/kotlin"
+    write(common, "Label.kt", 'package sample\nfun label() = title\n')
+    prop = common / "Title.kt"
+
+    def build(value, *, fast=False, undo=False):
+        prop.write_text(f'package sample\nval title: Regex = Regex("{value}")\n')
+        report = tandoor(root, "build", ":peer", "--target", "jvm", "--locked", "--offline")
+        step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
+        assert ("KMP string edit" in step["why"]) == fast, step
+        assert (step["why"] == "restored previous Kotlin outputs") == undo, step
+        with ZipFile(report["jar"]) as jar:
+            assert value.encode() in jar.read("sample/TitleKt.class")
+        return Path(report["jar"]).read_bytes()
+
+    original = build("original")
+    build("warmup")
+    assert build("original", undo=True) == original
+    first = build("first", fast=True)
+    assert build("original", undo=True) == original
+    second = build("second", fast=True)
+    assert build("first", undo=True) == first
+    for value, expected in [("first", first), ("second", second)]:
+        state, = (root / ".tandoor").glob("*/state.json")
+        shutil.rmtree(state.parent)
+        assert build(value) == expected
+
+    # Even an unrelated platform file rules out the common-only path.
+    write(root, "peer/src/jvmMain/kotlin/Platform.kt", "package sample\nclass Platform\n")
+    build("mixed")
+    build("mixed-next")
+    build("mixed-last")
+
+
 def check(root):
     banner = fixture(root, 3)
     write(root, "peer/tandoor.xdl", '''kmpLibrary {
@@ -193,6 +227,7 @@ def check(root):
         with ZipFile(report["jar"]) as jar:
             assert value.encode() in jar.read("sample/UseKt.class")
     without_metro(root)
+    initializer_edits(root)
     print("Shared JVM string edits, clean parity, recovery and full-compile fallbacks passed.")
 
 

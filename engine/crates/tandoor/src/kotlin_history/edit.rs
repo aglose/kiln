@@ -1,4 +1,4 @@
-//! An isolated Kotlin compile for edits to string literals in function bodies.
+//! An isolated Kotlin compile for edits to string literals in function bodies or simple initializers.
 //! The previous whole-target build is the authority for resolution. The
 //! isolated compiler may see extra platform declarations on its class path,
 //! so never accept a changed reference, instruction or declaration from it.
@@ -102,10 +102,18 @@ impl Source {
     }
 }
 
+// Require the complete ordered source list to be the common fragment.
+// A platform source could expose declarations unavailable to common code.
+fn common_only_jvm(q: &Msg) -> bool {
+    q.list("arg").any(|a| a == "-jdk-home")
+        && q.list("arg").filter_map(|a| a.strip_prefix("-Xcommon-sources="))
+            .any(|paths| paths.split(',').eq(q.list("source")))
+}
+
 impl History {
     /// Materialize the trusted class path and the original name lookups.
     /// A previous isolated result can be undone, but never seeds a new edit.
-    fn prepare(&mut self, at: &Path, next: &Source) -> Res<Option<(String, String, String)>> {
+    fn prepare(&mut self, at: &Path, next: &Source, q: &Msg) -> Res<Option<(String, String, String)>> {
         let Some((index, change)) = self
             .recent
             .iter()
@@ -116,7 +124,11 @@ impl History {
                 if source.context != next.context || source.path != next.path {
                     return None;
                 }
-                Some((i, shape::string_edit(&source.text, &next.text)?))
+                let change = shape::string_edit(&source.text, &next.text).or_else(|| {
+                    if !common_only_jvm(q) { return None; }
+                    shape::initializer_edit(&source.text, &next.text)
+                })?;
+                Some((i, change))
             })
         else {
             return Ok(None);
@@ -140,7 +152,7 @@ impl Engine {
         source: &Source,
         record: Option<&[String]>,
     ) -> Res<Option<Msg>> {
-        let from_memory = self.kotlin_history.lock().unwrap().prepare(at, source)?;
+        let from_memory = self.kotlin_history.lock().unwrap().prepare(at, source, q)?;
         let (session, before, after) = match from_memory {
             Some(edit) => edit,
             None => {
