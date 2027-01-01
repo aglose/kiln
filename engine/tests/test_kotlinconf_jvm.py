@@ -102,6 +102,21 @@ class ModulesFixture(unittest.TestCase):
         self.assertEqual(users, {m.name for m in self.project.modules if "core0" in m.deps} | {"core0"})
 
 
+class RecordedRaces(unittest.TestCase):
+    def test_every_job_and_round_is_there_with_equal_classes_and_true_medians(self):
+        for kind, jobs in (("core", set(JOBS) - {"body-low"}), ("modules", set(JOBS))):
+            path = Path(__file__).resolve().parents[1] / f"benchmarks/kotlinconf/jvm-fourway-{kind}.json"
+            report, seen = json.loads(path.read_text()), {}
+            rounds = range(1, report["rounds"] + 1)
+            self.assertEqual({(r["tool"], r["job"], r["round"]) for r in report["samples"]},
+                             {(t, j, i) for t in TOOLS for j in jobs for i in rounds})
+            self.assertEqual(len(report["samples"]), len(TOOLS) * len(jobs) * report["rounds"])
+            for row in report["samples"]:
+                self.assertEqual(seen.setdefault((row["job"], row["round"]), row["sha256"]), row["sha256"])
+            self.assertEqual(table(report["samples"]), report["median_seconds"])
+            self.assertEqual(losses(report["median_seconds"]), report["losses"])
+
+
 class FourWayReport(unittest.TestCase):
     """The first race of December 2026 with its three jobs and the rules of that time."""
     @classmethod

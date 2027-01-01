@@ -220,8 +220,9 @@ class Race:
         try:
             for name in self.names:
                 tools[name] = tandoor if name == "tandoor" else self.create(name, self.work / name)
-            commands = {name: [str(c).replace(str(t.root), "$PROJECT").replace(str(Path.home()), "~")
-                               for c in t.command("")] for name, t in tools.items()}
+            # Without the folders of this machine, for a report that others may read.
+            commands = {name: [Path(t.command("")[0]).name] + [str(c).replace(str(t.root), "$PROJECT") for c in t.command("")[1:]]
+                        for name, t in tools.items()}
             baseline = None
             for name, tool in tools.items():
                 print(f"Warming {name}", flush=True)

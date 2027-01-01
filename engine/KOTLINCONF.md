@@ -95,17 +95,142 @@ builds need separate measurements.
 
 ## JVM library comparison across four build systems
 
-The [four-way runner](tests/kotlinconf_jvm.py) uses the four real Kotlin
-sources in `:core` from the same pinned KotlinConf commit. It builds only
-the JVM library. See the [Android comparison](#compare-the-application-with-gradle)
-for the separate full APK results with Tandoor and Gradle.
+The [four-way runner](tests/kotlinconf_jvm.py) races Tandoor, Gradle,
+Bazel and Buck2 on two JVM projects:
 
-On 26 December 2026 the four tools produced **identical bytes for all 78
-class files** on the baseline and after every build, including generated
-serializers. The [96 measurements](benchmarks/kotlinconf/jvm-fourway.json)
-include commands, versions, the ordered input digests and one-minute load
-at each invocation. The table gives median wall time in milliseconds
-across eight rounds on the same M4 Pro with JBR 21.0.6.
+- `core` is KotlinConf's `:core` library from the same pinned commit, with
+  one small function and one module that uses it. Gradle and Tandoor build
+  it as the multiplatform library that it is.
+- `modules` is [generated](tests/kotlinconf_fourway/fixture.py): 30 modules
+  in five layers with 360 Kotlin files, coroutines and serialization. The
+  same bytes come out every time.
+
+On 1 January 2027 each tool ran eight rounds on an M4 Pro with four
+threads. The tables give the median wall time in milliseconds, with the
+fastest in bold. The last column is Tandoor's own range. **Tandoor was the
+fastest in 12 of 13 jobs on `modules` and in 7 of 12 on `core`.**
+
+`modules` ([416 measurements](benchmarks/kotlinconf/jvm-fourway-modules.json)):
+
+| Job | Tandoor | Gradle | Bazel | Buck2 | Tandoor's range |
+|---|---:|---:|---:|---:|---:|
+| Clean, cold | **8,560** | 14,754 | 13,608 | 20,969 | 8,259–12,973 |
+| Clean, warm | **6,178** | 9,050 | 8,340 | 15,095 | 5,812–8,330 |
+| Restart | **69** | 2,733 | 3,172 | 2,920 | 54–76 |
+| Cold edit | **1,926** | 4,877 | 5,362 | 5,562 | 1,831–2,042 |
+| Unchanged | **30** | 460 | 109 | 47 | 20–165 |
+| Body edit | **108** | 525 | 369 | 221 | 91–200 |
+| Undo | **115** | 570 | 372 | 226 | 82–133 |
+| Low body edit | **133** | 641 | 444 | 312 | 107–175 |
+| Signature | **189** | 646 | 390 | 270 | 162–251 |
+| Low signature | **1,805** | 2,256 | 3,076 | 4,897 | 1,548–1,893 |
+| New file | **83** | 558 | 399 | 256 | 67–108 |
+| Branch return | **264** | 877 | 1,088 | 561 | 227–408 |
+| Test | 690 | 988 | **628** | 1,053 | 675–717 |
+
+`core` ([384 measurements](benchmarks/kotlinconf/jvm-fourway-core.json)):
+
+| Job | Tandoor | Gradle | Bazel | Buck2 | Tandoor's range |
+|---|---:|---:|---:|---:|---:|
+| Clean, cold | **3,412** | 12,733 | 9,449 | 14,895 | 2,882–5,738 |
+| Clean, warm | **1,032** | 2,866 | 2,734 | 5,734 | 914–2,145 |
+| Restart | **35** | 3,323 | 3,812 | 756 | 32–59 |
+| Cold edit | **3,258** | 7,223 | 5,781 | 4,821 | 2,759–3,938 |
+| Unchanged | **18** | 437 | 90 | 27 | 9–25 |
+| Body edit | **159** | 837 | 455 | 223 | 137–172 |
+| Undo | **39** | 839 | 444 | 228 | 24–52 |
+| Signature | 558 | 879 | 435 | **202** | 519–594 |
+| Low signature | 719 | 961 | **525** | 562 | 680–807 |
+| New file | 415 | 834 | 431 | **192** | 370–570 |
+| Branch return | 442 | 864 | 445 | **205** | 343–501 |
+| Test | 3,658 | 1,189 | **808** | 1,019 | 3,538–3,747 |
+
+Other work was running on this Mac. The one-minute load ranged from 3 to
+23 in the first race and from 5 to 32 in the second. The clean builds have
+the widest ranges. An earlier run of the jobs on `core` with a server had
+the same five losses.
+
+**The jobs.** "Clean" builds a fresh folder with a server that has just
+started (cold) or has already built an unrelated module (warm). "Restart"
+stops the server and builds without a change. The cost of starting a
+server is its time less that of "unchanged". "Cold edit" changes a
+function body after a stop. "Signature" changes a function that only its
+own module calls in `modules`, and builds the library alone in `core`.
+"Low signature" changes a function with callers in other modules, which
+have to be compiled again: 23 of them in `modules`, one in `core`. "Branch
+return" comes back from a branch that changed files and a signature, after
+building that branch. "Test" runs one JUnit test after an edit to the code
+that it checks.
+
+**Where Tandoor loses.**
+
+- *Test, both projects.* The process of the tests ends about 0.4 s late.
+  A daemon thread waits for Tandoor in a read of standard input, and Java
+  waits for such a thread when it exits. An empty program took 29 ms, and
+  496 ms with one thread in such a read.
+- *Test, `core`.* `tandoor build` uses the variant `main` for a library,
+  and `tandoor test` uses `debug` as soon as the project has an Android
+  target. The server keeps one variant, so each change between the two
+  ends the compiler's JVM and compiles `:core` in a new one, for 2.8 s. A
+  second test in a row takes 0.7 s.
+- *Signature, low signature, new file and branch return, `core`.* Tandoor
+  compiles a multiplatform module as a whole unless only the value of a
+  string changed. In the ordinary modules of the other project the same
+  jobs are incremental, and Tandoor leads.
+
+**Equal work.** After every build the runner looks for the new text in the
+class files and compares the classes of all tools: 3,500 in `modules` and
+79 in `core`, byte for byte, in every job and round. Five value classes in
+`core` are compared only between Gradle and Tandoor and between Bazel and
+Buck2. Their code is the same, but Kotlin writes other metadata for
+multiplatform sources, which the rules of Bazel and Buck2 cannot declare.
+ZIP timestamps, manifests and module metadata outside of class files are
+not compared.
+
+**Configuration.** All tools use Kotlin 2.5.0, JDK 21 and the same
+libraries. Bazel and Buck2 get the [JARs of Tandoor's
+lock](tests/kotlinconf_fourway/inputs.py). Downloads happen before the
+race. Shared caches are off and local outputs stay.
+
+| Tool | Setup |
+|---|---|
+| [Gradle 9.9.1](tests/kotlinconf_fourway/native.py) | Configuration cache, parallel, daemon. `--no-watch-fs`, because with file watching Gradle called changed files up to date on this Mac. Without it "unchanged" was no slower. |
+| [Bazel 9.4.0](tests/kotlinconf_fourway/bazel.py) | The official `rules_kotlin` 2.5.0 with its persistent worker, ABI JARs, reduced class paths and pruned dependencies. No sandbox. |
+| [Buck2 2026-12-25](tests/kotlinconf_fourway/buck.py) | The Kotlin rules of its bundled prelude with its persistent worker and incremental compilation. Workers live across commands, and the state of materialized files, dependency files and incremental actions is kept on disk. |
+
+The prelude has no checksums for Kotlin 2.5.0, so the runner adds that one
+row. On Apple silicon it also adds a second local platform, which lets the
+prelude run its x86-64 `protoc`. Buck2 compiles its Kotlin worker in every
+new project, which takes minutes. Its clean builds therefore start from a
+copy of a project that has one. Two of its settings,
+`sqlite_dep_file_state` and `sqlite_incremental_state`, are in the program
+but not in its documentation. Without them it compiled everything again
+after a restart.
+
+Bazel and Buck2 are asked for every module that the application needs.
+Asked only for the application, they skip the classes of the lower modules
+and build just their interfaces, while Gradle and Tandoor always make
+both. NARROW
+
+**How to reproduce.** Install Bazelisk and Buck2, set `JAVA_HOME` to JDK 21
+and, for Gradle's build of `:core`, `ANDROID_HOME`.
+
+```sh
+python3 -u engine/tests/kotlinconf_jvm.py /tmp/kotlinconf-app --fixture modules \
+  --tandoor engine/target/release/tandoor --rounds 8 --out /tmp/jvm-modules.json
+```
+
+The [workflow](../.github/workflows/engine-jvm-fourway.yml) runs both
+projects on Linux x86-64 when started by hand. It has not run yet, so
+there are no Linux results. It uses Buck2 2027-01-01, because the release
+of 2026-12-25 can no longer be downloaded.
+
+### The first race
+
+On 26 December 2026 an earlier version of the runner measured three jobs
+on `:core` with two threads and small custom rules for Bazel and Buck2.
+All 78 class files were equal. The medians of [eight rounds](benchmarks/kotlinconf/jvm-fourway.json) in
+milliseconds:
 
 | Tool | Unchanged | Time zone edit | Undo | Edit range |
 |---|---:|---:|---:|---:|
@@ -113,44 +238,6 @@ across eight rounds on the same M4 Pro with JBR 21.0.6.
 | Bazel 9.4.0 | 83 | 537 | 481 | 446–667 |
 | Buck2 2026-12-25 | 126 | 638 | 543 | 519–734 |
 | Gradle 9.9.1 | 601 | 777 | 743 | 692–910 |
-
-The tools rotated through all four starting positions twice. Each round
-used a new time zone. Tandoor had the lowest median in each column of timings.
-The edit ranges overlap and one-minute machine load ranged from 7.14 to
-8.44 on 12 cores. The Android app below has a different result for Kotlin
-edits. Neither comparison measures a cold build or memory usage.
-
-**How to reproduce.** Use the Apple silicon environment above. First run
-the core library comparison to populate the dependency caches. Install
-Bazelisk and Buck2 on PATH or set `BAZEL` and `BUCK2` to their executable
-paths. The [Buck2 setup](tests/kotlinconf_fourway/buck.py) lists the
-one-time download commands if the gRPC transport is missing from the
-Gradle cache. The adapter verifies each transport JAR against its
-[checksum list](tests/kotlinconf_fourway/buck/transport.sha256).
-
-```sh
-python3 -u engine/tests/kotlinconf_jvm.py /tmp/kotlinconf-app \
-  --tandoor engine/target/release/tandoor --rounds 8 --out /tmp/kotlinconf-jvm.json
-```
-
-Each tool gets its own temporary project. Gradle runs the original KMP
-build with configuration reuse. Tandoor uses the core XDL with Gradle's
-module name. Both run offline with shared build caches disabled. Each
-[custom Bazel](tests/kotlinconf_fourway/bazel.bzl) and
-[Buck2 rule](tests/kotlinconf_fourway/buck/rules.bzl) invokes a persistent
-Kotlin 2.5.0 compiler worker with the serialization plugin. Both consume
-the [same verified JARs](tests/kotlinconf_fourway/inputs.py) from Tandoor's
-lock. These minimal rules cover one JVM target. They omit Android
-packaging, full KMP configuration and dependency resolution. Bazel may
-fetch its distribution and module metadata during setup.
-
-The clock covers the complete client command, including Buck2 exporting
-the JAR. Tool bootstrap, compilation of the worker adapters, edits and
-artifact checks happen outside the timer. All tools keep their local
-outputs and warm daemons. Undo can reuse prior work. The runner checks
-public signatures at baseline and compares the digest of the sorted class
-names and class bytes after each command. ZIP timestamps, manifests and
-Kotlin module metadata outside class files are excluded.
 
 ## Build the application with Tandoor
 
