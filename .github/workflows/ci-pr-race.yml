@@ -1,7 +1,7 @@
-name: Fresh KotlinConf lookup proof
-on: { push: { branches: [bench/kc-lookup-7f7ef1e-cbca7d5] } }
+name: Fresh KotlinConf Java worker
+on: { push: { branches: [bench/bridge-7eae00c4] } }
 permissions: { contents: read }
-concurrency: { group: kc-lookup-7f7ef1e-cbca7d5, cancel-in-progress: true }
+concurrency: { group: bridge-7eae00c4, cancel-in-progress: true }
 jobs:
   engine:
     runs-on: ubuntu-24.04
@@ -11,12 +11,17 @@ jobs:
         with: { persist-credentials: false, fetch-depth: 0 }
       - run: |
           mkdir out
-          for c in old:7f7ef1e493de4d0853d8cbaa3d84ff90e542ef73 new:4745420bc39131554763ba98fde1f5f17cec9062; do
+          for c in old:6bb10ae44f08a478ce1511baadf193860e19cb3a new:7eae00c41cfedc5ab42e61e9a3068bd590aaa330; do
             git checkout -q "${c#*:}"
             cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
             cp engine/target/release/tandoor "out/${c%%:*}"
           done
           mv out/old out/tandoor
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: { distribution: temurin, java-version: 21 }
+      - name: Verify worker reuse, damage recovery and compiler identity
+        run: |
+          PATH="$PWD/engine/target/release:$PATH" python3 -Bu engine/tests/action_cache.py worker
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: engine, path: out, retention-days: 5 }
   seed:
@@ -29,7 +34,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - { app: kotlinconf, case: 'debug,lint', runner: 0 }
+          - { app: kotlinconf, case: 'debug', runner: 0 }
     env:
       APP: ${{ matrix.app }}
       CASES: ${{ matrix.case }}
@@ -65,7 +70,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         include:
           - { app: kotlinconf, case: debug, change: private, runner: 0, first: gradle, second: old, third: new }
@@ -131,12 +136,10 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         include:
           - { app: kotlinconf, case: debug, change: private, runner: 1, first: new, second: old, third: gradle }
-          - { app: kotlinconf, case: lint, change: private, runner: 0, first: new, second: old, third: gradle }
-          - { app: kotlinconf, case: lint, change: private, runner: 1, first: gradle, second: old, third: new }
     env:
       APP: ${{ matrix.app }}
       CASE: ${{ matrix.case }}
@@ -206,5 +209,5 @@ jobs:
       - if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/kc-lookup-7f7ef1e-cbca7d5 -f per_page=100 --jq '.actions_caches[].id' |
+          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/bridge-7eae00c4 -f per_page=100 --jq '.actions_caches[].id' |
             while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done

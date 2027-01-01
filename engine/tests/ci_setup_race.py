@@ -96,6 +96,10 @@ def pr_seed():
                 race.build(tool, False)
                 print("Seeded", arm, case, round(time.monotonic() - t), "s", flush=True)
                 race.stop_all()
+            if arm == "new":
+                seeds = [p for p in (race.STORE / "actions/ac").glob("*/*") if p.read_bytes().splitlines()[1].startswith(b"worker ")]
+                assert len(seeds) == 1
+                print("Seeded worker", seeds[0].name, flush=True)
             for folder in SAVED if tool == "tandoor" else ():
                 for file in (race.STORE / folder).rglob("*"):
                     to = kept / arm / file.relative_to(race.STORE)
@@ -158,6 +162,12 @@ def pr_finish(tool, pair):
         if case != "lint" and (not dex or any(s["why"] != hit for s in dex)):
             raise race.Failed("missing converted libraries")
     if tool == "tandoor":
+        assert [name for name,hit,_,_ in stats["kotlin_steps"] if not hit] == [":core kotlin"]
+        assert stats["library_dex"] == 212
+        if os.environ["ARM"] == "new":
+            manifests = [p for p in (race.STORE / "actions/ac").glob("*/*") if p.read_bytes().splitlines()[1].startswith(b"worker ")]
+            assert len(manifests) == 1 and manifests[0].stat().st_mtime >= before, "worker cache entry unread"
+            stats["worker_entry"] = manifests[0].name
         verify_engine(output, case)
         if os.environ["ARM"] == "new" and int(pair) == 2:
             shutil.copytree(race.STORE / "files", race.RACE / "downloads", copy_function=os.link)
@@ -183,10 +193,15 @@ def verify_engine(output, case):
     hashes = {"warnings": digest(json.dumps(report.get("warnings", []), sort_keys=True).encode())}
     root = race.APP / ".tandoor/debug"
     for path in sorted(root.rglob("*")):
-        if path.is_file() and (path.suffix == ".class" or path.name in ("abi.jar", "stability-info.json")):
+        if path.is_file() and (path.suffix in (".class", ".dex", ".kotlin_module") or path.name in ("abi.jar", "stability-info.json")):
             hashes[path.relative_to(root).as_posix()] = digest(path.read_bytes())
     if case != "lint":
         hashes["apk"] = digest((race.APP / report["apk"]).read_bytes())
+    worker, = [p for p in (race.STORE / "worker").iterdir() if p.is_dir()]
+    classes = sorted(worker.rglob("*.class"))
+    assert len(classes) >= 10
+    for file in classes:
+        hashes["worker/" + file.relative_to(worker).as_posix()] = digest(file.read_bytes())
     stamp = race.RACE / "engine-fingerprint"
     if stamp.exists():
         prior = json.loads(stamp.read_text())
