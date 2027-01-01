@@ -1026,6 +1026,7 @@ impl Engine {
             false
         });
         let (mut modified, mut removed) = (vec![], vec![]);
+        let mut reader = None;
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
             if modified.is_empty() && removed.is_empty() {
@@ -1055,6 +1056,9 @@ impl Engine {
                     r.gives = o.gives.clone();
                     r.frames = o.frames.clone();
                     self.done(&step, r); return Ok(());
+                }
+                if fragments && m.features.metro.is_some() && ns.package_only {
+                    reader = crate::metro::fragment_reader(&at, &self.p.root.join(&m.dir).join("src/commonMain/kotlin"), &r, ns);
                 }
                 reason = Some(evidence);
             }
@@ -1171,7 +1175,10 @@ impl Engine {
                     // A lookup skip has already checked the current classpath
                     // against every old row. Let Kotlin consume any pending
                     // snapshot diff, but accept only the one requested file.
-                    modified.len() == 1 && o.saw == r.saw && o.compiled.len() == r.compiled.len()
+                    // A changed package member may instead name its only reader.
+                    (modified.len() == 1 && o.saw == r.saw || reader.is_some()
+                        && o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id)))
+                        && o.compiled.len() == r.compiled.len()
                 } else if fragments {
                     o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id))
                         && o.compiled.len() == r.compiled.len()
@@ -1188,6 +1195,8 @@ impl Engine {
             reason = Some(format!("{why}, full compilation for Kotlin Multiplatform"));
             false
         });
+        // The reader has not changed itself, but it has to be compiled again.
+        if old.is_some() { modified.extend(reader); }
         // The action cache brings the classes without Kotlin's own incremental caches.
         let old = old.filter(|o| {
             if metro || at.join("ic").is_dir() { return true; }

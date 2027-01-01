@@ -208,7 +208,12 @@ change must have already passed the lookup check. The compiler
 must report just that file and its fresh lookups. A changed declaration
 must be a package member with no previous readers anywhere in the target,
 including platform plugin reads. Otherwise Tandoor discards the attempt
-and compiles the whole target. The [Metro test](tests/kmp_fragment_metro.py)
+and compiles the whole target. The same path takes a change in a
+dependency when only package members changed and exactly one source, a
+file of the kind above, read any of them. That file is compiled again
+under the same checks. A second reader, a platform reader, an inferred
+return type, a changed class or a simultaneous source edit compiles the
+whole target. The [Metro test](tests/kmp_fragment_metro.py)
 compares classes, lookup records and signed APKs with clean builds.
 
 In this configuration a debug Metro app and the eligible KMP libraries
