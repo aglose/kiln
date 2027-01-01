@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise D8's Kotlin metadata limit and an explicitly selected compatible builder."""
+from difflib import unified_diff
 import hashlib
 import os
 from pathlib import Path
@@ -51,6 +52,102 @@ def check(root):
     shutil.rmtree(root / ".tandoor")
     assert build("9.5.29", "--offline")[0] == updated
     print("D8 metadata version diagnostic, explicit builder change and offline clean parity passed.")
+
+
+def edits(root):
+    """Cached and partial D8 work must report exactly the clean diagnostics."""
+    tag = "metadata" + os.urandom(5).hex()
+    write(root, "tandoor.xdl", 'project { name "edits", tools { kotlin "2.5.0" } }')
+    write(root, f"{tag}/tandoor.xdl", """androidApplication {
+  namespace "example.metadata"
+  applicationId "example.metadata"
+  compileSdk 36
+  minSdk 28
+  targetSdk 36
+}""")
+    write(root, f"{tag}/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    write(root, f"{tag}/src/main/java/Keep.java", f"package {tag}; public class Keep {{}}")
+    # Make enough distinct classes for a local dex seed. Keep one Java
+    # class when the last Kotlin class is removed so D8 still has a graph.
+    stable = f"package {tag}\n" + "".join(f"class Stable{i}\n" for i in range(100))
+    source = write(root, f"{tag}/src/main/kotlin/Types.kt", stable + "class Former")
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
+    os.environ["TANDOOR_CACHE"] = "off"
+
+    def reset():
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
+
+    def build(mode="", offline=True):
+        report = tandoor(root, "build", ":" + tag, "--locked", *(["--offline"] if offline else []))
+        dex = [s["why"] for s in report["steps"] if s["step"] == f":{tag} dex"]
+        if mode == "skip":
+            assert not dex, dex
+        else:
+            assert len(dex) == 1 and mode in dex[0], (mode, dex)
+        assert report["signed"]
+        return hashlib.sha256(Path(report["apk"]).read_bytes()).digest(), report["warnings"]
+
+    def same(actual, expected):
+        assert actual[0] == expected[0], "signed APK differs"
+        def messages(result):
+            return [line for w in result[1] for line in w["message"].splitlines()]
+        assert actual[1] == expected[1], "\n".join(list(unified_diff(
+            messages(expected), messages(actual), lineterm=""))[:40])
+
+    # Prime the same external library dex even when run in isolation. A
+    # first build may also report diagnostics from compiling those jars.
+    cold = build(offline=False)
+    assert any("supports Kotlin metadata through 2.4.0 but found 2.5.0." in w["message"] for w in cold[1])
+    for name in ["Former", *(f"Stable{i}" for i in range(100))]:
+        assert any(f"{tag}/{name}.class:" in w["message"] for w in cold[1]), name
+    reset()
+    os.environ["TANDOOR_CACHE"] = "on"
+    initial = build()
+    assert cold[0] == initial[0], "first cold signed APK differs"
+    assert any("Former.class:" in w["message"] for w in initial[1])
+    same(build("skip"), initial)
+    reset()
+    same(build("restored from the action cache"), initial)
+    same(build("skip"), initial)
+    results = []
+    # Keep.java counts as one input. Cross the inline/worker boundary
+    # from three to four and back by deleting only A. Use distinct states
+    # so neither transition can be served by an exact cache entry.
+    empty = f"package {tag}\n"
+    two = empty + "class SmallA\nclass SmallB\n"
+    three = two + "class SmallC\n"
+    for text in (stable + "class Replacement", stable, two, three,
+                 three.replace("class SmallA\n", ""), empty,
+                 empty + "class LaterA\nclass LaterB\nclass LaterC\n"):
+        source.write_text(text)
+        actual = build()
+        assert not any("Former.class:" in w["message"] for w in actual[1])
+        assert any("Replacement.class:" in w["message"] for w in actual[1]) == ("Replacement" in text)
+        for name in ("SmallA", "SmallB", "SmallC", "LaterA"):
+            assert any(f"{name}.class:" in w["message"] for w in actual[1]) == (name in text), name
+        if text == empty:
+            assert not any("metadata" in w["message"].lower() for w in actual[1])
+        same(build("skip"), actual)
+        results.append((text, actual))
+    reset()
+    source.write_text(stable + "class FromSeed")
+    seeded = build("incremental dex from local seed")
+    same(build("skip"), seeded)
+    results.append((source.read_text(), seeded))
+    reset()
+    same(build("restored from the action cache"), seeded)
+    same(build("skip"), seeded)
+    for text, actual in results:
+        reset()
+        source.write_text(text)
+        os.environ["TANDOOR_CACHE"] = "off"
+        clean = build()
+        same(clean, actual)
+        if "class Replacement" in text:
+            reset()
+            same(build(), clean)
+    print("D8 metadata matched clean APKs and warnings after skips, restores, replacement, removal and a seed.")
 
 
 if __name__ == "__main__":

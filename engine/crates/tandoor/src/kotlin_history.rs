@@ -72,7 +72,7 @@ fn inputs(r: &Rec, request: &Msg, edited: Option<&str>) -> String {
 
 // Do not silently omit unreadable entries, hidden files or links. A partial
 // copy of a Kotlin cache cannot safely seed a later incremental compile.
-fn visit(
+pub(crate) fn visit(
     at: &Path,
     path: &Path,
     f: &mut impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,

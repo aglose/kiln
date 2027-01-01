@@ -16,6 +16,9 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub saw: Vec<(String, Ver)>, /// Kotlin: the snapshots at the last compile, which `saw` may be ahead of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
+    /// Kotlin with Metro: per source what is left without ordinary functions, see [`crate::shape::frame`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub frames: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub dex_warnings: Option<Box<crate::dex_warnings::Metadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
 /// and the class index (empty for compile-only jars, which processors never see).
@@ -70,6 +73,19 @@ impl Tracked {
     }
 }
 
+/// The compiler also names classes whose declarations or members changed.
+/// A package-only diff cannot change a member inherited by a graph.
+#[derive(Default)]
+pub struct NameDiff {
+    names: HashSet<u64>,
+    pub package_only: bool,
+}
+
+impl std::ops::Deref for NameDiff {
+    type Target = HashSet<u64>;
+    fn deref(&self) -> &Self::Target { &self.names }
+}
+
 /// A class as others see it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Class { pub shape: String, pub declared: Vec<String>, pub mentioned: Vec<String>, pub supers: Vec<String> }
@@ -84,6 +100,9 @@ pub struct Engine {
     pub p: Project, pub lock: Lock, pub v: Variant, pub app: String,
     pub notes: Mutex<BTreeSet<String>>, /// `--unsigned`: this one build leaves the signature out and does not look at the key.
     pub leave_unsigned: bool,
+    // Only successful isolated package edits, keyed by the provider and
+    // exact old/new bytes. Never copied into persisted or portable state.
+    pub package_edits: Mutex<BTreeMap<String, (String, String)>>,
     state: Arc<VariantState>,
 }
 
@@ -99,6 +118,7 @@ impl std::ops::Deref for Engine {
 #[derive(Default)]
 struct Compiler {
     workers: Workers,
+    native: crate::native::Program,
     kotlin: Mutex<KotlinPlan>,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
@@ -111,7 +131,9 @@ pub struct VariantState {
     maker: String, pub actions: crate::cache::Actions, compiler: Arc<Compiler>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
-    classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
+    classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<NameDiff>>>>>,
+    pub delegation_index: crate::ksp::DelegationIndex,
+    pub fanout: Mutex<BTreeMap<String, serde_json::Value>>,
     pub predictions: Mutex<BTreeMap<String, serde_json::Value>>,
     /// Steps that really ran in this build, with the reason.
     pub skipped: Mutex<BTreeMap<String, String>>,
@@ -133,7 +155,9 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     if s.version != version { remove(dir)?; return Ok(Saved { version: version.into(), ..Default::default() }); }
     if let Ok(d) = fs::read_to_string(dir.join(BUSY)) {
         // The compilers of a killed Tandoor end by themselves, but not in the same moment.
-        if let Some(pid) = fs::read_to_string(dir.join("worker.pid")).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        for name in ["worker.pid", "program.pid"] {
+            if let Some(pid) = fs::read_to_string(dir.join(name)).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        }
         for step in d.lines() { s.steps.remove(step); s.outs.remove(step); if let Some(m) = step.strip_suffix(" resources") { s.outs.remove(&format!("{m} R.jar")); } }
     }
     Ok(s)
@@ -167,14 +191,14 @@ impl Engine {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = settings::given_threads().unwrap_or_else(|| settings::Machine::here().threads());
         compiler.dirs.lock().unwrap().insert(dir.clone());
-        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), predictions: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, package_edits: Default::default(), state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), delegation_index: Default::default(), fanout: Default::default(), predictions: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
     pub fn device_view(&self, p: Project, lock: Lock, v: Variant, app: &str) -> Res<Engine> {
         if self.lock != lock { return Err("tandoor.lock changed during device-test".into()); }
         if self.v.name == v.name {
-            return Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: self.state.clone() });
+            return Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, package_edits: Default::default(), state: self.state.clone() });
         }
         let out = out_dir(&p.root); Self::open_with(p, lock, v, app, self.store.clone(), self.compiler.clone(), out)
     }
@@ -193,7 +217,7 @@ impl Engine {
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock != self.lock { *self.kotlin_history.lock().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
-        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.predictions.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
+        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.fanout.lock().unwrap().clear(); self.predictions.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
         if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.lock().unwrap() = Default::default(); *self.kotlin_history.lock().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
@@ -279,9 +303,12 @@ impl Engine {
             Ok(())
         })
     }
+    pub(crate) fn shared_path(&self, kind: &str, key: &str) -> PathBuf {
+        self.store.dir.join(kind).join(hash([&self.maker, key]))
+    }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
-        let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
+        let to = self.shared_path(kind, key); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
         cell.get_or_init(|| {
             if to.is_dir() { return Ok(to.clone()); }
             let new = self.store.dir.join("new"); let tmp = new.join(unique()); fs::create_dir_all(&new).map_err(err(&new))?; fs::create_dir(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
@@ -429,13 +456,26 @@ impl Engine {
         }
         Ok(w)
     }
+    pub fn native_d8(&self) -> &crate::native::Program { &self.compiler.native }
     pub(crate) fn publish_warnings(&self, a: &Answer) {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
+        let a = self.call_unpublished(m)?;
+        self.publish_warnings(&a);
+        Ok(a)
+    }
+    pub(crate) fn call_unpublished(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        if !stays {
+            if let Some(a) = self.native_d8().call(self, &m, &self.compiler.dirs)? {
+                // A warning always forced a JVM retry. Only clean answers reach here.
+                debug_assert!(a.notes.is_empty());
+                return Ok(a);
+            }
+        }
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
-            Ok(a) => { self.publish_warnings(&a); Ok(a) }
+            Ok(a) => Ok(a),
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
     }
@@ -555,13 +595,15 @@ impl Engine {
         Ok(out)
     }
     /// The names that differ between two states of a class path, as Kotlin compares them: members of subclasses included.
-    pub fn changed_names(&self, a: &[(String, Ver)], b: &[(String, Ver)], kotlin: &Msg) -> Res<Arc<OnceLock<Res<HashSet<u64>>>>> {
+    pub fn changed_names(&self, a: &[(String, Ver)], b: &[(String, Ver)], kotlin: &Msg) -> Res<Arc<OnceLock<Res<NameDiff>>>> {
         let list = |l: &[(String, Ver)]| l.iter().map(|e| e.1.snap.clone()).collect::<Vec<_>>(); let (x, y) = (list(a), list(b)); let k = hash(x.iter().map(String::as_str).chain(["->"]).chain(y.iter().map(String::as_str)));
         let cell = self.diffs.lock().unwrap().entry(k).or_default().clone();
         cell.get_or_init(|| {
-            if x == y { return Ok(HashSet::new()); }
+            if x == y { return Ok(NameDiff::default()); }
             let mut m = Msg::step("changes"); m.0.extend(kotlin.0.iter().cloned()); let r = self.call(m.all("before", x.iter().map(String::as_str)).all("after", y.iter().map(String::as_str)))?;
-            r.msg.list("name").map(|n| u64::from_str_radix(n, 16).map_err(|e| format!("the comparison gave the odd name {n}: {e}"))).collect()
+            let names = r.msg.list("name").map(|n| u64::from_str_radix(n, 16)
+                .map_err(|e| format!("the comparison gave the odd name {n}: {e}"))).collect::<Res<_>>()?;
+            Ok(NameDiff { names, package_only: r.msg.get("class").is_none() })
         });
         Ok(cell)
     }

@@ -27,9 +27,9 @@ fun Banner(item: Item, prefix: String = label(), render: @Composable (String) ->
 '''
 
 
-def fixture(root, files):
+def fixture(root, files, *, metro=True):
     write(root, "tandoor.xdl", 'project { name "sharedEdit", tools { kotlin "2.5.0" } }')
-    write(root, "shared/tandoor.xdl", '''kmpLibrary {
+    config = '''kmpLibrary {
   jvm { java 21 }
   android { namespace "sample.shared", compileSdk 36, minSdk 28 }
   kotlin {
@@ -47,9 +47,14 @@ def fixture(root, files):
       "org.jetbrains.kotlinx:kotlinx-serialization-core:1.12.0",
     ]
   }
-}''')
+}'''
+    graph = GRAPH
+    if not metro:
+        config = config.replace('  metro { version "1.6.1" }\n', '')
+        graph = 'package sample\n@kotlinx.serialization.Serializable data class Item(val name: String)\n'
+    write(root, "shared/tandoor.xdl", config)
     common = root / "shared/src/commonMain/kotlin"
-    write(common, "Graph.kt", GRAPH)
+    write(common, "Graph.kt", graph)
     write(common, "Common.kt", COMMON + '''
 @Composable
 inline fun Panel(item: Item, content: @Composable (String) -> Unit) {
