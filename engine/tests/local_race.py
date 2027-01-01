@@ -183,7 +183,7 @@ class Arm:
         env = self.env
         if clean:
             args.append("--once")
-            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision}"))
+            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / (f"clean-{revision:02d}" if case == "fresh" else f"clean-{revision}")))
         print(self.tool, revision, case, flush=True)
         stdout, row = run(self.root, env, args)
         if self.tool == "gradle":
@@ -225,6 +225,9 @@ class Arm:
                 if self.edits.app == "duckduckgo":
                     row["app"] = app_profile(data["steps"])
                 digest = sha256(apk)
+                if getattr(self, "mixed", False) and (case.startswith("middle-statements") or case == "fresh"):
+                    from metro_probe import mixed
+                    mixed.capture(self,case,Path(env["TANDOOR_OUT"]),data,row)
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
                 self.hashes[case] = digest
@@ -360,7 +363,7 @@ def prepare_projects(app, temp, structural=False):
                 file.write_text(text.replace(old, "runtimeClasspath [:libs.compose.ui.tooling]"))
         else:
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
-    other = temp / "other"
+    other = temp / "otherpr"
     shutil.copytree(tree, other, symlinks=True)
     extra = {}
     if structural and app in ("kotlinconf", "homesafe"):
@@ -443,6 +446,9 @@ def race():
     if app_only and structural:
         raise ValueError("choose one focused suite")
     arms = prepare_projects(app, temp, structural)
+    if app == "kotlinconf" and structural and os.environ["MAIN_SHA"] == "8f8e519cd5797b899fbad31fbde9b5166dc4967c":
+        from metro_probe import mixed
+        return mixed.run(arms,temp)
     for name in TOOLS:
         arms[name].warm()
     trials = tune(arms["gradle"])

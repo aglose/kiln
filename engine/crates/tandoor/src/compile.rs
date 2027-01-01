@@ -875,7 +875,8 @@ impl Engine {
             && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
             // A partial compile cannot reconstruct Metro's module-wide
             // lookups. Its own verified path excludes KMP modules.
-            && m.features.metro.is_none() && !m.features.parcelize && m.kotlin.kapt.is_none()
+            && (m.features.metro.is_none() || std::env::var_os("TANDOOR_KMP_METRO_PROBE").is_some())
+            && !m.features.parcelize && m.kotlin.kapt.is_none()
             && !self.kotlin_preload(m, "kotlin").is_empty()
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
     }
@@ -887,6 +888,7 @@ impl Engine {
         let dir = self.p.root.join(&m.dir).join("src");
         let generated = [true, false].map(|common| crate::compose::sources(&self.at(&m.path), common));
         let mut fixed = vec!["fragment-metadata-v1"];
+        let mut declarations = Vec::new();
         for (file, digest) in files {
             if !file.ends_with(".kt") || file.contains([',', ':']) { return None; }
             let text = fs::read_to_string(file).ok()?;
@@ -902,8 +904,23 @@ impl Engine {
             if text.contains("JvmPackageName") { return None; }
             if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
                 fixed.extend([file.as_str(), digest.as_str()]);
+            } else if m.features.metro.is_some() {
+                // Only observe simple common-source bodies. Treat other sources
+                // as fixed, including ambiguous syntax and plugin declarations.
+                if file.contains("/commonMain/kotlin/") && text.contains("private fun ")
+                    && !["import ", "inline ", "suspend ", "class ", "object ", "interface ", "typealias "]
+                        .iter().any(|word| text.contains(word))
+                    && text.lines().filter(|line| line.contains('@')).all(|l| l.trim().starts_with("@Suppress("))
+                {
+                    if let Some(frame) = crate::shape::frame(&text) {
+                        declarations.push(hash([file.as_str(), &frame, &crate::shape::kotlin(text.as_bytes()).to_string()]));
+                        continue;
+                    }
+                }
+                fixed.extend([file.as_str(), digest.as_str()]);
             }
         }
+        fixed.extend(declarations.iter().map(String::as_str));
         Some(hash(fixed))
     }
 
@@ -1080,7 +1097,7 @@ impl Engine {
         let can_seed = self.cache_enabled() && !metro && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
-            (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
+            (!metro || metro_ic || fragments) && (stays || has_ic || can_seed) && (source_ic || !kmp)
         } else {
             true
         };
@@ -1208,6 +1225,7 @@ impl Engine {
             Some(o) if metro_edit.is_some() && (!reuse_contributions || local.is_some())
                 && o.gives.len() == o.files.len() + 1
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
+            Some(o) if metro && fragments && modified.len() == 1 && o.saw == r.saw && o.compiled == r.compiled => Some(o),
             Some(o) if metro => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for module-wide Metro lookups"));
@@ -1381,6 +1399,7 @@ impl Engine {
             // Diagnostics must not affect action, seed or exact undo keys.
             let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
             if trace { q = q.with("fanout", "true"); }
+            if metro && fragments { q = q.with("mixed-probe", "true"); }
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
@@ -1393,6 +1412,72 @@ impl Engine {
             // Partial KMP compilation can diagnose legal code, including
             // inherited overrides and constructors (KT-93225, KT-93122,
             // KT-93466). Only publish diagnostics from the whole compiler.
+            } else if fragments && metro && old.is_some() {
+                // Diagnostic only. Always retry the whole module and publish its
+                // IC state. Preserve each trial separately for byte comparisons.
+                self.forget(&step)?;
+                let probe = at.join("proof");
+                let config = PathBuf::from(std::env::var_os("TANDOOR_KMP_METRO_PROBE").unwrap());
+                remove(&probe)?;
+                let before = probe.join("before");
+                fs::create_dir_all(&before).map_err(err(&before))?;
+                for part in ["ic", "kotlin", "names"] {
+                    fs::rename(at.join(part), before.join(part)).map_err(err(&before))?;
+                }
+                let events = config.join("events");
+                let mut candidates = vec![];
+                let mut variants = ["minimum", "slim", "medium"];
+                if config.join("reverse").exists() { variants.reverse(); }
+                for name in variants {
+                    let dir = probe.join(name);
+                    fs::create_dir_all(&dir).map_err(err(&dir))?;
+                    for part in ["ic", "kotlin", "names"] {
+                        remove(&at.join(part))?;
+                        let result = std::process::Command::new("cp").arg("-a").arg(before.join(part))
+                            .arg(at.join(part)).status().map_err(err(&before))?;
+                        if !result.success() { return Err("could not restore probe input".into()); }
+                    }
+                    let mut request = q.clone();
+                    for witness in fs::read_to_string(config.join(name)).map_err(err(&config))?.lines() {
+                        if !r.files.contains_key(witness) { return Err(format!("unknown probe witness {witness}")); }
+                        if witness != modified[0] { request = request.with("modified", witness); }
+                    }
+                    let offset = fs::metadata(&events).map_err(err(&events))?.len() as usize;
+                    let start = Instant::now();
+                    let trial = self.worker()?.call(request);
+                    let elapsed = start.elapsed().as_secs_f32();
+                    let log = fs::read(&events).map_err(err(&events))?;
+                    fs::write(dir.join("events"), &log[offset..]).map_err(err(&dir))?;
+                    let abi = trial.is_ok() && self.ver(&step).is_some_and(|prev|
+                        self.snapshot(&out, compile_tools.as_ref().unwrap()).is_ok_and(|snap| snap == prev.snap));
+                    why.push_str(&format!(", {name} {elapsed:.3}s, notes {:?}, ABI {abi}", trial.as_ref().ok().map(|a| a.notes.len())));
+                    if trial.is_ok() {
+                        for part in ["names", "kotlin", "tracked", "globals"] {
+                            fs::rename(at.join(part), dir.join(part)).map_err(err(&dir))?;
+                        }
+                    }
+                    if abi && trial.is_ok_and(|a| a.notes.is_empty()) { candidates.push(name); }
+                }
+                let retry = Instant::now();
+                let whole = self.retry_kotlin(&at, q);
+                why.push_str(&format!(", forced whole retry {:.3}s", retry.elapsed().as_secs_f32()));
+                if whole.as_ref().is_ok_and(|a| a.notes.is_empty()) {
+                    for name in ["minimum", "slim", "medium"] {
+                        let dir = probe.join(name);
+                        if candidates.contains(&name)
+                            && fs::read(dir.join("names")).map_err(err(&dir))? == fs::read(at.join("names")).map_err(err(&at))?
+                            && self.hashes.tree(&dir.join("kotlin"))? == self.hashes.tree(&out)?
+                        {
+                            for part in ["kotlin", "names"] {
+                                fs::rename(at.join(part), probe.join(format!("whole-{part}"))).map_err(err(&probe))?;
+                                fs::rename(dir.join(part), at.join(part)).map_err(err(&at))?;
+                            }
+                            why.push_str(&format!(", byte-verified trial {name}"));
+                            break;
+                        }
+                    }
+                }
+                whole
             } else if fragments && old.is_some() {
                 self.forget(&step)?;
                 let trial = self.worker()?.call(q.clone());

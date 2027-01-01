@@ -144,6 +144,10 @@ final class Kotlin {
         for (var p : in.all("child-plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
+        if (in.on("mixed-probe")) {
+            args.add("-Xplugin=" + Path.of(System.getenv("TANDOOR_KMP_METRO_PROBE"),"observer.jar"));
+            args.add("-Xcompiler-plugin-order=androidx.compose.compiler.plugins.kotlin>proof.observer");
+        }
         var names = in.m.containsKey("names") ? new Names(in) : null;
         var op = Calls.compile(kt, in, dest, args, names);
         var fanout = in.on("fanout") && in.m.containsKey("ic") ? new Fanout(in) : null;
