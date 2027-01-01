@@ -722,6 +722,13 @@ def probe(engine):
 
 # ---- kind "job": how long is a fresh CI job
 
+def engine_install(step):
+    # The same verified release as before, using the CI action's start/finish protocol.
+    commit, digest = (HERE / "ci_actions.pin").read_text().strip().split(":")
+    env = dict(os.environ, COMMIT=commit, SHA256=digest, PROGRAM=str(RACE / "tool/tandoor"))
+    run(HERE, env, [sys.executable, "-I", "-B", HERE.parents[1] / "actions/engine/engine.py", step], "engine")
+
+
 def begin(tool, pair, cache):
     """The machine as GitHub hands it over, but for the checkout and the JDK, which are the same for both."""
     stop_all()
@@ -735,6 +742,8 @@ def begin(tool, pair, cache):
         # The action restores once in a job. Here every build is a job.
         out.write("GRADLE_BUILD_ACTION_SETUP_COMPLETED=\n")
     (RACE / "begin.json").write_text(json.dumps([tool, pair, cache, time.time()]))
+    if tool == "tandoor":
+        engine_install("fetch")
 
 
 def from_libraries(tool, home, store):
@@ -759,10 +768,8 @@ def finish(tool, pair, cache):
     install_sdk([*SDK[app], *([LINT_SDK] if tool == "tandoor" and lints(app, case) else [])])
     mark("sdk")
     if tool == "tandoor":
-        # The published engine nearest to the one in the race: its download and its checks take as long.
-        commit, digest = (HERE / "ci_actions.pin").read_text().strip().split(":")
-        run(HERE, dict(os.environ), [sys.executable, HERE.parent / "install_prebuilt.py", commit, "--sha256", digest, "--to", RACE / "tool/tandoor"], "engine")
-        mark("engine")
+        engine_install("fetched")
+        mark("engine wait")
     paused = time.time()
     kept = from_libraries(tool, gradle_home(), STORE)
     start += time.time() - paused

@@ -152,6 +152,31 @@ class CleanRace(unittest.TestCase):
             later = [*rows, ("6", "gradle-home", "2026-04", "1"), ("7", "clean-race-app-78", "2026-04", "1")]
             self.assertEqual(race.own_caches(later, "2026-02", "77", False, "2026-03"), ["1", "3"])
 
+    def test_engine_verification_stays_inside_the_timer_and_gates_the_build(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            events = []
+
+            def install(step):
+                self.assertEqual(json.loads((root / "begin.json").read_text())[:3], ["tandoor", "1", "usual"])
+                events.append(step)
+                if step == "fetched":
+                    raise race.Failed("verification failed")
+
+            with patch.dict("os.environ", APP="kotlinconf", CASE="debug", GITHUB_ENV=str(root / "env")), patch.multiple(
+                race, RACE=root, HOME=root / "home", STORE=root / "store", NOTHING=root / "nothing",
+                gradle_home=lambda: root / "gradle", stop_all=lambda: None, fresh=lambda tool: None,
+                reset_sdk=lambda: None, settle=lambda: None, engine_install=install,
+                install_sdk=lambda packages: events.append("sdk"), build=lambda *args: self.fail("unverified build")
+            ):
+                race.begin("tandoor", "1", "usual")
+                (root / "store/files").mkdir(parents=True)
+                events.append("restore")
+                with self.assertRaisesRegex(race.Failed, "verification failed"):
+                    race.finish("tandoor", "1", "usual")
+                race.begin("gradle", "1", "usual")
+            self.assertEqual(events, ["fetch", "restore", "sdk", "fetched"])
+
     def test_a_filled_store_has_the_layout_of_a_store(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

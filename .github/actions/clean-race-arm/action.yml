@@ -9,7 +9,7 @@ runs:
   using: composite
   steps:
     - shell: bash
-      env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", CACHE: "${{ inputs.cache }}" }
+      env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", CACHE: "${{ inputs.cache }}", GH_TOKEN: "${{ inputs.tool == 'tandoor' && inputs.token || '' }}" }
       run: python3 -Bu harness/engine/tests/clean_race.py begin "$TOOL" "$PAIR" "$CACHE"
     - if: inputs.cache == 'usual' && inputs.tool == 'gradle'
       uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -18,5 +18,5 @@ runs:
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with: { path: /home/runner/race/store, key: "clean-race-${{ env.APP }}-${{ github.run_id }}", fail-on-cache-miss: true }
     - shell: bash
-      env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", CACHE: "${{ inputs.cache }}", GH_TOKEN: "${{ inputs.token }}" }
+      env: { TOOL: "${{ inputs.tool }}", PAIR: "${{ inputs.pair }}", CACHE: "${{ inputs.cache }}" }
       run: python3 -Bu harness/engine/tests/clean_race.py finish "$TOOL" "$PAIR" "$CACHE"
