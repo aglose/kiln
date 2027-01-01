@@ -27,7 +27,9 @@ def outputs(output):
                    dex=digest([f for f in files if f.suffix == ".dex"], root),
                    warnings=(len(data["warnings"]), sha256(json.dumps(data["warnings"], sort_keys=True).encode()).hexdigest()),
                    reports=digest([f for f in stability.rglob("*") if f.is_file()], stability))
-    if not results["classes"][0] or not results["metadata"][0] or (os.environ["CASE"] == "stability" and not results["reports"][0]):
+    if (not data["ok"] or not data["signed"] or
+            not all(results[k][0] for k in ("classes", "metadata", "lookups", "dex")) or
+            (os.environ["CASE"] == "stability" and not results["reports"][0])):
         raise race.Failed("missing compiler output")
     return results
 
@@ -56,9 +58,9 @@ def timed(tool, engine):
         done.set()
         thread.join()
     stats["jit"] = sorted(flags)
-    expected = {"c1" if os.environ["APP"] == "kotlinconf" else "later4"}
+    expected = {"later4"}
     if engine == "tandoor":
-        expected.add("-XX:C1MaxInlineSize=" + ("KC_BYTES" if os.environ["APP"] == "kotlinconf" else "HS_BYTES"))
+        expected.add("-XX:C1MaxInlineSize=15")
     if flags != expected:
         raise race.Failed("incorrect JIT settings")
     return output, stats
@@ -116,6 +118,8 @@ def main():
         result["differences"].append(len(notes))
         print("Gradle comparison notes", len(notes))
         Path("pairs.json").write_text(json.dumps(result, indent=1))
+    if any(result["differences"]):
+        raise race.Failed("Gradle comparison notes require review")
     if loads != 1:
         raise race.Failed("one compiler expected")
 

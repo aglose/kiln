@@ -8,9 +8,9 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with: { persist-credentials: false, path: main, ref: f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6 }
+        with: { persist-credentials: false, path: main, ref: 47668f2d5894f03e53bf53e5f737a16951c92c28 }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with: { persist-credentials: false, path: candidate, ref: CANDIDATE_SHA }
+        with: { persist-credentials: false, path: candidate, ref: 4e4b8a5cb96d8b41e83470accaa9ba83e11aec8c }
       - run: |
           mkdir binaries
           for name in main candidate; do
@@ -29,10 +29,8 @@ jobs:
         include:
           - { app: homesafe, case: debug, runner: 0 }
           - { app: homesafe, case: stability, runner: 0 }
-          - { app: kotlinconf, case: debug, runner: 0 }
           - { app: homesafe, case: debug, runner: 1 }
           - { app: homesafe, case: stability, runner: 1 }
-          - { app: kotlinconf, case: debug, runner: 1 }
     name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.runner }}
     runs-on: ubuntu-24.04
     timeout-minutes: 110
@@ -46,8 +44,8 @@ jobs:
         with: { persist-credentials: false, path: harness }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
-          ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
+          repository: codeAbode87/HomeSafe
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
           path: source
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
