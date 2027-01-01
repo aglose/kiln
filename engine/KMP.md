@@ -225,9 +225,9 @@ In these cases Tandoor discards the attempt and compiles the whole target.
 The [Metro test](tests/kmp_fragment_metro.py) compares classes, lookup records
 and signed APKs with clean builds.
 
-In this configuration a debug Metro app and the eligible KMP libraries
-share the loaded Kotlin compiler with non-Metro modules. Each operation
-loads Metro separately and keeps its own plugin arguments.
+In this configuration every module, including the app and its host tests,
+shares one loaded Kotlin compiler with Metro last on its class path. Kotlin
+still enables only the plugins named in a module's own arguments.
 
 A change in source membership, a file with `expect` or `actual`, or generated
 inputs requires a complete result. Local interface delegation, an unknown

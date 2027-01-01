@@ -164,6 +164,16 @@ impl Engine {
         self.kotlin_pool_plugins()
     }
 
+    /// A debug Metro app with mixed KMP libraries otherwise loads a second
+    /// Kotlin compiler on the first edit of a module without Metro. Loading
+    /// Metro anew for each operation avoids that, but then every app edit
+    /// runs its code cold. Put the jar last in the one warm loader instead.
+    /// Kotlin only enables plugins named by -Xplugin, and its own classes
+    /// come first, so the other modules compile as they did without the jar.
+    fn warm_metro(&self) -> bool {
+        self.p.modules.iter().any(|m| m.features.metro.is_some() && self.fragment_ic(m))
+    }
+
     /// Only exact, tested class paths may share a compiler. Additional
     /// plugins can bundle their own copies of classes in the parent loader.
     /// A matching name or version alone does not establish compatibility.
@@ -1358,6 +1368,10 @@ impl Engine {
             Some(h) => (h.snapshot, h.classes),
             None => (None, None),
         };
+        // Only the loader changes here, after every key that names the request.
+        if !restored && !cached && stays && !metro && !self.kotlin_preload(m, "kotlin").is_empty() && self.warm_metro() {
+            for f in self.tool("metro")? { q = q.with("compiler", s(&f)); }
+        }
         let mut cache_notes = None;
         let mut edit_tools = None;
         if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
@@ -1386,15 +1400,6 @@ impl Engine {
             // so its dependencies stay out of the shared compiler. Keep the
             // original plugin arguments and order, including in the key above.
             match self.kotlin_plan() {
-                // A warm Metro app and its mixed KMP libraries otherwise
-                // load a second Kotlin compiler on the first non-Metro edit.
-                // Keep Metro in the operation loader for this verified pool.
-                KotlinPlan::Default if stays && metro && self.p.kotlin_version == "2.5.0"
-                    && self.v.build_type == "debug" && self.cache_enabled()
-                    && !self.kotlin_preload(m, "kotlin").is_empty()
-                    && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.1" && x.options.is_empty())
-                    && (fragments || app && self.p.modules.iter().any(|dep|
-                        dep.features.metro.is_some() && self.fragment_ic(dep))) => separate_plugins(&mut q),
                 KotlinPlan::Long if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
                     && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
                 KotlinPlan::SharedC1 | KotlinPlan::DebugTiered if self.can_share_compiler(m) => {
