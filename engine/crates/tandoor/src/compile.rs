@@ -867,7 +867,7 @@ impl Engine {
 
     // KT-86703 needs both the source fragment graph and the corresponding
     // incremental classpath metadata. Keep the path local to Android debug.
-    fn fragment_ic(&self, m: &Module) -> bool {
+    pub(crate) fn fragment_ic(&self, m: &Module) -> bool {
         self.p.kotlin_version == "2.5.0" && self.v.build_type == "debug"
             && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == "android")
             && (m.features.compose.is_some() || m.features.kotlin_serialization)
@@ -1362,7 +1362,7 @@ impl Engine {
             // so its dependencies stay out of the shared compiler. Keep the
             // original plugin arguments and order, including in the key above.
             match self.kotlin_plan() {
-                KotlinPlan::Long if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
+                KotlinPlan::Long | KotlinPlan::Server if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
                     && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
                 KotlinPlan::SharedC1 | KotlinPlan::DebugTiered if self.can_share_compiler(m) => {
                     // Custom plugins normally get just the base compiler.

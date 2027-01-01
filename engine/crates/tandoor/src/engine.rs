@@ -454,9 +454,11 @@ impl Engine {
     /// clean builds can share the compiler without changing either JVM's JIT.
     pub fn plan_shared_compiler(&self, plan: &crate::build::Plan<'_>, shrink: bool) {
         if self.kotlin_plan() == KotlinPlan::Long { return; }
-        if crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
-            || self.threads < 4 || self.lock.parts("metro").next().is_none()
-            || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
+        if self.lock.parts("metro").next().is_none() { return; }
+        let server = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        if server {
+            if shrink || self.p.kotlin_version != "2.5.0" { return; }
+        } else if self.threads < 4 || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
             || !shared_capacity(settings::Machine::here(), self.step_memory()) { return; }
         let mut mixed = [false; 2];
         let mut modules = vec![];
@@ -468,6 +470,14 @@ impl Engine {
             modules.push(m);
         }
         if mixed != [true, true] { return; }
+        if server {
+            // A local app edit can warm the same compiler used by a later
+            // fragment edit. Keep Metro in its own per-compilation loader.
+            if modules.iter().any(|m| self.fragment_ic(m)) {
+                *self.compiler.kotlin.lock().unwrap() = KotlinPlan::Server;
+            }
+            return;
+        }
         let sizes = modules.into_iter().flat_map(|m| self.written(m))
             .filter(|f| f.extension().is_some_and(|x| x == "kt"))
             .filter_map(|file| fs::metadata(file).ok().map(|f| f.len()));
@@ -843,6 +853,7 @@ pub enum KotlinPlan {
     #[default]
     Default,
     Long, // Minified builds and standalone lint.
+    Server, // Mixed debug KMP edits. Keep the resident JVM settings.
     SharedC1,
     DebugTiered,
 }
@@ -870,7 +881,7 @@ fn worker_jit(stays: bool, shrink: bool, plan: KotlinPlan) -> &'static [&'static
     if stays { return &[]; }
     if shrink { return &["-XX:FreqInlineSize=100"]; }
     match plan {
-        KotlinPlan::Default | KotlinPlan::SharedC1 => &["-XX:TieredStopAtLevel=1"],
+        KotlinPlan::Default | KotlinPlan::SharedC1 | KotlinPlan::Server => &["-XX:TieredStopAtLevel=1"],
         KotlinPlan::Long => &["-XX:FreqInlineSize=40"],
         KotlinPlan::DebugTiered => &["-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
             "-XX:Tier4MinInvocationThreshold=2400", "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"],
@@ -944,7 +955,7 @@ fn r8_thresholds_require_both_machine_and_build_capacity() {
 #[test]
 fn one_shot_workers_choose_jit_by_job() {
     use KotlinPlan::*;
-    for plan in [Default, Long, SharedC1, DebugTiered] {
+    for plan in [Default, Long, SharedC1, DebugTiered, Server] {
         assert_eq!(worker_jit(false, true, plan), ["-XX:FreqInlineSize=100"]);
         assert!(worker_jit(true, true, plan).is_empty());
         assert!(worker_jit(true, false, plan).is_empty());
