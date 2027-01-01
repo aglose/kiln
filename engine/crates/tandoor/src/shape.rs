@@ -653,11 +653,34 @@ pub fn string_edit(old: &str, new: &str) -> Option<(String, String)> {
     body_string_edit(old, new)
 }
 
+// A single typed top-level val initialized by a call has no constant
+// value to inline at use sites. Keep the ordinary declaration hash strict
+// for all other consumers, including KSP and Metro.
+pub fn initializer_edit(old: &str, new: &str) -> Option<(String, String)> {
+    let (_, _, body) = metro_header(old);
+    let declaration = body.trim().strip_prefix("val ")?;
+    let (name, rhs) = declaration.split_once(':')?;
+    let (ty, call) = rhs.split_once('=')?;
+    let (callee, arg) = call.trim().strip_suffix(')')?.split_once('(')?;
+    if !identifier(name.trim()) || !ty.trim().split('.').all(identifier)
+        || !callee.trim().split('.').all(identifier) {
+        return None;
+    }
+    let before = arg.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if !plain(before) { return None; }
+    let (head, tail) = old.rsplit_once(arg.trim())?;
+    let after = new.strip_prefix(head)?.strip_suffix(tail)?.strip_prefix('"')?.strip_suffix('"')?;
+    (before != after && plain(after)).then(|| (before.into(), after.into()))
+}
+
+fn plain(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b'$' | b'\\' | b'"'))
+}
+
 fn body_string_edit(old: &str, new: &str) -> Option<(String, String)> {
     if old == new || ["inline", "expect", "actual", "${", "\"\"\"", "`"].iter().any(|s| old.contains(s)) {
         return None;
     }
-    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b'$' | b'\\' | b'"'));
     let bytes = old.as_bytes();
     let changed = bytes.iter().zip(new.bytes()).position(|(&a, b)| a != b)?;
     let mut i = 0;
@@ -979,6 +1002,28 @@ mod tests {
             ("import a.f\nfun g() { f() }", "import b.f\nfun g() { f() }"),
         ] {
             assert_ne!(key(a), key(b), "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn initializer_requires_one_plain_argument_and_an_unchanged_typed_val() {
+        use super::initializer_edit;
+        let src = "package demo\nimport example.Color\n\nval primary: Color = Color.parse(\"red\")\n";
+        assert_eq!(initializer_edit(src, &src.replace("red", "blue")), Some(("red".into(), "blue".into())));
+        for bad in [
+            src.replace("val ", "const val "),
+            src.replace("val ", "inline val "),
+            src.replace("val ", "var "),
+            src.replace(": Color", ""),
+            src.replace("red", "$color"),
+            src.replace("red", "red\\n"),
+            src.replace("red", "red\", \"green"),
+            src.replace("red", "red\" + suffix + \""),
+            format!("{src}val secondary = primary"),
+            format!("object Theme {{\n{src}}}"),
+        ] {
+            assert!(initializer_edit(&bad, &bad.replace("red", "blue")).is_none(), "{bad}");
+            assert!(initializer_edit(src, &bad.replace("red", "blue")).is_none(), "{bad}");
         }
     }
 
