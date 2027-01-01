@@ -36,7 +36,7 @@ jobs:
             curl -fsSL --retry 3 -o "$2" "$1"
             echo "$3  $2" | sha256sum --check --strict
           }
-          if [[ ",$TOOLS," == *,gradle,* ]]; then
+          if [[ ",$TOOLS," == *,gradle* ]]; then
             get https://services.gradle.org/distributions/gradle-9.9.4-bin.zip gradle.zip b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b
             unzip -q gradle.zip
           fi
