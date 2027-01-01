@@ -63,13 +63,27 @@ impl Engine {
     }
     /// Everything up to the class files of these modules, which come after those they use. `manifests`: the modules whose manifest somebody needs.
     pub fn compile_steps<'a>(&'a self, p: &mut Plan<'a>, all: &[&'a Module], manifests: &BTreeSet<&str>) -> Res {
-        let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
-        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
-        if stays {
-            for m in all { let m: &Module = m; for j in self.compiler_class_path(m)?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        let n = |m: &str, k: &str| format!("{m} {k}");
+        // Keep the snapshot edges as we discover them. Resolving the classpath
+        // again to recover these names also walks every project dependency.
+        let mut snapshots = vec![vec![]; all.len()];
+        if crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut snaps = BTreeMap::new();
+            for (m, edges) in all.iter().zip(&mut snapshots) {
+                for jar in self.compiler_class_path(m)?.libs {
+                    let step = snaps.entry(jar).or_insert_with_key(|path| {
+                        let name = n(&path.to_string_lossy(), "snapshot");
+                        let file = path.clone();
+                        let index = p.steps.len();
+                        p.add(self, name, [], 0.3, 200, move || self.library_snapshot(&file).map(|_| ()));
+                        index
+                    });
+                    edges.push(*step);
+                }
+            }
         }
         let mut producers = BTreeSet::new();
-        for m in all.iter().copied() {
+        for (m, snapshot_edges) in all.iter().copied().zip(snapshots) {
             let a = m.path.as_str();
             let plain = self.plain_kotlin(m);
             let emit = plain && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary);
@@ -122,9 +136,7 @@ impl Engine {
                 p.add(self, n(a, "kapt"), wait.iter().cloned().chain(make), 1.0, 450, move || self.kapt(m));
                 wait.push(n(a, "kapt"));
             }
-            if stays {
-                wait.extend(self.compiler_class_path(m)?.libs.iter().map(|j| snaps[j].clone()));
-            }
+            wait.extend(snapshot_edges.into_iter().map(|i| p.steps[i].name.clone()));
             p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || {
                 let r = self.kotlin(m, plain, emit);
                 if r.is_err() { self.forget_lost(&n(a, "kotlin"), &self.at(a).join("kotlin"))?; }

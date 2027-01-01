@@ -86,34 +86,15 @@ fn kotlin_shape(src: &[u8], local: bool, mut omitted: impl FnMut(&[u8])) -> Hash
 fn is_word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 }
 fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { i += 1 } i }
 
-/// Recognize only unambiguous generated "val x: Type by lazy" properties
-/// and simple ": ImportedInterface by x" supertypes. Other forms require
-/// source compilation. Keep punctuation so expressions cannot join tokens.
-pub fn delegated_types(text: &str) -> Option<Vec<String>> {
-    delegates(text, false)
-}
-
-/// Property delegates such as `var state by remember` do not implement
-/// interface methods. Refuse ambiguous or unrecognized declarations.
-pub fn only_property_delegates(text: &str) -> bool {
-    delegates(text, true).is_some_and(|types| types.is_empty())
-}
-
-fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
+/// Words, punctuation and literals of a source, without its comments.
+fn tokens(text: &str) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     let mut tokens = vec![];
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() { i += 1; continue; }
         if let Some(end) = skip(bytes, i) {
-            if bytes[i] != b'/' {
-                let literal = text.get(i..end)?;
-                // An interface delegate inside a template requires a class
-                // or object declaration inside the same literal.
-                if literal.contains("${") && literal.contains("by")
-                    && (!properties || literal.contains("object") || literal.contains("class")) { return None; }
-                tokens.push(literal);
-            }
+            if bytes[i] != b'/' { tokens.push(text.get(i..end)?); }
             i = end;
         } else {
             let end = if is_word(bytes[i]) { word(bytes, i) } else { i + 1 };
@@ -121,24 +102,48 @@ fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
             i = end;
         }
     }
+    Some(tokens)
+}
+fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
+
+/// A fragment can use property delegates but must never implement an
+/// interface by delegation. Reject ambiguous declarations and templates.
+pub fn only_property_delegates(text: &str) -> bool {
+    let Some(tokens) = tokens(text) else { return false };
+    for (i, &token) in tokens.iter().enumerate() {
+        if token.contains("${") && token.contains("by")
+            && (token.contains("object") || token.contains("class")) { return false; }
+        if token != "by" { continue; }
+        let before = &tokens[..i];
+        // The soft keyword can name a parameter or a local. A
+        // supertype delegate has none of these adjacent tokens.
+        if before.last() == Some(&"=") || tokens.get(i + 1) == Some(&"=") { continue; }
+        // A callable reference (`by ::label`) also starts with a
+        // colon. Recognize only a simple parameter declaration.
+        if matches!(before.last(), Some(&"(" | &","))
+            && matches!(&tokens[i + 1..], [":", ty, ..] if identifier(ty)) { continue; }
+        if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
+        if matches!(before, [.., "val" | "var", name, ":", ty, "?"] | [.., "val" | "var", name, ":", ty]
+            if identifier(name) && identifier(ty)) { continue; }
+        return false;
+    }
+    true
+}
+
+/// Recognize only unambiguous generated "val x: Type by lazy" properties
+/// and simple ": Interface by x" supertypes. Give the name of each interface.
+/// Other forms require source compilation. Keep punctuation so expressions
+/// cannot join tokens.
+pub fn delegates(text: &str) -> Option<Vec<String>> {
+    let tokens = tokens(text)?;
+    if tokens.iter().any(|t| t.starts_with('"') && t.contains("${") && t.as_bytes().split(|&c| !is_word(c)).any(|w| w == b"by")) { return None; }
     let mut delegated = Vec::new();
-    let identifier = |s: &str| !s.is_empty() && s.bytes().all(is_word);
     for (i, &token) in tokens.iter().enumerate() {
         if token != "by" { continue; }
         let before = &tokens[..i];
-        if properties {
-            // The soft keyword can name a parameter or a local. A
-            // supertype delegate has none of these adjacent tokens.
-            if before.last() == Some(&"=") || tokens.get(i + 1) == Some(&"=") { continue; }
-            // A callable reference (`by ::label`) also starts with a
-            // colon. Recognize only a simple parameter declaration.
-            if matches!(before.last(), Some(&"(" | &","))
-                && matches!(&tokens[i + 1..], [":", ty, ..] if identifier(ty)) { continue; }
-            if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
-            if matches!(before, [.., "val" | "var", name, ":", ty, "?"] | [.., "val" | "var", name, ":", ty]
-                if identifier(name) && identifier(ty)) { continue; }
-            return None;
-        }
+        // A directly preceding val/var declaration is an inferred
+        // delegated property, never a delegated supertype.
+        if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
         if tokens.get(i + 1) == Some(&"lazy") {
             if let Some(start) = before.iter().rposition(|&s| s == ":") {
                 if let [.., "val" | "var", name] = &before[..start] {
@@ -150,34 +155,19 @@ fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
         }
         let [.., ":", target] = before else { return None };
         if !identifier(target) { return None; }
-        let mut path = None;
-        for (j, &item) in before.iter().enumerate() {
-            if item != "import" { continue; }
-            let mut end = j + 1;
-            while before.get(end + 1) == Some(&".") { end += 2; }
-            let last = before.get(end)?;
-            if before.get(end + 1) == Some(&"as") {
-                if before.get(end + 2) == Some(target) { return None; }
-                continue;
-            }
-            if last != target { continue; }
-            if path.is_some() || end == j + 1 { return None; }
-            let parts = before[j + 1..=end].iter().step_by(2).copied().collect::<Vec<_>>();
-            if !parts.iter().all(|part| identifier(part)) { return None; }
-            path = Some(parts.join("/"));
-        }
-        delegated.push(path?);
+        // Under another name the declaration would not be found by this one.
+        if before.windows(2).any(|w| w[0] == "as" && w[1].trim_matches('`') == *target) { return None; }
+        delegated.push(target.to_string());
     }
     Some(delegated)
 }
 
-/// Catch local shadowing, including typealiases which leave no class file.
-/// Extra matches in comments or strings only disable this optimization.
-pub fn declares_type(text: &str, name: &str) -> bool {
-    if !text.contains(name) { return false; }
+/// Names of declared types, including typealiases which leave no class file.
+/// Matches in comments or strings add names that nothing declares.
+pub fn declared_types(text: &str) -> std::collections::BTreeSet<&str> {
     let b = text.as_bytes();
-    ["interface", "typealias", "class", "object"].iter().any(|&keyword| {
-        text.match_indices(keyword).any(|(start, _)| {
+    ["interface", "typealias", "class", "object"].iter().flat_map(|&keyword| {
+        text.match_indices(keyword).filter_map(move |(start, _)| {
             let mut i = start + keyword.len();
             while i < b.len() {
                 if b[i].is_ascii_whitespace() { i += 1; }
@@ -186,10 +176,96 @@ pub fn declares_type(text: &str, name: &str) -> bool {
                 } else { break; }
             }
             if b.get(i) == Some(&b'`') { i += 1; }
-            b.get(i..word(b, i)) == Some(name.as_bytes())
+            text.get(i..word(b, i)).filter(|name| !name.is_empty())
         })
-    })
+    }).collect()
 }
+
+/// Every name that the headers of the types called `name` could refer to: all
+/// words up to the body, and what is imported under another name. More names
+/// than there are supertypes do no harm. Also report whether a declaration
+/// was found, even when it has no parents. `None`: the source cannot be read.
+pub fn header_names<'a>(text: &'a str, name: &str) -> Option<(bool, std::collections::BTreeSet<&'a str>)> {
+    let tokens = tokens(text)?;
+    let mut present = false;
+    let mut names = std::collections::BTreeSet::new();
+    for (i, &token) in tokens.iter().enumerate() {
+        if matches!(token, "interface" | "typealias" | "class" | "object") {
+            let mut rest = tokens[i + 1..].iter().map(|t| t.trim_matches('`'));
+            if rest.next() == Some(name) {
+                present = true;
+                names.extend(rest.take_while(|&t| t != "{").filter(|t| identifier(t)));
+            }
+        } else if token == "as" && i > 0 {
+            names.insert(tokens[i - 1].trim_matches('`'));
+        }
+    }
+    Some((present, names))
+}
+/// A source without the functions that no plugin can take for a part of its
+/// graph: those with a body and without an annotation. Their modifiers, types and
+/// bodies are left out, and so are imports whose name occurs nowhere else.
+/// `None`: something in the file is not understood.
+pub fn frame(text: &str) -> Option<String> {
+    let (package, imports, code) = metro_header(text);
+    if package.is_empty() { return None; }
+    let b = code.as_bytes();
+    let mut kept = String::with_capacity(code.len());
+    // Where the modifiers before the next word begin, and whether an annotation comes before them.
+    let (mut i, mut from, mut start, mut annotated) = (0, 0, None, false);
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() { i += 1; continue; }
+        if let Some(end) = skip(b, i) {
+            if b[i] != b'/' { start = None; annotated = false; }
+            i = end;
+            continue;
+        }
+        if b[i] == b'@' {
+            i = word(b, i + 1);
+            while matches!(b.get(i), Some(b'.' | b':')) { i = word(b, i + 1); }
+            if b.get(i) == Some(&b'<') { return None; }
+            if b.get(i) == Some(&b'(') { i = block(b, i)?; }
+            (start, annotated) = (None, true);
+            continue;
+        }
+        if !is_word(b[i]) { i += 1; start = None; annotated = false; continue; }
+        let end = word(b, i);
+        match &code[i..end] {
+            "public" | "private" | "internal" | "protected" | "override" | "open" | "final" | "suspend" | "inline"
+            | "operator" | "infix" | "tailrec" => { start.get_or_insert(i); i = end; }
+            "fun" => {
+                match body(b, end) {
+                    Some((_, close)) if !annotated && !b[i..close].contains(&b'@')
+                        && !b[i..close].windows(2).any(|w| w == b"${") => {
+                        kept.push_str(&code[from..start.unwrap_or(i)]);
+                        kept.push('\n');
+                        from = close;
+                        i = close;
+                    }
+                    _ => i = end,
+                }
+                start = None;
+                annotated = false;
+            }
+            _ => { i = end; start = None; annotated = false; }
+        }
+    }
+    kept.push_str(&code[from..]);
+    let tokens = tokens(&kept)?;
+    if tokens.contains(&"import") { return None; }
+    let mut h = Hasher::new();
+    let mut add = |part: &str| { h.update(&(part.len() as u64).to_le_bytes()); h.update(part.as_bytes()); };
+    add(package);
+    let mut used: Vec<&str> = imports.lines().filter(|line| {
+        metro_import(line).is_some_and(|(_, original, local)| original == "*" || tokens.iter().any(|t| t.trim_matches('`') == local))
+    }).collect();
+    used.sort_unstable();
+    used.into_iter().for_each(&mut add);
+    add("");
+    tokens.into_iter().for_each(&mut add);
+    Some(h.finalize().to_hex()[..32].to_string())
+}
+
 /// The end of a comment, string or character at `i`; None if there is none there.
 fn skip(s: &[u8], i: usize) -> Option<usize> {
     let r = &s[i..];
@@ -306,7 +382,7 @@ fn metro_import(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Only split off an unambiguous, complete package and import block.
-fn metro_header(text: &str) -> (&str, &str, &str) {
+pub(crate) fn metro_header(text: &str) -> (&str, &str, &str) {
     let mut start = 0;
     while start < text.len() {
         if text.as_bytes()[start].is_ascii_whitespace() { start += 1; continue; }
@@ -573,7 +649,12 @@ fn int_expression(header: &str, expr: &str) -> Option<u8> {
 /// a non-inline function body. Keep the quotes, declarations and every
 /// other token, including whitespace, identical. No interpolation or escapes.
 pub fn string_edit(old: &str, new: &str) -> Option<(String, String)> {
-    if old == new || ["inline", "const", "expect", "actual", "${", "\"\"\"", "`"].iter().any(|s| old.contains(s)) {
+    if old.contains("const") { return None; }
+    body_string_edit(old, new)
+}
+
+fn body_string_edit(old: &str, new: &str) -> Option<(String, String)> {
+    if old == new || ["inline", "expect", "actual", "${", "\"\"\"", "`"].iter().any(|s| old.contains(s)) {
         return None;
     }
     let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b'$' | b'\\' | b'"'));
@@ -601,52 +682,148 @@ pub fn string_edit(old: &str, new: &str) -> Option<(String, String)> {
 /// invokedynamic concatenation, with U+0001 placeholders for operands.
 /// All indices, instructions, annotations and debug data must match.
 pub fn only_string_changed(old: &[u8], new: &[u8], before: &str, after: &str) -> bool {
-    fn check(old: &[u8], new: &[u8], before: &[u8], after: &[u8]) -> Option<bool> {
-        let mut r = R { b: old, i: 8 };
-        let n = usize::from(r.u2().ok()?);
-        let mut i = 1;
-        while i < n {
-            match r.u1().ok()? {
-                1 => {
-                    let start = r.i;
-                    let len = r.u2().ok()? as usize;
-                    let text = r.take(len).ok()?;
-                    let left = text.iter().take_while(|b| **b == 1).count();
-                    let right = text.iter().rev().take_while(|b| **b == 1).count();
-                    if len == left + before.len() + right && &text[left..len - right] == before
-                        && old[..start] == *new.get(..start)? && i + 1 < n {
-                        let mut next = R { b: new, i: start };
-                        let size = next.u2().ok()? as usize;
-                        let candidate = next.take(size).ok()?;
-                        if size == left + after.len() + right && &candidate[left..size - right] == after
-                            && candidate[..left] == text[..left] && candidate[size - right..] == text[len - right..]
-                            && old[r.i..] == new[next.i..] {
-                            return Some(r.u1().ok()? == 8 && usize::from(r.u2().ok()?) == i);
-                        }
-                    }
-                }
-                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4).ok()?; }
-                5 | 6 => { r.take(8).ok()?; i += 1; }
-                7 | 8 | 16 | 19 | 20 => { r.take(2).ok()?; }
-                15 => { r.take(3).ok()?; }
-                _ => return None,
-            }
-            i += 1;
-        }
-        None
-    }
-    check(old, new, before.as_bytes(), after.as_bytes()) == Some(true)
+    let Some((a, b, _)) = changed_constant(old, new) else { return false; };
+    let left = a.len() - a.trim_start_matches('\x01').len();
+    let right = a.len() - a.trim_end_matches('\x01').len();
+    a.trim_matches('\x01') == before && b.trim_matches('\x01') == after
+        && b.starts_with(&a[..left]) && b.ends_with(&a[a.len() - right..])
+        && b.len() == left + after.len() + right
 }
 
-/// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
-pub fn class(b: &[u8]) -> Result<Option<Hash>, String> {
-    let mut r = R { b, i: 8 };
+// The caller checks the entire output tree and the changed class's visible
+// API. Recover one old literal in memory, then prove the exact old source
+// digest and both body checks. An annotation on the class is fine. An edit
+// to its arguments or to any other declaration must fail.
+pub fn metro_string_edit(current: &str, previous_digest: &str, old_class: &[u8], new_class: &[u8]) -> bool {
+    let Some((before, after, string)) = changed_constant(old_class, new_class) else { return false; };
+    // The keyword is not a prefix test: an @Inject constructor is common.
+    if current.as_bytes().split(|&b| !is_word(b)).any(|w| w == b"const") { return false; }
+    let quoted = format!("\"{after}\"");
+    let mut matches = current.match_indices(&quoted);
+    let Some((at, _)) = matches.next() else { return false; };
+    let Some((prefix, method)) = current[..at].strip_suffix("(): String = ").and_then(|s| s.rsplit_once("fun ")) else { return false };
+    if matches.next().is_some() || !identifier(method) || prefix.as_bytes().last().is_some_and(|&b| is_word(b))
+        || !current[at + quoted.len()..].split('\n').next().unwrap().trim().is_empty() { return false; }
+    let mut old = current.to_owned();
+    old.replace_range(at + 1..at + 1 + after.len(), before);
+    if &blake3::hash(old.as_bytes()).to_hex()[..32] != previous_digest { return false; }
+    let Some((a, b)) = body_string_edit(&old, current) else { return false; };
+    a == before && b == after && metro_bodies(old.as_bytes()).is_some_and(|key| metro_bodies(current.as_bytes()) == Some(key))
+        && single_string_load(old_class, string, method.as_bytes()).is_some()
+}
+
+// The first differing pool entry must be a Utf8 followed by its String.
+// All other bytes (including the instructions using this entry) must match.
+fn changed_constant<'a, 'b>(old: &'a [u8], new: &'b [u8]) -> Option<(&'a str, &'b str, u16)> {
+    let mut r = R { b: old, i: 8 };
+    let n = usize::from(r.u2().ok()?);
+    let mut i = 1;
+    while i < n {
+        match r.u1().ok()? {
+            1 => {
+                let start = r.i;
+                let len = r.u2().ok()? as usize;
+                let text = r.take(len).ok()?;
+                if new.get(start..r.i) == Some(&old[start..r.i]) { i += 1; continue; }
+                if i + 1 >= n || old[..start] != *new.get(..start)? { return None; }
+                let mut next = R { b: new, i: start };
+                let size = next.u2().ok()? as usize;
+                let candidate = next.take(size).ok()?;
+                if old[r.i..] != new[next.i..] || r.u1().ok()? != 8 || usize::from(r.u2().ok()?) != i {
+                    return None;
+                }
+                return Some((std::str::from_utf8(text).ok()?, std::str::from_utf8(candidate).ok()?, (i + 1) as u16));
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4).ok()?; }
+            5 | 6 => { r.take(8).ok()?; i += 1; }
+            7 | 8 | 16 | 19 | 20 => { r.take(2).ok()?; }
+            15 => { r.take(3).ok()?; }
+            _ => return None,
+        }
+        i += 1;
+    }
+    None
+}
+
+// The byte comparison fixes every index and instruction in both classes.
+// A shared constant could still change two methods at once. Require the
+// named method to load it and return immediately, and rule out other uses.
+fn single_string_load(b: &[u8], string: u16, method: &[u8]) -> Option<()> {
+    let mut r = R { b, i: 0 };
+    if r.u4().ok()? != 0xcafebabe { return None; }
+    r.take(4).ok()?;
+    let (utf, pool) = class_pool(&mut r).ok()?;
+    let text = (string - 1).to_be_bytes();
+    // Only the verified String may reference this Utf8 in the pool.
+    for (i, &(tag, p)) in pool.iter().enumerate() {
+        if i == usize::from(string) { continue; }
+        if matches!(tag, 7 | 8 | 12 | 16 | 19 | 20) && b[p..p + 2] == text
+            || tag == 12 && b[p + 2..p + 4] == text { return None; }
+    }
+    let name = |i: u16| utf.get(usize::from(i)).copied().filter(|s| !s.is_empty() && i != string - 1);
+    let [hi, lo] = string.to_be_bytes();
+    let narrow = [0x12, lo];
+    let wide = [0x13, hi, lo];
+    // Attribute references (including ConstantValue and bootstrap arguments)
+    // are u2. False matches in opaque data or instruction operands decline.
+    let other = |data: &[u8]| data.windows(2).any(|w| w == text || w == [hi, lo]);
+    r.take(6).ok()?; // access, this, super
+    let interfaces = r.u2().ok()?;
+    r.take(2 * usize::from(interfaces)).ok()?;
+    let mut found = false;
+    for part in ["field", "method", "class"] {
+        let count = if part == "class" { 1 } else { r.u2().ok()? };
+        for _ in 0..count {
+            let target = if part == "class" { false } else {
+                r.u2().ok()?;
+                let member = name(r.u2().ok()?)?;
+                let desc = name(r.u2().ok()?)?;
+                part == "method" && member == method && desc == b"()Ljava/lang/String;"
+            };
+            for _ in 0..r.u2().ok()? {
+                let (attr, data) = r.attribute().ok()?;
+                if name(attr)? != b"Code" {
+                    if other(data) { return None; }
+                    continue;
+                }
+                if part != "method" { return None; }
+                let mut code = R { b: data, i: 4 }; // max_stack, max_locals
+                let size = code.u4().ok()? as usize;
+                let insns = code.take(size).ok()?;
+                if target {
+                    if found || !((hi == 0 && insns == [0x12, lo, 0xb0]) || insns == [0x13, hi, lo, 0xb0]) { return None; }
+                    found = true;
+                } else if hi == 0 && insns.windows(2).any(|w| w == narrow) || insns.windows(3).any(|w| w == wide) {
+                    return None;
+                }
+                let handlers = code.u2().ok()?;
+                if target && handlers != 0 { return None; }
+                code.take(8 * usize::from(handlers)).ok()?;
+                for _ in 0..code.u2().ok()? {
+                    let (attr, data) = code.attribute().ok()?;
+                    if !matches!(name(attr)?, b"LineNumberTable" | b"StackMapTable") && other(data) { return None; }
+                }
+                if code.i != data.len() { return None; }
+            }
+        }
+    }
+    (found && r.i == b.len()).then_some(())
+}
+
+fn class_pool<'a>(r: &mut R<'a>) -> Result<(Vec<&'a [u8]>, Vec<(u8, usize)>), String> {
     let n = r.u2()? as usize; let mut utf: Vec<&[u8]> = vec![&[]; n]; let mut at = vec![(0u8, 0usize); n]; let mut k = 1;
     while k < n {
         let t = r.u1()?; at[k] = (t, r.i);
         match t { 1 => { let l = r.u2()? as usize; utf[k] = r.take(l)?; } 3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4)?; } 5 | 6 => { r.take(8)?; k += 1; } 7 | 8 | 16 | 19 | 20 => { r.take(2)?; } 15 => { r.take(3)?; } _ => return Err(format!("unknown constant {t}")) }
         k += 1;
     }
+    Ok((utf, at))
+}
+
+/// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
+pub fn class(b: &[u8]) -> Result<Option<Hash>, String> {
+    let mut r = R { b, i: 8 };
+    let (utf, at) = class_pool(&mut r)?;
     let u = |i: u16| utf.get(i as usize).copied().unwrap_or(&[]);
     // A constant by what it says, not by its number, which moves with every edit.
     let konst = |h: &mut Hasher, i: u16| { let (t, p) = at.get(i as usize).copied().unwrap_or((0, 0)); h.update(&[t]); match t { 1 => { h.update(utf[i as usize]); } 7 | 8 => { h.update(u(u16::from_be_bytes([b[p], b[p + 1]]))); } 3 | 4 => { h.update(&b[p..p + 4]); } 5 | 6 => { h.update(&b[p..p + 8]); } _ => {} } h.update(&[0]); };
@@ -754,6 +931,11 @@ fn el_refs(r: &mut R, out: &mut Vec<u16>) -> Result<(), String> {
 struct R<'a> { b: &'a [u8], i: usize }
 impl<'a> R<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> { let s = self.b.get(self.i..self.i + n).ok_or("the class file ends too early")?; self.i += n; Ok(s) }
+    fn attribute(&mut self) -> Result<(u16, &'a [u8]), String> {
+        let name = self.u2()?;
+        let len = self.u4()? as usize;
+        Ok((name, self.take(len)?))
+    }
     fn u1(&mut self) -> Result<u8, String> { Ok(self.take(1)?[0]) }
     fn u2(&mut self) -> Result<u16, String> { let s = self.take(2)?; Ok(u16::from_be_bytes([s[0], s[1]])) }
     fn u4(&mut self) -> Result<u32, String> { let s = self.take(4)?; Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) }
@@ -832,6 +1014,82 @@ mod tests {
         }
     }
 
+    // A minimal class with one or two methods returning the same pool entry.
+    fn literal_class(s: &str, wide: bool, shared: bool, descriptor: &str) -> Vec<u8> {
+        let mut b = b"\xca\xfe\xba\xbe\0\0\0=".to_vec();
+        let string = if wide { 256u16 } else { 11 };
+        b.extend((string + 1).to_be_bytes());
+        let utf = |b: &mut Vec<u8>, text: &str| {
+            b.push(1);
+            b.extend((text.len() as u16).to_be_bytes());
+            b.extend(text.as_bytes());
+        };
+        for name in ["C", "java/lang/Object", "Code", "toString", "stable", descriptor, "unused"] {
+            utf(&mut b, name);
+        }
+        b.extend([7, 0, 1, 7, 0, 2]); // #8 C, #9 Object
+        for _ in 11..string { b.extend([3, 0, 0, 0, 0]); }
+        utf(&mut b, s);
+        b.push(8);
+        b.extend((string - 1).to_be_bytes());
+        b.extend([0, 33, 0, 8, 0, 9, 0, 0, 0, 0, 0, 1 + u8::from(shared)]);
+        let len = if wide { 4 } else { 3 };
+        for name in 4..=4 + u8::from(shared) {
+            b.extend([0, 1, 0, name, 0, 6, 0, 1, 0, 3, 0, 0, 0, 12 + len]);
+            b.extend([0, 1, 0, 1, 0, 0, 0, len]);
+            if wide { b.extend([0x13, 1, 0]); } else { b.extend([0x12, 11]); }
+            b.extend([0xb0, 0, 0, 0, 0]);
+        }
+        b.extend([0, 0]);
+        b
+    }
+
+    #[test]
+    fn metro_literal_requires_one_load_in_the_named_string_method() {
+        let old = "class C { override fun toString(): String = \"old\"\nfun stable(): String = Flags.VALUE\n}";
+        let valid = |src: &str, wide, shared, desc: &str| {
+            let digest = blake3::hash(src.as_bytes()).to_hex();
+            super::metro_string_edit(&src.replace("old", "edited"), &digest[..32],
+                &literal_class("old", wide, shared, desc), &literal_class("edited", wide, shared, desc))
+        };
+        for wide in [false, true] {
+            let desc = "()Ljava/lang/String;";
+            assert!(valid(old, wide, false, desc));
+            assert!(!valid(old, wide, true, desc));
+            assert!(!valid(&old.replace("toString", "other"), wide, false, desc));
+            assert!(!valid(old, wide, false, "()Ljava/lang/Object;"));
+        }
+    }
+
+    #[test]
+    fn metro_literal_must_recover_the_whole_source_and_leave_declarations_alone() {
+        let class = |s: &str| literal_class(s, false, false, "()Ljava/lang/String;");
+        let valid = |old: &str, new: &str, a: &[u8], b: &[u8]| {
+            let digest = blake3::hash(old.as_bytes()).to_hex();
+            super::metro_string_edit(new, &digest[..32], a, b)
+        };
+        let (a, b) = (class("old"), class("edited"));
+        let old = r#"@Binding class C @Inject constructor() { override fun toString(): String = "old"
+}"#;
+        let new = old.replace("old", "edited");
+        assert!(valid(old, &new, &a, &b));
+        assert!(!valid(old, &format!("{new} "), &a, &b));
+        assert!(!valid(old, &new, &class("other"), &b));
+        assert!(!valid(old, &new, &a, &class("other")));
+        assert!(!valid(old, &new, &a, &[b.as_slice(), &[1]].concat()));
+        for src in [
+            r#"@Binding("old") class C { fun f(): String = "other" }"#,
+            r#"fun f() { @Label("old") val n = 1 }"#,
+            r#"fun f(x: String = "old") { print(x) }"#,
+            r#"inline fun f(): String = "old""#,
+            r#"const val TAG = "old""#,
+            r#"fun f(): String = "old" + "edited""#,
+            r#"fun f(): String = "old $name""#,
+        ] {
+            assert!(!valid(src, &src.replace("old", "edited"), &a, &b), "{src}");
+        }
+    }
+
     #[test]
     fn only_a_single_runtime_string_constant_can_change() {
         use super::only_string_changed;
@@ -860,15 +1118,12 @@ mod tests {
     }
 
     #[test]
-    fn only_simple_imported_delegates_and_typed_lazy_properties_are_classified() {
-        use super::delegated_types;
+    fn fragments_accept_only_property_delegates() {
         let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
             val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
-        assert_eq!(delegated_types(generated).unwrap(), ["other/Api"]);
         assert!(!super::only_property_delegates(generated));
         for src in ["val x by remember { state() }", "var x: String? by mutableStateOf(null)", "var x: Int by d"] {
             assert!(super::only_property_delegates(src), "{src}");
-            assert!(delegated_types(src).is_none());
         }
         for src in [
             r#"val text = "sorted by ${key.name}""#,
@@ -876,7 +1131,6 @@ mod tests {
             "fun read(by: Data) = by.name",
         ] {
             assert!(super::only_property_delegates(src), "{src}");
-            assert!(delegated_types(src).is_none());
         }
         for source in [
             "class Wrapper(x: Api): Api by x",
@@ -894,15 +1148,66 @@ mod tests {
             "class W(x: Api<String>) : Api<String> by x",
             "val x = \"${object : Api by a}\"",
         ] {
-            assert_eq!(delegated_types(source), None, "{source}");
             assert!(!super::only_property_delegates(source), "{source}");
         }
-        assert!(super::declares_type("interface /* embedded */ `Api`", "Api"));
-        assert!(super::declares_type("typealias Api = Local", "Api"));
-        assert!(!super::declares_type("interface ApiProvider { fun get(): Api }", "Api"));
+    }
+
+    #[test]
+    fn only_simple_delegates_and_typed_lazy_properties_are_classified() {
+        use super::{declared_types, delegates, header_names};
+        let api = Some(vec!["Api".to_string()]);
+        let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
+            val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
+        assert_eq!(delegates(generated), api);
+        assert_eq!(delegates("val repo by lazy { Repo() }"), Some(vec![]));
+        assert_eq!(delegates("class W(val x: Api) : Api by x { val n by lazy { 1 } }"), api);
+        assert_eq!(delegates("class Wrapper(x: Api): Api by x"), api);
+        assert_eq!(delegates("class W(x: Api) : Api by lazy { x }"), api);
+        // KotlinPoet still quotes words that were keywords once.
+        assert_eq!(delegates("import a.`impl`.Api\nclass W(x: Api) : Api by x"), api);
+        for source in [
+            "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
+            "class W(x: Api) : Foo, Api by x",
+            "class W(x: Api<String>) : Api<String> by x",
+            "val x = \"${object : Api by a}\"",
+        ] {
+            assert_eq!(delegates(source), None, "{source}");
+        }
+        let declared = |text| declared_types(text).into_iter().collect::<Vec<_>>();
+        assert_eq!(declared("interface /* embedded */ `Api`"), ["Api"]);
+        assert_eq!(declared("typealias Api = Local"), ["Api"]);
+        assert_eq!(declared("interface ApiProvider { fun get(): Api }"), ["ApiProvider"]);
+        let names = |text, name| header_names(text, name).unwrap().1.into_iter().collect::<Vec<_>>();
+        assert_eq!(names("interface A : B, c.D<E> { val f: F }\ninterface G : H", "A"), ["B", "D", "E", "c"]);
+        assert_eq!(names("typealias `A` = `B` // C", "A"), ["B"]);
+        assert_eq!(names("import x.Real as B\ninterface A : B {}", "A"), ["B", "Real"]);
+        assert!(names("interface A : B {}", "C").is_empty());
     }
     fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
+    #[test] fn frames_leave_out_ordinary_functions() {
+        let f = |code: &str| super::frame(&format!("package a\nimport b.Inject\nimport b.Other\n{code}"));
+        let same = |a: &str, b: &str| { assert!(f(a).is_some()); assert_eq!(f(a), f(b), "{a}\n{b}"); };
+        let differs = |a: &str, b: &str| assert_ne!(f(a), f(b), "{a}\n{b}");
+        same("", "/** new */ private suspend fun x(a: Other? = null): Int = a.b(1)\n");
+        same("@Inject class A(b: B) { val c = 1 }", "@Inject class A(b: B) {\n    override fun a(): C { return c { 1 } }\n    val c = 1 }");
+        same("class A", "class A\nfun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { x() }");
+        differs("@Inject class A(b: B)", "@Inject class A(b: B, c: C)");
+        differs("fun read(x: Int) { }", "fun read(@Inject x: Int) { }");
+        differs("fun read(x: Int) { }", "fun read(x: @Inject Int) { }");
+        differs("@Inject class A(b: B)", "class A(b: B)");
+        differs("interface A { fun a(): B }", "interface A { fun a(): C }");
+        differs("class A { @Provides fun a(): B { return B() } }", "class A { @Provides fun a(): C { return C() } }");
+        differs("class A { @Provides private fun a(): B { return B() } }", "class A { @Provides private fun a(): C { return C() } }");
+        differs("class A { @a.Provides(\"x\") /* y */ fun a(): B { return B() } }", "class A { }");
+        differs("fun a() { }", "fun a() { class Local }");
+        differs("fun a() = one()", "fun a() = two()");
+        // The import gives the annotation another meaning.
+        assert_ne!(super::frame("package a\nimport b.Inject\n@Inject class A"), super::frame("package a\nimport c.Inject\n@Inject class A"));
+        assert_ne!(super::frame("package a\nimport b.*\nclass A"), super::frame("package a\nimport c.*\nclass A"));
+        assert_eq!(super::frame("package a\nimport b.C\nclass A"), super::frame("package a\nimport d.E\nclass A"));
+        assert_eq!(super::frame("class A"), None);
+    }
     #[test] fn bodies_do_not_count() {
         same("fun a(): Int { return 1 }\nval x = 1", "fun a(): Int { return 2 + b { \"}${c { 1 }}\" } }\nval x = 1");
         same("class A { fun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { x() /* } */ } }", "class A { fun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { } }");

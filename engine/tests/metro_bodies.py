@@ -86,6 +86,7 @@ fun title(x: String): String {
     reference = "incremental Kotlin for Metro reference change"
     retry = "full compilation after Metro lookup check"
     full = "full compilation for module-wide Metro lookups"
+    outside = "incremental Kotlin for an edit outside Metro"
 
     def build(label, text, expect=None):
         if isinstance(text, tuple):
@@ -159,7 +160,7 @@ fun title(x: String): String {
              ("redirect alias", redirect, reference), ("wildcard", star, reference),
              ("switch wildcard", shift, reference), ("second wildcard", stars, reference),
              ("wildcard and rename", changed_stars, reference), ("explicit", explicit, reference),
-             ("signature", explicit.replace("count(x: Int)", "count(x: Int = 1)"), full)]
+             ("signature", explicit.replace("count(x: Int)", "count(x: Int = 1)"), outside)]
     results = [(label, text, build(label, text, accept)) for label, text, accept in edits]
     for label, text, outputs in results:
         shutil.rmtree(out)
@@ -212,6 +213,19 @@ class Child : Parent() {
         for label, text, outputs in results:
             shutil.rmtree(out)
             assert outputs == build("clean " + label, text), label
+
+        # Explicit and star imports both probe the implicit receiver.
+        write(src / "Extensions.kt", "package demo.extra\nfun String.decorateText() = trim()\n")
+        extension = """package demo.app
+import demo.extra.decorateText
+""" + ui + """fun Header() { println("extension") }
+fun String.render() { run { decorateText() } }
+"""
+        build("extension baseline", extension)
+        wildcard = extension.replace("extra.decorateText", "extra.*")
+        outputs = build("extension wildcard", wildcard, reference)
+        shutil.rmtree(out)
+        assert outputs == build("clean extension wildcard", wildcard)
 
         # A change of star import can alter a public signature with no
         # textual change at the declaration. Reject the entire attempt.

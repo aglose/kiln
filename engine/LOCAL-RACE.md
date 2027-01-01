@@ -26,8 +26,10 @@ With `-f small=true`, a systemd scope limits the race to two CPUs and
 both limits. The available memory sample still covers the whole host.
 Each job runs both release binaries and the project's own wrapper on the
 same hosted Ubuntu machine with JDK 21. The job summary ranks cases by
-candidate median seconds minus half the Gradle median. Positive values
-are time still to save. The percentage compares the candidate with the
+candidate median seconds minus a quarter of the fastest Gradle median
+for that edit. Positive values are time still to save. The pair count
+shows how often the candidate took at most 25% of that Gradle configuration's
+time in the same round. The percentage compares the candidate with the
 baseline, using the median of changes within pairs. The second table
 shows the execution order and every sample, including losses.
 
@@ -37,6 +39,9 @@ shows the execution order and every sample, including losses.
   [DuckDuckGo profiler's strict migration](PROFILING.md), the
   [five-module KotlinConf migration](KOTLINCONF.md) with the clean race's
   Android preview dependency scopes, and the dual-build HomeSafe revision.
+  HomeSafe enables Compose stability analysis only in Gradle here. Use
+  the [clean stability case](HOSTED-BENCHMARKS.md#what-is-not-equal)
+  to compare builds with the analyzer enabled in both tools.
   DuckDuckGo can restore the public CI job's wrapper, module downloads
   and verified Maven Central descriptors. A rate-limited import retries
   at most twice in a fresh checkout before timing begins.

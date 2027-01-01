@@ -32,6 +32,7 @@ mod licensee;
 mod moving;
 mod metro;
 mod symbols;
+mod native;
 mod ndkbuild;
 mod package;
 mod paparazzi;
@@ -530,7 +531,14 @@ fn write_lock(root: &Path, p: &mut tandoor_xdl::project::Project, old: &Lock, ap
     let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import", "included builds", "import scope"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } p.modules.retain(|m| before.contains(&m.path));
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
 }
-fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lock::FILE); match fs::read_to_string(&f) { Ok(t) => Lock::parse(&t).map(Some), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("{}: {e}", f.display())) } }
+fn read_lock(root: &Path) -> Result<Option<Lock>, String> {
+    let f = root.join(lock::FILE);
+    match fs::read_to_string(&f) {
+        Ok(t) => Lock::from_file(t).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", f.display())),
+    }
+}
 /// `tandoor.lock` as it must be for these build files and this variant. Tandoor finds the libraries itself when it is not so.
 fn locked(root: &Path, p: &mut tandoor_xdl::project::Project, app: &str, v: &str, how: &How, out: &Out) -> Result<Lock, String> {
     if !how.instrument.is_empty() {
@@ -772,6 +780,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
         v["settings"] = e.settings().json();
+        if let Some(stats) = e.native_d8().stats() { v["nativeD8"] = stats; }
         if !how.verify_args.is_empty() && r.is_ok() { v["incrementalVerified"] = true.into(); }
         if steps && r.is_ok() { v["libraryDexKeys"] = serde_json::json!(e.library_dex_keys()); }
         if let Some(path) = symbols { v["nativeSymbols"] = path.to_string_lossy().into_owned().into(); }
