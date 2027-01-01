@@ -55,7 +55,7 @@ class Tandoor:
         return self.root / ".tandoor/debug/app/app-debug.apk"
 
     def test_xml(self):
-        return self.root / ".tandoor/debug" / TEST_MODULE
+        return self.root / f".tandoor/debug/{TEST_MODULE}@test/results"
 
     def clean(self):
         shutil.rmtree(self.root / ".tandoor")
