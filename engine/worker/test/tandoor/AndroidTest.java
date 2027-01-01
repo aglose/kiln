@@ -17,12 +17,44 @@ public final class AndroidTest {
         for (var l : Files.readAllLines(Path.of(a[0]))) jars.put(Path.of(l).getFileName().toString().replaceFirst("-[0-9][^-]*(-jre)?\\.jar$", ""), l);
         android = a[1]; work = Files.createDirectories(Path.of(a[2]));
         test("lookup coverage", AndroidTest::lookupCoverage);
+        test("Kotlin compilation fanout", AndroidTest::fanout);
         test("Metro reference edits", AndroidTest::referenceEdits);
         test("transform", AndroidTest::transform); test("transform again", AndroidTest::transformAgain); test("transform a jar", AndroidTest::transformJar); test("hilt", AndroidTest::hilt);
         test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
         test("library manifest", AndroidTest::libraryManifest); test("application manifest", AndroidTest::appManifest);
         test("profileable manifest", AndroidTest::profileableManifest);
         System.out.println(passed + " checks passed, " + failed + " failed"); System.exit(failed == 0 ? 0 : 1);
+    }
+
+    static void fanout() {
+        Path root = work.toAbsolutePath().resolve("project");
+        String core = root.resolve("src files/Core.kt").toString();
+        String user = root.resolve("User.kt").toString();
+        String generated = root.resolve("../out/Helper.kt").normalize().toString();
+        var in = new Msg().put("root", root.toString()).put("source", core)
+                .put("source", user).put("source", generated);
+        var report = new Kotlin.Fanout(in);
+        var out = new Msg();
+        report.debug("Compile iteration:");
+        report.debug("  src files/Core.kt <- was modified");
+        report.save(out);
+        check("no summary is not zero files", out.m.isEmpty());
+        String prefix = "[KOTLIN] compile iteration: ";
+        String rel = root.relativize(Path.of(core)).toString();
+        report.debug(prefix + rel);
+        report.debug(prefix + "User.kt, " + rel + ", " + root.relativize(Path.of(generated)));
+        report.save(out);
+        check("repeated input across rounds", out.one("rounds").equals("2")
+                && out.all("round-size").equals(List.of("1", "3"))
+                && out.all("compiled").equals(List.of(core, user, generated)));
+        out = new Msg();
+        report.debug(prefix + "unknown.kt");
+        report.save(out);
+        check("incomplete evidence", out.m.isEmpty());
+        var ambiguous = new Kotlin.Fanout(in.put("source", root.resolve("User.kt, User.kt").toString()));
+        ambiguous.debug(prefix + "User.kt, User.kt");
+        ambiguous.save(out);
+        check("ambiguous summary", out.m.isEmpty());
     }
 
     static void lookupCoverage() throws Exception {
@@ -165,6 +197,43 @@ public final class AndroidTest {
         check("remove both stars", drop.save(saved, true, sources));
         check("retire only wildcard probes", Arrays.equals(baseline, Files.readAllBytes(saved)));
 
+        // An implicit receiver lookup survives the change from an
+        // explicit extension import to a star. It must already be present.
+        var extension = new Names();
+        extension.recordLookup("Screen.kt", "one", null, "decorate");
+        extension.recordLookup("Screen.kt", "ui.Sheet", null, "decorate");
+        extension.recordLookup("Graph.kt", "demo", null, "graph");
+        extension.save(saved, false, sources);
+        byte[] explicit = Files.readAllBytes(saved);
+        for (String mode : List.of("new receiver", "missing receiver", "missing package", "missing import", "ok")) {
+            var ic = new Names(new Msg().put("verify-metro", "true").put("modified", "Screen.kt")
+                .put("rename-file", "Screen.kt").put("rename-package", "demo").put("rename-from", "*").put("rename-to", "*one")
+                .put("rename-file", "Screen.kt").put("rename-package", "demo").put("rename-from", "one.decorate").put("rename-to", "decorate"));
+            if (!mode.equals("missing receiver")) ic.recordLookup("Screen.kt", "ui.Sheet", null, "decorate");
+            if (!mode.equals("missing package")) ic.recordLookup("Screen.kt", "demo", null, "decorate");
+            if (!mode.equals("missing import")) ic.recordLookup("Screen.kt", "one", null, "decorate");
+            if (mode.equals("new receiver")) ic.recordLookup("Screen.kt", "ui.Other", null, "decorate");
+            check("extension star " + mode, ic.save(saved, true, sources) == mode.equals("ok"));
+            if (!mode.equals("ok")) check("failed star is atomic", Arrays.equals(explicit, Files.readAllBytes(saved)));
+        }
+        extension.recordLookup("Screen.kt", "demo", null, "decorate");
+        byte[] accepted = Files.readAllBytes(saved);
+        extension.save(saved, false, sources);
+        check("keep receiver and add package probe", Arrays.equals(accepted, Files.readAllBytes(saved)));
+
+        for (String scope : List.of("kotlin.String", "demo.Title")) {
+            var previous = new Names();
+            previous.recordLookup("Screen.kt", scope, null, "lowercase");
+            previous.recordLookup("Graph.kt", "demo", null, "graph");
+            previous.save(saved, false, sources);
+            var call = new Names(new Msg().put("verify-metro", "true").put("modified", "Screen.kt")
+                .put("ledger-source", "Screen.kt").put("ledger-source", "Graph.kt")
+                .put("rename-file", "Screen.kt").put("rename-package", "demo")
+                .put("rename-from", "lowercase").put("rename-to", "toString"));
+            call.recordLookup("Screen.kt", scope, null, "toString");
+            check("isolated call on " + scope, call.save(saved, true, sources) == scope.equals("kotlin.String"));
+        }
+
         // A partial compile can omit graph reads even in files it recompiles
         // unchanged. An edited second file cannot establish that omission.
         var files = Set.of("Screen.kt", "Other.kt", "Graph.kt");
@@ -193,6 +262,26 @@ public final class AndroidTest {
         check("shared graph lookup restored", Arrays.binarySearch(aliased, Names.hash("graph", "SharedService")) >= 0);
         check("old receiver probe retired", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Widget")) < 0);
         check("new receiver probe saved", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Item")) >= 0);
+
+        // Changing a parameter type is not evidence that an ordinary read
+        // shared by all sources can be copied into the new row.
+        for (String mode : List.of("silent", "ordinary", "new witness read", "whole", "ok")) {
+            full.save(saved, false, files);
+            byte[] original = Files.readAllBytes(saved);
+            var sig = new Names(new Msg().put("verify-metro", "true")
+                .put("modified", "Screen.kt").put("modified", "Other.kt").put("witness", "Other.kt"));
+            sig.recordLookup("Other.kt", "demo", null, "Widget");
+            if (!mode.equals("silent")) sig.recordLookup("Screen.kt", "demo", null, "NewType");
+            if (!mode.equals("ordinary") && !mode.equals("silent")) sig.recordLookup("Screen.kt", "demo", null, "Widget");
+            if (mode.equals("new witness read")) sig.recordLookup("Other.kt", "demo", null, "NewType");
+            if (mode.equals("whole")) sig.recordLookup("Graph.kt", "demo", null, "Widget");
+            check("signature evidence " + mode, sig.save(saved, true, files) == mode.equals("ok"));
+            if (!mode.equals("ok")) check("rejected signature is atomic", Arrays.equals(original, Files.readAllBytes(saved)));
+        }
+        row = Names.load(saved).get("Screen.kt");
+        check("signature retains witnessed plugin read", Arrays.binarySearch(row, Names.hash("graph", "SharedService")) >= 0);
+        check("signature retires receiver", Arrays.binarySearch(row, Names.hash("base.Parent", "Widget")) < 0);
+        check("signature records new type", Arrays.binarySearch(row, Names.hash("demo", "NewType")) >= 0);
     }
 
     // --- transform

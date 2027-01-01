@@ -66,11 +66,15 @@ final class Names implements CompilerLookupTracker {
     private final Map<String, Edits> edits = new HashMap<>();
     private Set<String> modified = Set.of();
     private final boolean verify;
+    private final boolean isolatedCall;
+    private List<String> witnesses = List.of();
 
-    Names() { verify = false; }
+    Names() { verify = isolatedCall = false; }
     Names(Msg in) {
         verify = in.on("verify-metro");
+        isolatedCall = !in.all("ledger-source").isEmpty();
         if (verify) modified = Set.copyOf(in.all("modified"));
+        witnesses = in.all("witness");
         var files = in.all("rename-file");
         for (int i = 0; i < files.size(); i++) {
             edits.computeIfAbsent(files.get(i), k -> new Edits()).add(new Change(
@@ -118,11 +122,12 @@ final class Names implements CompilerLookupTracker {
 
     // Compare against the original row throughout. A swap, fan-out or
     // repeated use must not depend on the order of the substitutions.
-    private static boolean explain(Change change, Edits edit, long[] old, Set<Long> allowed) {
+    private boolean explain(Change change, Edits edit, long[] old, Set<Long> allowed) {
         var scopes = edit.scopes.get(change.target());
         if (scopes.isEmpty() || scopes.stream().anyMatch(Names::plugin)) return false;
         String from = change.from(), to = change.to();
         int a = from.lastIndexOf('.'), b = to.lastIndexOf('.');
+        if (isolatedCall && (a >= 0 || b >= 0 || edit.probes != null)) return false;
         if (change.alias() && a >= 0) {
             String owner = from.substring(0, a);
             long declaration = hash(owner, change.target());
@@ -148,7 +153,18 @@ final class Names implements CompilerLookupTracker {
                 after = new HashSet<>(after);
                 after.add(change.pkg());
             }
-            if (!scopes.equals(after) || before.stream().anyMatch(Names::plugin)) return false;
+            if (before.stream().anyMatch(Names::plugin) || !scopes.containsAll(after)) return false;
+            if (!scopes.equals(after)) {
+                // Replacing an explicit extension import with its package's
+                // star keeps probes on implicit receivers. Require the same
+                // spelling and prior reads. Never authorize a receiver delta.
+                if (a < 0 || b >= 0 || !change.oldLocal().equals(to) || !from.endsWith("." + to)
+                        || !edit.oldStars.isEmpty() || !edit.newStars.equals(before)) return false;
+                for (String scope : scopes) if (!after.contains(scope)) {
+                    long probe = hash(scope, to);
+                    if (GRAPH.contains(probe) || Arrays.binarySearch(old, probe) < 0) return false;
+                }
+            }
             for (String scope : before) {
                 long source = hash(scope, from.substring(a + 1));
                 if (GRAPH.contains(source) || Arrays.binarySearch(old, source) < 0) return false;
@@ -165,6 +181,7 @@ final class Names implements CompilerLookupTracker {
         // change package probes as well as the CharSequence receiver read.
         boolean string = scopes.contains("kotlin.String")
             && Arrays.binarySearch(old, hash("kotlin.String", from)) >= 0;
+        if (isolatedCall && !string) return false;
         // For a simultaneous rename and star change the old spelling
         // may no longer occur in any lookup. Verify the non-star scopes
         // normally and account for the retired probes independently.
@@ -264,6 +281,48 @@ final class Names implements CompilerLookupTracker {
         return true;
     }
 
+    // The edit may change what ordinary code looks up. Names that all files of the
+    // last whole compile share include what plugins read without a location. A
+    // partial compile misses some of them, so the compiled files keep them all.
+    // An unchanged file reads what it did before. Anything new in its row comes
+    // from a plugin and concerns every file, so the whole module is needed.
+    private boolean verifyOutside(Map<String, long[]> previous, Set<String> sources, Map<String, long[]> updates) {
+        if (!sources.containsAll(previous.keySet()) || !of.keySet().containsAll(modified)) return false;
+        for (String path : sources) if (path.endsWith(".kt") && !previous.containsKey(path)) return false;
+        Set<Long> every = null;
+        for (long[] row : previous.values()) {
+            if (row == UNKNOWN) return false;
+            if (row.length == 0) continue;
+            if (every == null) every = Arrays.stream(row).boxed().collect(java.util.stream.Collectors.toSet());
+            else every.removeIf(h -> Arrays.binarySearch(row, h) < 0);
+        }
+        if (every == null || every.isEmpty()) return false;
+        // Common ordinary references can disappear too. Only an independent
+        // omission in an unchanged file is evidence for a missing plugin read.
+        var omitted = new HashSet<Long>();
+        for (String path : witnesses) {
+            var fresh = of.get(path);
+            var old = previous.get(path);
+            if (fresh == null || old == null) return false;
+            for (long h : fresh) if (Arrays.binarySearch(old, h) < 0) return false;
+            for (long h : old) if (!fresh.contains(h)) {
+                if (!every.contains(h)) return false;
+                omitted.add(h);
+            }
+        }
+        for (var entry : of.entrySet()) {
+            var row = new HashSet<>(entry.getValue());
+            if (!previous.containsKey(entry.getKey()) || row.isEmpty()) return false;
+            for (long h : every) if (!row.contains(h)) {
+                if (of.size() == previous.size() || !(omitted.contains(h) || GRAPH.contains(h))) return false;
+                row.add(h);
+            }
+            var values = row.stream().mapToLong(x -> x).sorted().toArray();
+            if (!Arrays.equals(values, previous.get(entry.getKey()))) updates.put(entry.getKey(), values);
+        }
+        return true;
+    }
+
     // Some compilers emit no lookups for a file that only declares enum
     // entries or literal strings. Recognize only a closed grammar. Reject
     // imports, interpolation, type references, annotations and nested comments.
@@ -318,7 +377,7 @@ final class Names implements CompilerLookupTracker {
         if (merge) all.putAll(load(to));
         if (verify) {
             var updates = new HashMap<String, long[]>();
-            if (!merge || !verifyMetro(all, sources, updates)) return false;
+            if (!merge || !(witnesses.isEmpty() ? verifyMetro(all, sources, updates) : verifyOutside(all, sources, updates))) return false;
             // Keep the original bytes and mtime on lookup-neutral edits.
             if (updates.isEmpty()) return true;
             all.putAll(updates);

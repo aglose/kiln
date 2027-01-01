@@ -355,9 +355,19 @@ impl Engine {
     }
     /// The compiled resources of a library, or nothing if it has none.
     pub fn library_resources(&self, name: &str) -> Res<Option<PathBuf>> {
-        let l = self.library(name)?; let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) }; if android(list_res(res))?.is_empty() { return Ok(None); }
+        let l = self.library(name)?;
+        let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) };
         let pseudo = self.pseudo_locales();
-        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2"), pseudo.to_string()]); Ok(Some(self.shared_step(&format!("{name} res"), "resources", &key, |d| android(self.aapt()?.compile_aar_resources(res, &d.join("res.zip"), pseudo)).map(|_| ()))?.join("res.zip")))
+        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2"), pseudo.to_string()]);
+        // The unpack directory is keyed by the AAR contents. Only nonempty,
+        // validated resource sets produce an archive, published atomically.
+        let archive = self.shared_path("resources", &key).join("res.zip");
+        if archive.is_file() { return Ok(Some(archive)); }
+        if android(list_res(res))?.is_empty() { return Ok(None); }
+        self.shared_step(&format!("{name} res"), "resources", &key, |d| {
+            android(self.aapt()?.compile_aar_resources(res, &d.join("res.zip"), pseudo)).map(|_| ())
+        })?;
+        Ok(Some(archive))
     }
 
     pub fn manifest(&self, m: &Module) -> Res {
@@ -805,12 +815,17 @@ impl Engine {
         if m.path == app.path && hilt && app.features.firebase_performance { q = q.with("together", "true"); }
         // Hilt and Firebase ask for superclasses, also those in other modules.
         let mut libs = self.parts(app)?.1; for f in self.features(app)? { libs.extend(self.parts(f)?.1); } let looks = hilt || app.features.firebase_performance; let mut k = vec![k]; k.extend(folders.iter().map(|d| s(d)));
-        if looks { k.push(self.hierarchy(below)?); k.extend(libs.iter().map(|l| self.sum(l))); } let r = Rec { key: hash(k), files, ..Default::default() }; let joined = self.debuggable(app);
+        if looks { k.push(self.hierarchy(below)?); k.extend(libs.iter().map(|l| self.sum(l))); } let mut r = Rec { key: hash(k), files, ..Default::default() }; let joined = self.debuggable(app);
         // D8 writes no dependency graph for a module without classes. Only reuse
         // that state while it stays empty. Adding the first class needs a full run.
         let old = self.rec(&step).filter(|o| o.key == r.key && each.is_dir() && (!joined || out.is_dir()) &&
             if o.files.is_empty() { r.files.is_empty() } else { !r.files.is_empty() && (!joined || graph.is_file()) });
-        if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
+        if let Some(previous) = old.as_ref().filter(|o| o.files == r.files) {
+            if let Some(warnings) = &previous.dex_warnings { warnings.replay(&at, &mut self.notes.lock().unwrap()); }
+            return Ok(());
+        }
+        let reusable = |o: &Rec| o.dex_warnings.as_ref().is_none_or(|w| w.can_update(o, &r));
+        let old = old.filter(reusable);
         let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?;
         let parts = ["dex-classes", "dex", "dex-graph"];
         let mut action = None;
@@ -818,6 +833,9 @@ impl Engine {
         if (old.is_none() || !joined) && !r.files.is_empty() {
             if let Some(mut k) = self.jvm_action("dex") {
                 k.add("request", [&request, &joined.to_string(), q.get("together").unwrap_or("")]);
+                // Diagnostics include the module and class folder. Keep
+                // them local to the same origins across checkout roots.
+                if joined { k.add("origins", folders.iter().map(|d| s(d.strip_prefix(&self.dir).unwrap_or(d)))); }
                 if looks {
                     k.add("around", [self.hierarchy(below)?].into_iter().chain(libs.iter().map(|l| self.sum(l))));
                     for f in &self.sdk(self.a(app)?)?.full { k.add("boot", [self.hashes.of(f)?.to_hex().as_str()]); }
@@ -831,7 +849,10 @@ impl Engine {
                 action = Some(k.done());
             }
         }
-        if self.recall(&step, action.as_ref(), &at, &parts)?.is_some() { self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(()); }
+        if let Some(hit) = self.recall(&step, action.as_ref(), &at, &parts)? {
+            if joined { r.dex_warnings = hit.dex_warnings; }
+            self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(());
+        }
         let mut old = old;
         let mut seeded = false;
         if old.is_none() {
@@ -839,7 +860,7 @@ impl Engine {
                 if let Some((seed_dir, seed, tree)) = self.peek_seed("dex", sk) {
                     let changed_count = seed.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>()
                         .into_iter().filter(|n| seed.files.get(*n) != r.files.get(*n)).count();
-                    if changed_count > 0 && changed_count * 4 <= r.files.len()
+                    if reusable(&seed) && changed_count > 0 && changed_count * 4 <= r.files.len()
                         && seed_dir.join("dex-classes").is_dir() && seed_dir.join("dex-graph").is_file()
                         && self.restore_seed(&seed_dir, &at, &parts, &tree)
                     {
@@ -851,12 +872,54 @@ impl Engine {
             }
         }
         // An application for users is made in one piece in the end, so there is nothing to gain from doing single classes, and what they leave behind would stay.
-        if let Some(o) = old.as_ref().filter(|_| joined) { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
+        if let Some(o) = old.as_ref().filter(|_| joined) {
+            let mut changed = o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>();
+            changed.retain(|n| o.files.get(*n) != r.files.get(*n));
+            if o.dex_warnings.is_some() {
+                // Include enough real inputs to follow the same D8 scheduling
+                // path as the clean build. Let D8 update their graph as usual.
+                crate::dex_warnings::complete_batch(&r, &mut changed);
+            }
+            q = q.all("changed", changed.into_iter().map(String::as_str));
+        } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
         if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
+        let mut retained = BTreeSet::new();
         let mut notes = vec![];
-        for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { notes.extend(self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?.notes); }
+        for d in &folders { q = q.with("in", s(d)); }
+        fs::create_dir_all(&each).map_err(err(&each))?;
+        if !r.files.is_empty() {
+            let previous = old.as_mut().and_then(|o| o.dex_warnings.take());
+            if previous.is_some() { q = q.with("trackWarnings", "true"); }
+            q = q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2");
+            // A first metadata failure may arrive on a partial edit. Its
+            // scheduling mode is unknown until a complete invocation.
+            let retry = (joined && previous.is_none() && q.get("changed").is_some()).then(|| q.clone());
+            let mut answer = self.call_unpublished(q)?;
+            if joined {
+                let collect = |a: &crate::worker::Answer| crate::dex_warnings::Metadata::collect(&at, a.notes.iter().map(|n| n.text.as_str()));
+                r.dex_warnings = collect(&answer);
+                if let Some(mut full) = retry.filter(|_| r.dex_warnings.is_some() && answer.msg.get("full") == Some("false")) {
+                    full.0.retain(|(k, _)| k != "changed");
+                    answer = self.call_unpublished(full)?;
+                    r.dex_warnings = collect(&answer);
+                }
+                if let Some(mut kept) = previous.filter(|_| answer.msg.get("full") == Some("false")) {
+                    kept.retain(&answer.msg.list("rechecked").collect());
+                    if !kept.is_empty() {
+                        kept.replay(&at, &mut retained);
+                        self.notes.lock().unwrap().extend(retained.iter().cloned());
+                        if let Some(fresh) = r.dex_warnings.take() { kept.extend(*fresh); }
+                        r.dex_warnings = Some(kept);
+                    }
+                }
+            }
+            self.publish_warnings(&answer);
+            notes.extend(answer.notes);
+        }
         if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
-        self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text));
+        // A local seed can populate an exact action entry. Its diagnostics
+        // include unchanged classes as well as those D8 just checked.
+        self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text).chain(retained));
         if old.is_none() && !seeded {
             if let Some(sk) = &seed_key {
                 self.save_seed("dex", sk, &at, &parts, &r);
@@ -1528,6 +1591,45 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn library_resource_hits_follow_the_aar_contents() {
+        let root = std::env::temp_dir().join(format!("tandoor-aar-res-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        write(&root.join("app/tandoor.xdl"), br#"androidApplication {
+          namespace "sample.app"
+          applicationId "sample.app"
+          compileSdk 36
+          minSdk 24
+        }"#).unwrap();
+        let project = || tandoor_xdl::load(&root, &[]).unwrap();
+        let p = project();
+        let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
+        let mut store = Store::open();
+        store.dir = root.join("store");
+        let mut e = Engine::open_in(p, Lock::default(), v, ":app", Arc::new(store), root.join("out")).unwrap();
+        let name = "./local.aar";
+        let replace = |file: &str| {
+            let entries = BTreeMap::from([
+                ("AndroidManifest.xml".into(), br#"<manifest package="sample.lib"/>"#.to_vec()),
+                (file.into(), b"<resources/>".to_vec()),
+            ]);
+            write(&root.join(name), &tandoor_android::aar::write_deterministic_zip(&entries).unwrap()).unwrap();
+        };
+        replace("res/values/strings.xml");
+        let key = hash([e.sum(name), e.tool_sum("aapt2"), e.pseudo_locales().to_string()]);
+        let zip = e.shared("resources", &key, |d| write(&d.join("res.zip"), b"cached")).unwrap().join("res.zip");
+        assert_eq!(e.library_resources(name).unwrap(), Some(zip));
+        // Replacing a project-local archive must still validate its new files,
+        // even when the old archive is available in the shared store.
+        replace("res/invalid/strings.xml");
+        e.again(project(), Lock::default(), ":app").unwrap();
+        assert!(e.library_resources(name).unwrap_err().contains("not a kind of resource folder"));
+        replace("res/values/.ignored");
+        e.again(project(), Lock::default(), ":app").unwrap();
+        assert_eq!(e.library_resources(name).unwrap(), None);
+        remove(&root).unwrap();
     }
 
     #[test]
