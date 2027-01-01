@@ -1397,11 +1397,13 @@ impl Engine {
                 hash(std::iter::once(request).chain(jars))
             })
         } else { None };
+        let mut kept_snapshot = None;
         let restored = if hit.is_none() && !seeded {
             if let Some(key) = key.as_ref().filter(|_| can_restore) {
                 let warnings = self.kotlin_history.lock().unwrap().restore(&at, key)?;
-                if let Some(warnings) = warnings {
+                if let Some((warnings, snap)) = warnings {
                     self.notes.lock().unwrap().extend(warnings);
+                    kept_snapshot = snap;
                     true
                 } else { false }
             } else { false }
@@ -1421,11 +1423,14 @@ impl Engine {
         let mut cache_notes = None;
         let mut edit_tools = None;
         if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
-            edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
+            if let Some((tools, snap)) = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())? { (edit_tools, kept_snapshot) = (Some(tools), snap); }
         }
         let mut plain_edit = false;
         if let Some(plan) = alone.filter(|_| !incremental && !restored && !cached && edit_tools.is_none()) {
-            edit_tools = self.plain_kmp_edit(&at, &q, &r, &plan, &c.key)?;
+            if let Some((tools, same)) = self.plain_kmp_edit(&at, &q, &r, &plan, &c.key)? {
+                edit_tools = Some(tools);
+                if same { kept_snapshot = self.ver(&step).map(|v| v.snap); }
+            }
             plain_edit = edit_tools.is_some();
             if plain_edit { why = plan.why(); }
         }
@@ -1541,6 +1546,8 @@ impl Engine {
             cache_notes = (!cached).then(|| a.notes.into_iter().map(|n| n.text).collect::<Vec<_>>());
         }
         self.new_names(&m.path);
+        // Cleaning up may have deleted it. Nobody else can change it: its name is its digest.
+        if snapshot.is_none() { snapshot = kept_snapshot.filter(|snap| Path::new(snap).is_file()); }
         let tools = match edit_tools.or(compile_tools) { Some(tools) => tools, None => self.kotlin_tools()? };
         if emit {
             self.invalidate_output(&step);
@@ -1581,7 +1588,10 @@ impl Engine {
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
         if let Some(key) = key.filter(|_| valid_ic && !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
-            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
+            let snap = self.ver(id).map(|v| v.snap);
+            let mut history = self.kotlin_history.lock().unwrap();
+            history.remember(&at, key.clone(), incremental, source, cache_notes.unwrap_or_default());
+            if let Some(snap) = snap { history.snapshot(&key, snap); }
         }
         // Action-cache hits do not carry the IC state for these classes.
         if let Some(mut inputs) = metro_inputs.filter(|_| valid_ic && !cached) {

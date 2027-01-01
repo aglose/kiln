@@ -113,8 +113,8 @@ fn common_only_jvm(q: &Msg) -> bool {
 impl History {
     /// Materialize the trusted class path and the original name lookups.
     /// A previous isolated result can be undone, but never seeds a new edit.
-    fn prepare(&mut self, at: &Path, next: &Source, q: &Msg) -> Res<Option<(String, String, String)>> {
-        let Some((index, change)) = self
+    fn prepare(&mut self, at: &Path, next: &Source, q: &Msg) -> Res<Option<((String, String, String), Option<String>)>> {
+        let Some((index, change, body)) = self
             .recent
             .iter()
             .enumerate()
@@ -124,11 +124,13 @@ impl History {
                 if source.context != next.context || source.path != next.path {
                     return None;
                 }
-                let change = shape::string_edit(&source.text, &next.text).or_else(|| {
+                let body = shape::string_edit(&source.text, &next.text);
+                let same = body.is_some();
+                let change = body.or_else(|| {
                     if !common_only_jvm(q) { return None; }
                     shape::initializer_edit(&source.text, &next.text)
                 })?;
-                Some((i, change))
+                Some((i, change, same))
             })
         else {
             return Ok(None);
@@ -136,8 +138,12 @@ impl History {
         let result = self.recent.remove(index).unwrap();
         result.restore(at)?;
         let session = result.key.clone();
+        // A string in the body of a function that is not inline is in no
+        // snapshot, and the caller proves that nothing else differs. The
+        // value of an initializer may be, so take a new snapshot for that.
+        let snap = result.snap.clone().filter(|_| body);
         self.recent.push_back(result);
-        Ok(Some((session, change.0, change.1)))
+        Ok(Some(((session, change.0, change.1), snap)))
     }
 }
 
@@ -151,9 +157,9 @@ impl Engine {
         q: &Msg,
         source: &Source,
         record: Option<&[String]>,
-    ) -> Res<Option<Msg>> {
+    ) -> Res<Option<(Msg, Option<String>)>> {
         let from_memory = self.kotlin_history.lock().unwrap().prepare(at, source, q)?;
-        let (session, before, after) = match from_memory {
+        let ((session, before, after), snap) = match from_memory {
             Some(edit) => edit,
             None => {
                 let Some(record) = record else {
@@ -166,7 +172,7 @@ impl Engine {
                     // As with an unsuccessful trial, the full compiler clears both outputs.
                     return Ok(None);
                 }
-                edit
+                (edit, None)
             }
         };
         let classes = at.join("kotlin");
@@ -204,12 +210,13 @@ impl Engine {
         put(&dest, &bytes)?;
         // Keep the snapshot on the exact same compiler loader. Other
         // modules can have Metro in the lock even when this one does not.
-        Ok(Some(
+        Ok(Some((
             Msg::default()
                 .all("compiler", q.list("compiler"))
                 .all("plugin", q.list("plugin"))
                 .with("edit-session", session),
-        ))
+            snap,
+        )))
     }
 }
 
@@ -300,6 +307,28 @@ mod tests {
         assert!(next.reference(&at, &record).is_none());
         remove(&seed.join("names")).unwrap();
         assert!(tree().is_err());
+        remove(&at).unwrap();
+    }
+
+    #[test]
+    fn only_a_string_in_a_body_keeps_the_snapshot_of_its_own_result() {
+        let at = std::env::temp_dir().join(unique());
+        put(&at.join("kotlin/A.class"), b"class").unwrap();
+        put(&at.join("names"), b"names").unwrap();
+        let source = |text: &str| Source { path: "A.kt".into(), text: text.into(), context: "inputs".into() };
+        let q = Msg::step("kotlin").with("arg", "-jdk-home").with("arg", "-Xcommon-sources=A.kt").with("source", "A.kt");
+        let edit = |old: &str, new: &str| {
+            let mut history = History::default();
+            history.remember(&at, "whole".into(), false, Some(source(old)), vec![]);
+            history.snapshot("whole", "whole.snap".into());
+            // The last build is another one, whose classes may differ.
+            history.remember(&at, "other".into(), false, None, vec![]);
+            history.snapshot("other", "other.snap".into());
+            assert_eq!(history.restore(&at, "other").unwrap().unwrap().1.as_deref(), Some("other.snap"));
+            history.prepare(&at, &source(new), &q).unwrap().unwrap().1
+        };
+        assert_eq!(edit(r#"fun f(): String = "old""#, r#"fun f(): String = "new""#).as_deref(), Some("whole.snap"));
+        assert_eq!(edit(r#"val zone: Zone = Zone.of("old")"#, r#"val zone: Zone = Zone.of("new")"#), None);
         remove(&at).unwrap();
     }
 

@@ -431,6 +431,11 @@ compiled files. [The edit checks](tests/kmp_declaration_edits.py) compare
 classes, metadata, lookups, snapshot and JAR with a clean build after each
 edit.
 
+After an undo, or an edit that other modules cannot see, Tandoor keeps
+Kotlin's snapshot of the classes instead of taking it again. That covers a
+string in a function body, and a plain file whose classes still look the
+same from outside and have no constant fields.
+
 ### Undo and redo
 
 The warm server keeps complete Kotlin results for eligible production KMP
