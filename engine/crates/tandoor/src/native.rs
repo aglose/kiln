@@ -171,6 +171,8 @@ fn staged(m: &Msg, to: &Path) -> Option<Msg> {
 
 fn complete(m: &Msg, to: &Path) -> bool {
     ["r8.json", "mapping.txt", "dex/classes.dex"].iter().all(|f| to.join(f).is_file())
+        // References in the resource log can vary, but the log must still exist.
+        && (m.get("resOut").is_none() || to.join("resources.txt").is_file())
         && ["javaOut", "profileOut", "resOut"].iter().all(|k| m.list(k).all(|p| Path::new(p).is_file()))
 }
 
@@ -352,9 +354,12 @@ mod tests {
         for f in ["dex/classes.dex", "r8.json", "mapping.txt", "java.jar", "resources.pb", "profile.txt"] {
             fs::write(to.join(f), b"ok").unwrap();
         }
+        assert!(!complete(&staged, &to));
+        fs::write(to.join("resources.txt"), b"raw resource log").unwrap();
         assert!(complete(&staged, &to));
         install(&to, &root, true).unwrap();
         assert!(!to.exists() && complete(&m, &root));
+        assert_eq!(fs::read(root.join("resources.txt")).unwrap(), b"raw resource log");
         remove(&root).unwrap();
     }
 }

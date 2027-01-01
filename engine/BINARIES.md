@@ -125,8 +125,15 @@ python3 engine/native_program.py make-r8 "$PROJECT" "$HOME/private-r8" release :
 ```
 
 Keep the printed `TANDOOR_NATIVE_R8_SHA256` separately in trusted CI settings.
-Only use this with a private program you built and checked yourself. Keep the
-ordinary release and signing pipeline on the JVM while evaluating the experiment.
+Only use this with a private program you built and checked yourself. Scope these
+variables to the optimized APK test. A bundle can request the same shrink step,
+and bundle builds have not been validated. Keep the ordinary release and
+signing pipeline on the JVM while evaluating the experiment.
+
+The [hosted results](benchmarks/native-r8.md) include all rounds and the cost
+of building and validating a private program. The shared builder source is
+part of the pin for both tools. Updating to this builder invalidates older
+D8 pins as well.
 
 ```sh
 export TANDOOR_NATIVE_R8="$HOME/private-r8"
@@ -135,7 +142,9 @@ export TANDOOR_NATIVE_R8="$HOME/private-r8"
 python3 engine/native_program.py check-r8 "$PROJECT" "$TANDOOR_NATIVE_R8" release :app
 ```
 
-The private program handles only the whole-application shrink step. Feature
+Use a fresh build directory to measure this. A build that can reuse an existing
+shrink result may do no work. The private program handles only the
+whole-application shrink step. Feature
 splits, plugin transformations, L8 and persistent compilers use the JVM. The
 same machine and heap limits as for D8 apply. The Kotlin JVM exits before R8
 gets the six GiB heap. Unset both R8 variables to disable the experiment.
