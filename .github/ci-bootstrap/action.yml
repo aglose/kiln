@@ -1,0 +1,60 @@
+name: One edited app job
+description: Test a fresh example checkout with the same fixture cache
+inputs:
+  arm: { description: Control or candidate, required: true }
+  index: { description: Runner index, required: true }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: python3 -Bu "$GITHUB_ACTION_PATH/check.py" begin
+    - if: inputs.arm == 'control'
+      uses: ./control/actions/engine
+      id: before
+      env: { HOME: "${{ runner.temp }}/bootstrap/installer-home" }
+      with: { step: start, pin-file: control/engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
+    - if: inputs.arm == 'candidate'
+      uses: ./candidate/actions/engine
+      id: after
+      env: { HOME: "${{ runner.temp }}/bootstrap/installer-home" }
+      with: { step: start, pin-file: candidate/engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
+    - if: inputs.arm == 'control'
+      uses: ./control/actions/engine
+      with: { step: finish }
+    - shell: bash
+      id: entry
+      env: { MODE: restore, ARM: "${{ inputs.arm }}", TANDOOR: "${{ steps.after.outputs.path || steps.before.outputs.path }}" }
+      run: python3 -I -B "$ARM/actions/compiled-outputs/compiled_outputs.py" entry
+    - id: saved
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.entry.outputs.path }}
+        key: fixture-${{ github.run_id }}-${{ inputs.index }}-${{ steps.entry.outputs.prefix }}
+        restore-keys: fixture-${{ github.run_id }}-${{ inputs.index }}-${{ steps.entry.outputs.prefix }}
+        fail-on-cache-miss: true
+    # Exercise the Python PR placement contract with this runner's own fixture. No production key or store is used.
+    - shell: bash
+      id: place
+      env:
+        EVENT: pull_request
+        ARM: ${{ inputs.arm }}
+        SHADOW: 'false'
+        ENTRY: ${{ steps.entry.outputs.path }}
+        MATCHED: ${{ steps.saved.outputs.cache-matched-key }}
+        EXPECTED: fixture-${{ github.run_id }}-${{ inputs.index }}-${{ steps.entry.outputs.prefix }}seed
+        PENDING: ${{ steps.entry.outputs.pending }}
+        TANDOOR: ${{ steps.after.outputs.path || steps.before.outputs.path }}
+        STORE: ${{ runner.temp }}/bootstrap/store
+      run: |
+        test "$MATCHED" = "$EXPECTED"
+        if [ "$ARM" = candidate ]; then test -n "$PENDING"; else test -z "$PENDING"; fi
+        python3 -I -B "$ARM/actions/compiled-outputs/compiled_outputs.py" place
+    - if: inputs.arm == 'candidate'
+      uses: ./candidate/actions/engine
+      with: { step: finish }
+    - shell: bash
+      env:
+        ARM: ${{ inputs.arm }}
+        RESTORED: ${{ steps.place.outputs.restored }}
+        PROGRAM: ${{ steps.after.outputs.path || steps.before.outputs.path }}
+      run: python3 -Bu "$GITHUB_ACTION_PATH/check.py" finish

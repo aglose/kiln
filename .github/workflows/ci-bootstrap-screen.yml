@@ -1,0 +1,50 @@
+name: Verified bootstrap comparison on public example
+on: { push: { branches: [bench/ci-bootstrap-8f8e519] } }
+permissions: { contents: read }
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        runner: [0, 1]
+    env:
+      FAMILY: bootstrap${{ github.run_id }}x${{ matrix.runner }}
+      PACKAGES: "platforms;android-36\nbuild-tools;36.0.0"
+      TANDOOR_THREADS: '4'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { path: candidate, persist-credentials: false }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { path: control, ref: 8f8e519cd5797b899fbad31fbde9b5166dc4967c, persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: ./control/actions/engine
+        with: { pin-file: control/engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
+      - id: seed
+        env: { MODE: save }
+        run: |
+          test "$(git -C control rev-parse HEAD)" = 8f8e519cd5797b899fbad31fbde9b5166dc4967c
+          cmp control/engine/tests/ci_actions.pin candidate/engine/tests/ci_actions.pin
+          python3 -I -B control/actions/compiled-outputs/compiled_outputs.py entry
+          python3 -Bu candidate/.github/ci-bootstrap/check.py seed
+      # Only a public fixture from this job, under a disposable key that no shipping action can see.
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: fixture-${{ github.run_id }}-${{ matrix.runner }}-${{ steps.seed.outputs.prefix }}seed
+      - uses: ./candidate/.github/ci-bootstrap
+        with: { arm: "${{ matrix.runner == 0 && 'control' || 'candidate' }}", index: "${{ matrix.runner }}" }
+      - uses: ./candidate/.github/ci-bootstrap
+        with: { arm: "${{ matrix.runner == 0 && 'candidate' || 'control' }}", index: "${{ matrix.runner }}" }
+      - uses: ./candidate/.github/ci-bootstrap
+        with: { arm: "${{ matrix.runner == 0 && 'candidate' || 'control' }}", index: "${{ matrix.runner }}" }
+      - uses: ./candidate/.github/ci-bootstrap
+        with: { arm: "${{ matrix.runner == 0 && 'control' || 'candidate' }}", index: "${{ matrix.runner }}" }
+      - uses: ./candidate/.github/ci-bootstrap
+        with: { arm: "${{ matrix.runner == 0 && 'control' || 'candidate' }}", index: "${{ matrix.runner }}" }
+      - uses: ./candidate/.github/ci-bootstrap
+        with: { arm: "${{ matrix.runner == 0 && 'candidate' || 'control' }}", index: "${{ matrix.runner }}" }
+      - run: cat "$RUNNER_TEMP/bootstrap/rows"
