@@ -267,6 +267,31 @@ fn package_readers(rows: &crate::lookups::Rows, new: &Rec, names: &HashSet<u64>)
     (!readers.is_empty()).then_some(readers)
 }
 
+/// What to compile in a mixed KMP target after package members of a
+/// dependency changed: the edited sources and all that read one of the changed
+/// names. Each has to be a common file that uses them only inside of ordinary
+/// bodies, so what Metro takes from it stays the same. A platform row can hold
+/// Metro's unlocated reads and always needs the whole target.
+pub fn fragment_readers(at: &Path, common: &Path, new: &Rec, edited: &[String], diff: &crate::engine::NameDiff) -> Option<Vec<String>> {
+    let rows = crate::lookups::raw_rows(&fs::read(at.join("names")).ok()?).ok()?;
+    readers(&rows, common, new, edited, diff, &diff.members)
+}
+
+fn readers(rows: &crate::lookups::Rows, common: &Path, new: &Rec, edited: &[String], names: &HashSet<u64>,
+    members: &std::collections::BTreeSet<String>) -> Option<Vec<String>> {
+    if rows.values().any(Option::is_none) { return None; }
+    let mut files: Vec<String> = rows.iter().filter(|(_, row)| row.iter().flatten().any(|h| names.contains(h)))
+        .map(|x| x.0).chain(edited).cloned().collect();
+    files.sort_unstable();
+    files.dedup();
+    let ordinary = |file: &String| {
+        let text = fs::read_to_string(file).ok()?;
+        (Path::new(file).starts_with(common) && &blake3::hash(text.as_bytes()).to_hex()[..32] == new.files.get(file)?
+            && shape::metro_fragment_frame(&text).is_some() && shape::only_in_bodies(&text, members)).then_some(())
+    };
+    (!files.is_empty() && files.iter().all(|f| ordinary(f).is_some())).then_some(files)
+}
+
 // plain_readers requires every affected source to have been compiled.
 // Replay prior warnings only for other, known sources. An unrecognized
 // warning location or one on a changed input forces a fresh compile.
@@ -616,15 +641,15 @@ impl Engine {
     }
 
     /// In KMP, unlocated Metro reads can occur only in the platform
-    /// fragment. Intersecting all rows would miss them. Require exactly
-    /// one fresh common row with no change to graph contributions, and
+    /// fragment. Intersecting all rows would miss them. Require exactly the
+    /// fresh common rows asked for with no change to graph contributions, and
     /// reject a changed name read anywhere in the previous whole module.
     pub fn metro_fragment_compile(&self, at: &Path, step: &str, request: &Msg) -> Option<(Answer, String)> {
-        let file = request.get("modified")?;
+        let files: Vec<&str> = request.list("modified").collect();
         let previous = self.ver(step)?;
         let rows = crate::lookups::raw_rows(&fs::read(at.join("names")).ok()?).ok()?;
-        let old = rows.get(file)?.as_ref()?;
-        if old.is_empty() || rows.values().any(Option::is_none) { return None; }
+        let old = |file: &str| rows.get(file)?.as_ref().filter(|row| !row.is_empty());
+        if files.is_empty() || files.iter().any(|f| old(f).is_none()) || rows.values().any(Option::is_none) { return None; }
         let mut attempt = request.clone().with("verify-readers", "true");
         if attempt.get("fanout").is_none() { attempt = attempt.with("fanout", "true"); }
         // As for isolated JVM signatures, keep the contribution table of
@@ -637,13 +662,15 @@ impl Engine {
         let answer = self.worker().ok()?.call(attempt).ok()?;
         remove(&plugins).ok()?;
         fs::rename(&saved, &plugins).ok()?;
-        if !answer.notes.is_empty() || !only_modified(&[file], &answer.msg)
-            || answer.msg.get("fragment-tracked").is_none() { return None; }
+        if !answer.notes.is_empty() || !only_modified(&files, &answer.msg)
+            || !answer.msg.list("fragment-tracked").eq(files.iter().copied()) { return None; }
         // Other files keep their annotations and imports in the source frame.
-        let text = fs::read_to_string(file).ok()?;
-        if text.contains('@') && shape::metro_fragment(&text).is_some()
-            && (!old.contains(&crate::reach::hash("kotlin", "Suppress"))
-                || answer.msg.get("fragment-suppress").is_none()) { return None; }
+        for file in files {
+            let text = fs::read_to_string(file).ok()?;
+            if text.contains('@') && shape::metro_fragment(&text).is_some()
+                && (!old(file)?.contains(&crate::reach::hash("kotlin", "Suppress"))
+                    || !answer.msg.list("fragment-suppress").any(|f| f == file)) { return None; }
+        }
 
         let tools = Msg::default().all("compiler", request.list("compiler")).all("plugin", request.list("plugin"));
         let snap = self.snapshot(&at.join("kotlin"), &tools).ok()?;
@@ -851,6 +878,48 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn a_changed_dependency_names_only_ordinary_common_readers() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        let common = root.join("common");
+        fs::create_dir_all(&common).unwrap();
+        let mut new = Rec::default();
+        let mut file = |path: std::path::PathBuf, text: &str| {
+            fs::write(&path, text).unwrap();
+            let path = crate::engine::s(&path);
+            new.files.insert(path.clone(), blake3::hash(text.as_bytes()).to_hex()[..32].to_string());
+            path
+        };
+        let plain = file(common.join("Plain.kt"), "package a\nfun read(): Int = b.value()\n");
+        let model = file(common.join("Model.kt"), "package a\nimport b.value\nimport x.Inject\n@Inject class Model(val c: C) { fun read(): Int { return value() } }\n");
+        let graph = file(common.join("Graph.kt"), "package a\nimport b.value\n@Provides fun read() = value()\n");
+        let inferred = file(common.join("Inferred.kt"), "package a\nfun next() = b.value()\n");
+        let platform = file(root.join("Platform.kt"), "package a\nfun other(): Int = b.value()\n");
+        let changed = HashSet::from([7]);
+        let members = std::collections::BTreeSet::from(["value".to_owned()]);
+        let only = |rows: &[(&String, Option<Vec<u64>>)], edited: &[&String], new: &Rec| {
+            let rows = rows.iter().map(|(f, row)| ((*f).clone(), row.clone())).collect();
+            readers(&rows, &common, new, &edited.iter().map(|f| (*f).clone()).collect::<Vec<_>>(), &changed, &members)
+        };
+        let (reads, calm) = (Some(vec![1, 7]), Some(vec![1]));
+        assert_eq!(only(&[(&plain, reads.clone()), (&graph, calm.clone()), (&platform, calm.clone())], &[], &new), Some(vec![plain.clone()]));
+        let both = Some(vec![model.clone(), plain.clone()]);
+        assert_eq!(only(&[(&plain, reads.clone()), (&model, reads.clone())], &[], &new), both);
+        // An edited source is compiled along, whether it reads the change or not.
+        assert_eq!(only(&[(&plain, reads.clone()), (&model, calm.clone())], &[&model], &new), both);
+        assert_eq!(only(&[(&plain, reads.clone()), (&model, reads.clone())], &[&model], &new), both);
+        assert_eq!(only(&[(&plain, reads.clone()), (&graph, calm.clone())], &[&graph], &new), None);
+        // A graph, an unlocated read on the platform row, unknown reads, a type that follows the change.
+        assert_eq!(only(&[(&plain, reads.clone()), (&graph, reads.clone())], &[], &new), None);
+        assert_eq!(only(&[(&plain, reads.clone()), (&platform, reads.clone())], &[], &new), None);
+        assert_eq!(only(&[(&plain, reads.clone()), (&platform, None)], &[], &new), None);
+        assert_eq!(only(&[(&inferred, reads.clone()), (&plain, calm.clone())], &[], &new), None);
+        assert_eq!(only(&[(&plain, calm)], &[], &new), None);
+        new.files.insert(plain.clone(), "changed meanwhile".into());
+        assert_eq!(only(&[(&plain, reads)], &[], &new), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn graph_calls_are_not_plain_witnesses() {

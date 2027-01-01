@@ -1069,6 +1069,21 @@ impl Engine {
                 reason = Some(evidence);
             }
         }
+        // A changed dependency may reach only a few ordinary common sources.
+        let readers = match &old {
+            Some(o) if fragments && m.features.metro.is_some() && removed.is_empty() && o.saw != r.saw
+                && o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id)) => {
+                let d = self.changed_names(&o.saw, &r.saw, &self.kotlin_tools()?)?;
+                let d = d.get().unwrap().as_ref().map_err(String::clone)?;
+                // A graph can inherit members of a class, and Metro leaves hints for
+                // other modules in functions of a package of its own.
+                let plain = (d.is_empty() || d.package_only) && o.saw.iter().zip(&r.saw).filter(|(a, b)| a != b).all(|((id, _), _)|
+                    id.split(' ').next().and_then(|path| self.p.module(path)).is_some_and(|dep| dep.features.metro.is_none()));
+                let common = self.p.root.join(&m.dir).join("src/commonMain/kotlin");
+                plain.then(|| crate::metro::fragment_readers(&at, &common, &r, &modified, d)).flatten()
+            }
+            _ => None,
+        };
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         let kmp = self.standard_kmp(m);
         let source_ic = fragments || (kmp && self.kmp_source_ic(m));
@@ -1181,7 +1196,9 @@ impl Engine {
                     // A lookup skip has already checked the current classpath
                     // against every old row. Let Kotlin consume any pending
                     // snapshot diff, but accept only the one requested file.
-                    modified.len() == 1 && o.saw == r.saw && o.compiled.len() == r.compiled.len()
+                    // A changed dependency has to name all of its readers.
+                    (modified.len() == 1 && o.saw == r.saw || readers.is_some())
+                        && o.compiled.len() == r.compiled.len()
                 } else if fragments {
                     o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id))
                         && o.compiled.len() == r.compiled.len()
@@ -1198,6 +1215,8 @@ impl Engine {
             reason = Some(format!("{why}, full compilation for Kotlin Multiplatform"));
             false
         });
+        // The readers have not changed themselves, but have to be compiled again.
+        if let Some(files) = readers.filter(|_| old.is_some()) { modified = files; }
         // The action cache brings the classes without Kotlin's own incremental caches.
         let old = old.filter(|o| {
             if metro || at.join("ic").is_dir() { return true; }

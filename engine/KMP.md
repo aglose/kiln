@@ -200,7 +200,7 @@ uses Kotlin's snapshot comparison. A skip preserves the last compiled
 snapshots so that a later edit still sees any pending difference.
 
 With Metro 1.6.1 and an intermediate source set, the server can recompile a
-single existing common file. Look for `verified Metro fragment`. Two kinds of
+single edited common file. Look for `verified Metro fragment`. Two kinds of
 edit qualify:
 
 - In a file of ordinary top-level functions with no imports, any change to
@@ -215,9 +215,23 @@ constructors, property initializers and signatures. A file with `expect`,
 `actual` or `inline` declarations always needs the whole module, as does one
 that declares or creates a graph, or provides or binds a dependency.
 
+A change of functions or properties in a dependency takes the same path,
+for example another parameter of a function in `:core`. Tandoor then compiles
+the common files that looked up a changed name, together with any files edited
+at the same time. Every one of them must be a file as above, and must
+use the changed names only inside function bodies. The whole target is
+compiled if
+
+- a file under a platform source set looked one of them up,
+- a property initializer, default argument, annotation, inferred result type
+  or import alias in one of the files uses a changed name,
+- the name is an operator or another convention, such as `getValue`,
+- a class changed too, with its members or constructor, or
+- the dependency itself uses Metro.
+
 The package and graph inputs must stay fixed. A pending dependency
 change must have already passed the lookup check. The compiler
-must report just that file and its fresh lookups. A changed declaration
+must report just the requested files and their fresh lookups. A changed declaration
 must be a package member with no previous readers anywhere in the target,
 including platform plugin reads. A body can change the ABI too: an inferred
 type, the first coroutine in a class or the first UI call in a composable.

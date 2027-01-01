@@ -147,6 +147,102 @@ fun use(service: Service): String = service.label(Mode.First)
     assert subprocess.run([TANDOOR, "build", ":app", "--locked", "--offline"], cwd=root, capture_output=True).returncode
     service.write_text(legal)
     build(warm)
+    # Another signature in a dependency compiles the sources that read it,
+    # if all of them are ordinary. Their own callers see no change.
+    def depend(old, new, partial):
+        text = leaf.read_text()
+        assert old in text, old
+        leaf.write_text(text.replace(old, new))
+        compare(partial)
+
+    leaf.write_text(leaf.read_text() + 'fun label(option: Int? = null): String = "label" + option\n')
+    reader = write(common, "Reads.kt", 'package example\npublic fun reads(): String = "reads" + leaf.label()\n')
+    compare(False)
+    depend("option: Int", "option: Long", True)
+    depend("option: Long", "option: Double", True)
+    # The body of an edit still goes through after such a change, and the reverse.
+    reader.write_text(reader.read_text().replace('"reads"', '"read"'))
+    compare(True)
+    depend("option: Double", "option: Short", True)
+    # An injected class and a composable in files with imports read it, too.
+    inject = write(common, "Injected.kt", """package example
+import dev.zacsweers.metro.Inject
+import leaf.label
+@Inject class Injected(private val service: Service) {
+    fun text(): String { return listOf(1).joinToString { label() } }
+}
+""")
+    page = write(common, "Labels.kt", """package example
+import androidx.compose.runtime.Composable
+import leaf.label
+@Composable fun Labels(injected: Injected) { Widget { injected.text(); label() } }
+""")
+    compare(False)
+    depend("option: Short", "option: Byte", True)
+    # The change needs an edit of one caller. Another file is edited as well.
+    page.write_text(page.read_text().replace("; label()", "; label(1f)"))
+    inject.write_text(inject.read_text().replace("label()", "label(2f)"))
+    reader.write_text(reader.read_text().replace("label()", "label(3f)"))
+    edited.write_text(edited.read_text().replace('+ "!"\n}', '+ "?"\n}'))
+    depend("option: Byte? = null", "option: Float", True)
+    # A body of the dependency and one here. No name has changed.
+    inject.write_text(inject.read_text().replace("label(2f)", "label(4f)"))
+    depend('"label" + option', '"label " + option', True)
+    # An overload that fits better, an inline body and another result.
+    depend("fun label(", "fun label(option: Float, last: Int = 1): Int = last\nfun label(", True)
+    depend("fun label(option: Float, last: Int = 1): Int = last\n", "", True)
+    depend("fun label(option: Float): String =", "inline fun label(option: Float): String =", True)
+    depend('"label "', '"inlined"', True)
+    # A new warning needs the whole target, which shows it.
+    depend("inline fun label", '@Deprecated("old") inline fun label', False)
+    depend('@Deprecated("old") ', "", False)
+    # A declaration that follows the dependency, by its type or a value.
+    types = write(common, "Types.kt", "package example\npublic fun kind() = leaf.original()\n")
+    compare(False)
+    depend("original() = 1", "original() = 1L", False)
+    types.write_text("package example\npublic class Kind { val kind: Any = leaf.original() }\n")
+    compare(False)
+    depend("original() = 1L", "original() = 1f", False)
+    types.write_text("package example\nimport leaf.original as first\npublic fun kind(): Any = first()\n")
+    compare(False)
+    depend("original() = 1f", "original() = 1", False)
+    # Metro compiles a graph's caller in another way next to the graph.
+    types.write_text("""package example
+import dev.zacsweers.metro.createGraph
+import dev.zacsweers.metro.DependencyGraph
+@DependencyGraph interface Small { val extra: Extra0 }
+public fun kind(): Any { leaf.original(); return createGraph<Small>().extra }
+""")
+    compare(False)
+    depend("original() = 1", "original() = 1L", False)
+    types.unlink()
+    compare(False)
+    # That came from the action cache, without Kotlin's incremental state.
+    reader.write_text(reader.read_text().replace('"read"', '"fresh"'))
+    compare(False)
+    # Metro can leave something for this library in a dependency that uses it.
+    depend("option: Float", "option: Float, more: Int = 1", True)
+    settings = root / "leaf/tandoor.xdl"
+    plain, lock = settings.read_text(), (root / "tandoor.lock").read_text()
+    settings.write_text(plain.replace("  android {", '  metro { version "1.6.1" }\n  android {'))
+    os.environ.update(TANDOOR_OUT=str(warm), TANDOOR_CACHE="on")
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
+    tandoor(root, "build", ":app", "--locked")
+    depend("more: Int", "more: Long", False)
+    settings.write_text(plain)
+    (root / "tandoor.lock").write_text(lock)
+    os.environ.update(TANDOOR_OUT=str(warm), TANDOOR_CACHE="on")
+    tandoor(root, "build", ":app", "--locked", "--offline")
+    # So does a platform reader, whose row can hold what Metro read.
+    platform = root / "shared/src/androidMain/kotlin/Platform.kt"
+    platform.write_text(platform.read_text() + "fun native(): String = leaf.label(1f)\n")
+    compare(False)
+    depend("more: Long", "more: Short", False)
+    # A dependency that changes a class.
+    leaf.write_text(leaf.read_text() + "class Added { fun size(): Int = 1 }\n")
+    types.write_text("package example\npublic fun kind(): String { return leaf.Added().size().toString() }\n")
+    compare(False)
+    depend("fun size(", "fun size(n: Int = 0", False)
     # Changing a name with a known reader must rebuild that reader too.
     write(common, "Caller.kt", 'package example\nfun caller() = extra("test")\n')
     compare(False)
