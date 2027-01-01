@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 
@@ -81,7 +82,11 @@ def rc(root, env):
         f"build --jobs={threads}",
         # No sandbox and no remote or disk cache. Java tools run in persistent multiplex workers.
         "build --spawn_strategy=worker,local --disk_cache= --remote_cache=",
-        # Left out: --watchfs, because on macOS it answered two of four edits without building them.
+        # On macOS it answered two of four edits without building them.
+        *(["common --watchfs"] if platform.system() == "Linux" else []),
+        # Each kind of worker is a JVM of its own. On 8 GiB all of them do not fit, so Bazel stops idle ones above this.
+        *(["startup --host_jvm_args=-Xmx1g", "build --experimental_total_worker_memory_limit_mb=4000 --experimental_shrink_worker_pool"]
+          if threads == "2" else []),
         # Only tools are built by genrules. Without the sandbox they do not find their runfiles.
         "build --strategy=Genrule=sandboxed",
         *(f"build --strategy={name}=worker" for name in workers),

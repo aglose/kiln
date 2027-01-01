@@ -44,12 +44,14 @@ class Tandoor:
     name = "tandoor"
 
     def __init__(self, root, env):
-        self.root, self.tool = root, env["TANDOOR"]
+        self.root, self.tool, self.offline = root, env["TANDOOR"], False
 
     def command(self, job):
+        # An empty machine gets its libraries in the first builds, which race.py does not time.
+        flags = ["--locked", *(["--offline"] if self.offline else []), "--json"]
         if job == "test":
-            return [self.tool, "test", f":{TEST_MODULE}", "--only", TEST_CLASS, "--locked", "--offline", "--json"]
-        return [self.tool, "build", ":app", "--locked", "--offline", "--json"]
+            return [self.tool, "test", f":{TEST_MODULE}", "--only", TEST_CLASS, *flags]
+        return [self.tool, "build", ":app", *flags]
 
     def apk(self):
         return self.root / ".tandoor/debug/app/app-debug.apk"

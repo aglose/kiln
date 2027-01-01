@@ -1,20 +1,23 @@
 name: Android four-way race
-run-name: Android race of ${{ inputs.tools }} at ${{ inputs.revision }}, ${{ inputs.cpus }} CPUs
+run-name: Android race of ${{ inputs.tools }} at ${{ inputs.revision }}, ${{ inputs.cpus }} CPUs${{ inputs.cpus == '2' && format(', memory {0}', inputs.memory) || '' }}
 on:
   workflow_dispatch:
     inputs:
       revision: { description: Tandoor to measure, type: string, default: main }
-      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,gradle:project,bazel" }
+      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,gradle:project,bazel,buck2" }
       cpus: { type: choice, options: ['4', '2'], default: '4' }
+      # Buck2 did not fit into 8 GiB: the limit stopped it while it built the app for the first time.
+      memory: { description: "Limit with 2 CPUs, 8G or infinity", type: choice, options: ['8G', infinity], default: '8G' }
       rounds: { type: string, default: '5' }
 permissions: { contents: read }
 jobs:
   race:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 355
     env:
       TOOLS: ${{ inputs.tools }}
       CPUS: ${{ inputs.cpus }}
+      MEMORY: ${{ inputs.memory }}
       ROUNDS: ${{ inputs.rounds }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -44,6 +47,11 @@ jobs:
             get https://github.com/bazelbuild/bazel/releases/download/9.4.0/bazel-9.4.0-linux-x86_64 bazel f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685
             chmod +x bazel
           fi
+          if [[ ",$TOOLS," == *,buck2,* ]]; then
+            get https://github.com/facebook/buck2/releases/download/2027-01-01/buck2-x86_64-unknown-linux-musl.zst buck2.zst bfeb0c7e8501e81a5937743258983ddee12e516b571708a49c0c589ab5fc019c
+            zstd -q -d buck2.zst -o buck2
+            chmod +x buck2
+          fi
       - name: Race
         run: |
           tools="$RUNNER_TEMP/tools"
@@ -54,7 +62,7 @@ jobs:
             --work "$RUNNER_TEMP/race" --out android-fourway.json)
           if [[ "$CPUS" == 2 ]]; then
             sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
-              -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 env -i "${settings[@]}" "${command[@]}"
+              -p CPUQuota=200% -p MemoryMax="$MEMORY" -p MemorySwapMax=0 env -i "${settings[@]}" "${command[@]}"
           else
             env -i "${settings[@]}" "${command[@]}"
           fi
