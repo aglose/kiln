@@ -35,6 +35,9 @@ jobs:
         with:
           path: ${{ steps.seed.outputs.path }}
           key: fixture-${{ github.run_id }}-${{ matrix.runner }}-${{ steps.seed.outputs.prefix }}seed
+      - name: Discard the local seed after upload
+        env: { INDEX: "${{ matrix.runner }}" }
+        run: python3 -Bu candidate/.github/ci-bootstrap/check.py uploaded
       - uses: ./candidate/.github/ci-bootstrap
         with: { arm: "${{ matrix.runner == 0 && 'control' || 'candidate' }}", index: "${{ matrix.runner }}" }
       - uses: ./candidate/.github/ci-bootstrap

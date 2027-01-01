@@ -77,6 +77,12 @@ def seed():
     print("CLEAN",secs,misses,len(edited["entries"]),len(edited["classes"]),len(edited["warnings"]),edited["apk"])
     (root/"clean.json").write_text(json.dumps(edited))
 
+def uploaded():
+    # cache/save uploads a copy. Discard the local seed before simulating a fresh runner.
+    assert os.environ["FAMILY"] == "bootstrap" + os.environ["GITHUB_RUN_ID"] + "x" + os.environ["INDEX"]
+    assert entry.is_dir() and (entry/"ac").is_dir() and (entry/"cas").is_dir()
+    shutil.rmtree(entry)
+
 def begin():
     reset()
     shutil.rmtree(program)
@@ -108,4 +114,4 @@ def finish():
     print("RESULT",json.dumps(row))
     with (root/"rows").open("a") as out: print(json.dumps(row),file=out)
 
-{"seed":seed,"begin":begin,"finish":finish,"sample":sample}[sys.argv[1]]()
+{"seed":seed,"uploaded":uploaded,"begin":begin,"finish":finish,"sample":sample}[sys.argv[1]]()
