@@ -120,9 +120,9 @@ prelude = {prelude}
 [build]
 execution_platforms = root//platforms:execution
 [buck2]
-# Reads every source file before each build. `notify`, the default, and Watchman are quicker on an idle Mac, but both have
-# missed edits here and returned the old APK.
-file_watcher = fs_hash_crawler
+# The crawler reads every source file before each build. `notify`, the default, and Watchman are quicker on an idle Mac, but
+# both have missed edits there and returned the old APK.
+file_watcher = {"notify" if platform.system() == "Linux" else "fs_hash_crawler"}
 # The same compiler JVMs serve all builds. Finished actions survive a restart of the daemon.
 persistent_workers_across_commands = true
 sqlite_materializer_state = true

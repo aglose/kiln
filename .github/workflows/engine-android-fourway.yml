@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       revision: { description: Tandoor to measure, type: string, default: main }
-      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,gradle:project,bazel" }
+      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,gradle:project,bazel,buck2" }
       cpus: { type: choice, options: ['4', '2'], default: '4' }
       rounds: { type: string, default: '5' }
 permissions: { contents: read }
@@ -43,6 +43,11 @@ jobs:
           if [[ ",$TOOLS," == *,bazel,* ]]; then
             get https://github.com/bazelbuild/bazel/releases/download/9.4.0/bazel-9.4.0-linux-x86_64 bazel f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685
             chmod +x bazel
+          fi
+          if [[ ",$TOOLS," == *,buck2,* ]]; then
+            get https://github.com/facebook/buck2/releases/download/2027-01-01/buck2-x86_64-unknown-linux-musl.zst buck2.zst bfeb0c7e8501e81a5937743258983ddee12e516b571708a49c0c589ab5fc019c
+            zstd -q -d buck2.zst -o buck2
+            chmod +x buck2
           fi
       - name: Race
         run: |
