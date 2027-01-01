@@ -973,7 +973,9 @@ impl Engine {
             remove(&abi)?;
             self.invalidate_output(&abi_id);
         }
+        let core_timer = Instant::now();
         let mut c = self.compile_path(m, plain)?;
+        if m.path == ":core" { eprintln!("CORE_TIMING classpath {}", core_timer.elapsed().as_secs_f64()); }
         self.kapt_classes(m, &mut c);
         let (mut src, common) = self.before_kapt(m);
         for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
@@ -1381,6 +1383,8 @@ impl Engine {
             // Diagnostics must not affect action, seed or exact undo keys.
             let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
             if trace { q = q.with("fanout", "true"); }
+            let request_timer = Instant::now();
+            if m.path == ":core" { eprintln!("CORE_TIMING prepare {}", core_timer.elapsed().as_secs_f64()); }
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
@@ -1414,6 +1418,7 @@ impl Engine {
                     Ok(answer)
                 })
             } else { self.call(q) };
+            if m.path == ":core" { eprintln!("CORE_TIMING request {}", request_timer.elapsed().as_secs_f64()); }
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if trace {

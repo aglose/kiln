@@ -1,0 +1,31 @@
+name: Fresh KotlinConf core compiler profile
+on:
+  push:
+    branches: [bench/fresh-core-profile-8f8e519]
+permissions: {contents: read}
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      APP: kotlinconf
+      CASE: debug
+      RUNNER_INDEX: '0'
+      GRADLE_USER_HOME: /home/runner/gradle-kotlinconf-profile
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {path: harness, persist-credentials: false}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: {distribution: temurin, java-version: 21}
+      - name: Time the first compiler request and compare identical worker classes
+        run: |
+          mkdir "$RUNNER_TEMP/engine"
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+          python3 -Bu harness/engine/tests/core_probe.py

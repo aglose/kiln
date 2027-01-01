@@ -134,7 +134,10 @@ final class Kotlin {
     }
     /** With `ic`, compiles only what the changed files and changed classes of the libraries reach. `changes` is `known` (then `modified` and `removed` are complete) or `unknown` (then everything is compiled). */
     static void compile(Msg in, Msg out, Log log) throws Exception {
-        var kt = chain(in); var dest = Path.of(in.one("out")); Files.createDirectories(dest);
+        long coreStart = System.nanoTime();
+        var kt = chain(in);
+        long coreChain = System.nanoTime();
+        var dest = Path.of(in.one("out")); Files.createDirectories(dest);
         var args = new ArrayList<String>(in.all("arg"));
         // K2 reports expect/actual classes as beta unless explicitly enabled.
         if (args.contains("-Xmulti-platform") && !args.contains("-Xexpect-actual-classes"))
@@ -146,11 +149,16 @@ final class Kotlin {
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
         var names = in.m.containsKey("names") ? new Names(in) : null;
         var op = Calls.compile(kt, in, dest, args, names);
+        long coreOperation = System.nanoTime();
         var fanout = in.on("fanout") && in.m.containsKey("ic") ? new Fanout(in) : null;
         execute(kt, in, session -> {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log, fanout));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
+        long coreEnd = System.nanoTime();
+        System.err.println("CORE_TIMING chain " + ((coreChain-coreStart)/1e9));
+        System.err.println("CORE_TIMING operation " + ((coreOperation-coreChain)/1e9));
+        System.err.println("CORE_TIMING execute " + ((coreEnd-coreOperation)/1e9));
         if (fanout != null) fanout.save(out);
         if (names != null) {
             // A later IC round may add callers beyond the requested roots.

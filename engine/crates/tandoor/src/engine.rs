@@ -421,7 +421,9 @@ impl Engine {
             let mut builders = false; for f in self.tool("kotlin")? { builders |= android(tandoor_android::zip::Archive::open(&f))?.find("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class").is_some(); }
             for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" | "KspReads" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "PaparazziVisitor" => has("app.cash.paparazzi:paparazzi-gradle-plugin:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), "DataBinding" => has("androidx.databinding:databinding-compiler-common:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
+            let javac_start = Instant::now();
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
+            eprintln!("CORE_TIMING javac {}", javac_start.elapsed().as_secs_f64());
             if !o.status.success() { return Err(format!("the part of Tandoor that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
             remove(&from)
         })
@@ -483,7 +485,9 @@ impl Engine {
     }
 
     fn start_worker(&self, shrink: bool, r8: &[&str]) -> Res<Worker> {
-        let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let bridge_start = Instant::now();
+        let mut cp = vec![s(&self.java_part()?)];
+        eprintln!("CORE_TIMING bridge {}", bridge_start.elapsed().as_secs_f64()); cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = self.heap(); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         if !self.lock.list("tool kapt").is_empty() {
