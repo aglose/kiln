@@ -1022,6 +1022,7 @@ impl Engine {
         let busy = at.join("compiling");
         let previous = self.rec(&step);
         let missing_record = previous.is_none();
+        let other_key = previous.as_ref().is_some_and(|o| o.key != r.key);
         let old = previous.filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let mut reason = (!(intact && reported) && old.is_some()).then(|| {
             if intact { "missing output of a compiler plugin" } else { "missing or damaged Kotlin ABI jar or snapshot" }.to_string()
@@ -1159,8 +1160,10 @@ impl Engine {
         // A failed whole-target KMP compile forgets the step but leaves the
         // last output version. An exact history hit replaces classes and names
         // together, without trusting any files left by the failed compiler.
-        let can_restore = old.is_some() || (!incremental && missing_record && !emit
-            && !busy.exists() && self.ver(&step).is_some());
+        // A multiplatform request names its files, so a branch with one file more
+        // has another key. The history's own key covers that request in full.
+        let can_restore = old.is_some() || (kmp && other_key && !busy.exists())
+            || (!incremental && missing_record && !emit && !busy.exists() && self.ver(&step).is_some());
         // Consider one existing, ordinary common source. Keep the standard
         // source sets, known tool versions and whole-target compiler only.
         let edited = match modified.as_slice() {

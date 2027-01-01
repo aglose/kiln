@@ -177,6 +177,10 @@ that it checks.
   compiles a multiplatform module as a whole unless only the value of a
   string changed. In the ordinary modules of the other project the same
   jobs are incremental, and Tandoor leads.
+  Since this race, a return to a branch takes the earlier classes from
+  the server, also if the branches have different files. In a later race
+  of eight rounds its median was 28 ms, with 232 ms for Buck2, 510 ms for
+  Bazel and 262 ms for Tandoor before the change.
 
 **Equal work.** After every build the runner looks for the new text in the
 class files and compares the classes of all tools: 3,500 in `modules` and
