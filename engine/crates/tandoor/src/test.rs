@@ -2,7 +2,7 @@
 use crate::{build::Plan, engine::{android, hash, machine_memory, s, Engine, Rec, Res, RUNNER, JUNIT4, PLATFORM}, files::{err, list, put, remove}, sched::{self, Limits}, shape::{self, Refs}, worker::Msg};
 use tandoor_android::{apk, assets, mockable, rclass, symbols::Table, zip::{self, Archive}};
 use tandoor_xdl::project::{Module, ModuleKind};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Mutex, time::Instant};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command, sync::Mutex, time::Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum How { Passed, Failed, Skipped }
@@ -379,14 +379,16 @@ impl Engine {
         cmd.arg(format!("@{}", f.args.display()));
         if !mode.is_empty() { cmd.arg(mode); }
         let copy = || f.log.try_clone().map_err(|e| format!("the log of the tests: {e}"));
-        let mut child = cmd.current_dir(&r.dir).stdin(Stdio::piped()).stdout(copy()?).stderr(copy()?)
+        // The runner ends when this socket does. It can look at a socket without blocking in a read, which would delay its exit.
+        let (mut hold, stdin) = std::os::unix::net::UnixStream::pair().map_err(|e| format!("cannot connect to Java: {e}"))?;
+        let mut child = cmd.current_dir(&r.dir).stdin(std::os::fd::OwnedFd::from(stdin)).stdout(copy()?).stderr(copy()?)
             .spawn().map_err(|e| format!("cannot start Java: {e}"))?;
-        let mut hold = child.stdin.take();
+        // Only Java may keep the other end, so that a write fails once it is gone.
+        drop(cmd);
         if recording.is_some() {
             use std::io::Write;
-            let pipe = hold.as_mut().unwrap();
-            let sent = i32::try_from(a.len()).is_ok_and(|len| pipe.write_all(&len.to_be_bytes())
-                .and_then(|_| pipe.write_all(a.as_bytes())).is_ok());
+            let sent = i32::try_from(a.len()).is_ok_and(|len| hold.write_all(&len.to_be_bytes())
+                .and_then(|_| hold.write_all(a.as_bytes())).is_ok());
             if !sent {
                 drop(hold);
                 let _ = child.wait();

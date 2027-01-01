@@ -4,7 +4,7 @@
 //! classes, the slowest of the last run first, and claim one at a time by creating a file. So a process that got a long class
 //! takes fewer, where Gradle deals the classes out beforehand. A class never runs twice or in two processes.
 use crate::{build::Plan, engine::{Engine, Res}, files::{err, remove}, test::{parse_results, tail, Begun, Case, Files, How, Outcome, Run, Want}};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
+use std::{collections::BTreeMap, fs, io::Write, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
 use tandoor_xdl::project::Module;
 
 /// In the value of a system property: the number of the process, from 1.
@@ -37,13 +37,19 @@ fn order(classes: &mut [String], times: &BTreeMap<String, u64>) {
     classes.sort_by_key(|c| std::cmp::Reverse(times.get(c).copied().unwrap_or(u64::MAX)));
 }
 
+/// Before what a process says, in a file that several write one after another.
+const START: &str = "start";
+
 /// What each process said, checked: `starts` processes must all have come to their end, and every claimed class with them.
 fn complete(texts: &[(String, usize)], classes: usize, claimed: usize) -> Vec<String> {
     let mut bad = vec![];
     for (i, (text, starts)) in texts.iter().enumerate() {
-        let ends = text.lines().filter(|l| *l == "complete").count();
-        if ends != *starts {
-            let open = text.lines().rev().find_map(|l| l.strip_prefix("claim\t")).unwrap_or("its first class");
+        let mut said: Vec<Vec<&str>> = vec![];
+        for l in text.lines() { if l == START { said.push(vec![]); } else if let Some(s) = said.last_mut() { s.push(l); } }
+        said.resize(*starts, vec![]);
+        // One that ended early may have been followed by another that did not.
+        for s in said.iter().filter(|s| !s.contains(&"complete")) {
+            let open = s.iter().rev().find_map(|l| l.strip_prefix("claim\t")).unwrap_or("its first class");
             bad.push(format!("process {} of the tests ended in the middle of {open}", i + 1));
         }
     }
@@ -93,6 +99,7 @@ impl Engine {
         while claimed(&f.claims) < r.classes.len() {
             let plan = format!("claims\t{}\n{}", f.claims.display(), if r.batch > 0 { format!("most\t{}\n", r.batch) } else { String::new() });
             let files = files(t, want, r, i, plan)?; starts += 1;
+            let mut mark = fs::OpenOptions::new().create(true).append(true).open(said(r, i)).map_err(err(&said(r, i)))?; writeln!(mark, "{START}").map_err(err(&said(r, i)))?;
             let end = self.launch(t, want, r, &files, None, &r.classes, &said(r, i), if r.platform { "claim" } else { "" })?; remove(&files.tmp)?;
             // The others take the rest. What this one left open is found at the end.
             if !end.success() { f.broken.lock().unwrap().push(format!("process {i} of the tests ended early ({end}):\n{}", tail(&log(r, i)))); break; }
@@ -114,7 +121,7 @@ impl Engine {
         let mut why = broken.into_inner().unwrap(); let gaps = complete(&texts, r.classes.len(), claimed(&claims));
         // A process that ended early says so itself, and then which class it was at.
         why.extend(gaps);
-        let text = texts.iter().flat_map(|x| x.0.lines()).filter(|l| *l != "complete" && !l.starts_with("claim\t")).fold(String::new(), |a, l| a + l + "\n");
+        let text = texts.iter().flat_map(|x| x.0.lines()).filter(|l| *l != "complete" && *l != START && !l.starts_with("claim\t")).fold(String::new(), |a, l| a + l + "\n");
         let (mut cases, _) = parse_results(&text);
         if cases.is_empty() && !why.is_empty() { return Err(why.join("\n")); }
         cases.extend(why.into_iter().map(|w| { let (message, trace) = w.split_once('\n').map_or((w.clone(), String::new()), |(a, b)| (a.to_string(), b.to_string())); Case { class: t.tests.clone().unwrap_or_default(), name: "the process".into(), how: How::Failed, ms: 0, message, trace } }));
@@ -156,11 +163,13 @@ mod tests {
         let mut c: Vec<String> = ["a", "b", "c"].map(String::from).into(); order(&mut c, &BTreeMap::new()); assert_eq!(c, ["a", "b", "c"]);
     }
     #[test] fn nothing_is_lost_in_silence() {
-        let good = "claim\ta.A\nbegin\ta.A\ntest\ta.A\tx\tpassed\t1\t\t\nend\ta.A\t1\ncomplete\n"; let run = |t: &str, starts| (t.to_string(), starts);
-        assert!(complete(&[run(good, 1), run("complete\n", 1)], 1, 1).is_empty());
+        let good = "start\nclaim\ta.A\nbegin\ta.A\ntest\ta.A\tx\tpassed\t1\t\t\nend\ta.A\t1\ncomplete\n"; let run = |t: &str, starts| (t.to_string(), starts);
+        assert!(complete(&[run(good, 1), run("start\ncomplete\n", 1)], 1, 1).is_empty());
         // System.exit(0) in a test looks like a good end.
-        assert_eq!(complete(&[run("claim\ta.A\nbegin\ta.A\n", 1)], 1, 1), ["process 1 of the tests ended in the middle of a.A"]);
-        assert!(complete(&[run(&format!("{good}claim\ta.B\n"), 2)], 2, 2)[0].ends_with("middle of a.B"));
+        assert_eq!(complete(&[run("start\nclaim\ta.A\nbegin\ta.A\n", 1)], 1, 1), ["process 1 of the tests ended in the middle of a.A"]);
+        // The next process is not to blame, whether it came to its end or not.
+        assert_eq!(complete(&[run(&format!("start\nclaim\ta.X\nbegin\ta.X\n{good}"), 2)], 2, 2), ["process 1 of the tests ended in the middle of a.X"]);
+        assert!(complete(&[run(&format!("{good}start\nclaim\ta.B\n"), 2)], 2, 2)[0].ends_with("middle of a.B"));
         assert_eq!(complete(&[run(good, 1)], 3, 1), ["2 of 3 test classes did not run"]);
     }
     #[test] fn each_process_has_its_own_places() {

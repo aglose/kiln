@@ -1,6 +1,8 @@
 package tandoor.run;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -43,9 +45,9 @@ public final class Tests {
             plan = Files.readAllLines(Path.of(a[0]));
         }
         for (var l : plan) { int t = l.indexOf('\t'); in.computeIfAbsent(l.substring(0, t), k -> new ArrayList<>()).add(l.substring(t + 1)); }
-        // Tandoor holds the other end. When it is gone, nobody wants the result any more.
         var end = System.in; System.setIn(new ByteArrayInputStream(new byte[0]));
-        var watch = new Thread(() -> { try { while (end.read() >= 0) { } } catch (IOException e) { } Runtime.getRuntime().halt(3); }, "tandoor"); watch.setDaemon(true); watch.start();
+        var channel = System.inheritedChannel(); if (channel instanceof SocketChannel s) s.configureBlocking(false);
+        var watch = new Thread(() -> { try { gone(end, channel); } catch (IOException e) { } Runtime.getRuntime().halt(3); }, "tandoor"); watch.setDaemon(true); watch.start();
         to = Files.newBufferedWriter(Path.of(in.get("out").get(0)), StandardOpenOption.CREATE, StandardOpenOption.APPEND); var xml = Path.of(in.get("xml").get(0)); var only = in.getOrDefault("only", List.of()).stream().map(Tests::pattern).toList();
         skippedClasses = new HashSet<>(in.getOrDefault("skip", List.of()));
         includeTests = in.getOrDefault("includeTest", List.of()).stream().map(Tests::pattern).toList();
@@ -59,6 +61,16 @@ public final class Tests {
         framework.execute(in.getOrDefault("class", List.of()), only, xml);
         if (a[0].equals("-") || claims != null) say("complete");
         to.close();
+    }
+
+    /**
+     * Returns when Tandoor, which holds the other end, is gone: nobody wants the result any more. A JVM that ends waits at least 0.3 s for any
+     * thread in native code, such as a blocked read, even in halt(). So this one sleeps between looks, and goes on while shutdown hooks run.
+     */
+    static void gone(InputStream end, Channel channel) throws IOException {
+        if (!(channel instanceof SocketChannel s)) { while (end.read() >= 0) { } return; }
+        var b = ByteBuffer.allocate(64);
+        while (s.read(b.clear()) >= 0) try { Thread.sleep(100); } catch (InterruptedException e) { /* a test may interrupt every thread it finds */ }
     }
 
     interface Each { void run(String name) throws Exception; }
