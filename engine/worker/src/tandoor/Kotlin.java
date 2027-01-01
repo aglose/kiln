@@ -17,7 +17,19 @@ final class Kotlin {
         // The compiler plugins sit in the compiler's own loader too. The compiler makes a new loader for them at every call; that one asks its parent first,
         // so the plugins are loaded and warmed up once, not once per module.
         var jars = new ArrayList<>(in.all("compiler")); for (var p : in.all("plugin")) if (!jars.contains(p)) jars.add(p);
-        return CHAINS.computeIfAbsent(jars, k -> KotlinToolchains.loadImplementation(Worker.loader(k, SharedApiClassesClassLoader.newInstance())));
+        return CHAINS.computeIfAbsent(jars, k -> { var l = Worker.loader(k, SharedApiClassesClassLoader.newInstance()); preload(l); return KotlinToolchains.loadImplementation(l); });
+    }
+    private static final java.util.concurrent.atomic.AtomicBoolean PRELOADED = new java.util.concurrent.atomic.AtomicBoolean();
+    /** Loads the classes that an earlier compilation needed beside the first one here, without initializing them. A name that is not there any more does not matter. */
+    private static void preload(ClassLoader l) {
+        var list = System.getProperty("tandoor.classes");
+        if (list == null || PRELOADED.getAndSet(true)) return;
+        var t = new Thread(() -> {
+            try (var names = Files.newBufferedReader(Path.of(list))) {
+                for (String n; (n = names.readLine()) != null; ) try { Class.forName(n, false, l); } catch (ClassNotFoundException | LinkageError e) { }
+            } catch (java.io.IOException | java.io.UncheckedIOException e) { }
+        }, "preload");
+        t.setDaemon(true); t.start();
     }
     /** Reuse any already-loaded compiler toolchain for plugin-free operations (snapshot, diff, ABI). */
     static KotlinToolchains anyChain(Msg in) {

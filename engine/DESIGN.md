@@ -373,6 +373,18 @@ This avoids loading a second copy or sorting a separate class map. The
 [Compose edit check](tests/kmp_shared.py) verifies each filename and compares
 the full digest across edited, serial and clean builds.
 
+#### Saved classes of the compiler
+
+A Kotlin compilation loads some ten thousand classes of the compiler. A new JVM reads, checks and links all of them. Tandoor saves them once in a Java class data archive (CDS), and every later JVM with the same JDK, compiler tools and options maps that file. A second thread loads the classes on its list ahead of the compiler.
+
+A build never waits for the archive. After ten quiet seconds a server without one starts another JVM with the lowest priority. It repeats a whole compilation of one module with all results in a temporary folder, and writes the archive when it ends. The next command, or `tandoor stop`, ends it at once. Tandoor repeats only compilations that write nowhere else: no custom compiler plugins, no reports and no dumps. On Linux it also needs 2 GiB of free memory.
+
+The archives are in `cds` in the store, about 100 MB each. The five used last stay. Java compares an archive with the JDK and the worker's jars, and starts without it if it is missing, damaged or from something else. `TANDOOR_JAVA_OPTIONS=-Xshare:off` turns all of this off.
+
+The saved time comes before the first answer. In sessions on a small module the next dozen edits took about a tenth longer than without an archive, some 10 to 20 ms each.
+
+One-shot builds use an archive that is there but never make one. [`class_archive.py`](tests/class_archive.py) checks that making one leaves the project alone and that classes are the same with, without and with a damaged archive.
+
 ## Measured
 
 Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. `tandoor.lock` was there.
@@ -823,7 +835,7 @@ DuckDuckGo's `playDebug` variant built after accepting the reported differences 
 ## Known hard parts
 
 - **Changes that many modules really use.** Skipping does not help there; the steps themselves have to be faster.
-- **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Tandoor does it for Gradle); not tried for the compilers yet.
+- **The first build in a new JVM** is still several times slower than a warm one, even with the [saved classes](#saved-classes-of-the-compiler). What is left is mostly code that Java has not compiled yet.
 - **Plugins that change classes or resources.** Each needs a step, or blocks the modules that apply it.
 - **The first build on a machine** converts every library to dex. CI should keep Tandoor's [action cache](CACHE.md) or store between runs. Where threads share cores, as on hosted runners, conversions leave one core to the other steps and start only when none of those could, because the first Kotlin modules hold up all others.
 - **Android Studio only knows Gradle.**
