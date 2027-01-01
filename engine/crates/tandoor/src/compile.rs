@@ -1362,8 +1362,11 @@ impl Engine {
             // so its dependencies stay out of the shared compiler. Keep the
             // original plugin arguments and order, including in the key above.
             match self.kotlin_plan() {
-                KotlinPlan::Long | KotlinPlan::Server if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
-                    && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
+                plan @ (KotlinPlan::Long | KotlinPlan::Server) if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
+                    && !self.kotlin_preload(m, "kotlin").is_empty() => {
+                    separate_plugins(&mut q);
+                    if plan == KotlinPlan::Server { q = q.with("cache-plugin-loader", "true"); }
+                }
                 KotlinPlan::SharedC1 | KotlinPlan::DebugTiered if self.can_share_compiler(m) => {
                     // Custom plugins normally get just the base compiler.
                     // Adjust the loader only here, after all action keys and
