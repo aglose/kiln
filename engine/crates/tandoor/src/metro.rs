@@ -639,7 +639,9 @@ impl Engine {
         fs::rename(&saved, &plugins).ok()?;
         if !answer.notes.is_empty() || !only_modified(&[file], &answer.msg)
             || answer.msg.get("fragment-tracked").is_none() { return None; }
-        if fs::read_to_string(file).ok()?.contains('@')
+        // Other files keep their annotations and imports in the source frame.
+        let text = fs::read_to_string(file).ok()?;
+        if text.contains('@') && shape::metro_fragment(&text).is_some()
             && (!old.contains(&crate::reach::hash("kotlin", "Suppress"))
                 || answer.msg.get("fragment-suppress").is_none()) { return None; }
 

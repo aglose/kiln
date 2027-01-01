@@ -22,6 +22,7 @@ fn plain(v: &str) -> String {
 /// What a step reported besides its answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note { pub error: bool, pub text: String }
+#[derive(Default)]
 pub struct Answer { pub msg: Msg, pub notes: Vec<Note> }
 /// The step said no; the notes say why.
 pub struct Failed(pub Vec<Note>);
