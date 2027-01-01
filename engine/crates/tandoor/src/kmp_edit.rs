@@ -132,7 +132,7 @@ fn same_as_class(text: &str) -> bool {
     for (i, &t) in all.iter().enumerate() {
         match t {
             "typealias" => return false,
-            "@" if names_class_for_type(&all[i..]) => return false,
+            "@" if names_class_for_type(&all, i) => return false,
             "(" | "{" | "[" => open.push(false),
             ")" | "}" | "]" => named = open.pop().unwrap_or(true),
             ":" if i > 0 && (identifier(all[i - 1]) || all[i - 1].starts_with('`')) => if let Some(last) = open.last_mut() { *last = true; },
@@ -143,23 +143,24 @@ fn same_as_class(text: &str) -> bool {
     true
 }
 
-/// Whether annotations have a class among their arguments and may belong to a type. They do not before a keyword of a
-/// declaration, or before a name with a type.
-fn names_class_for_type(t: &[&str]) -> bool {
-    let (mut i, mut class) = (0, false);
-    while t.get(i) == Some(&"@") {
+/// Whether annotations have a class among their arguments and may belong to a type. They do not before a declaration
+/// (optional modifiers ending at a hard keyword, `constructor(`, or parameter `name:`) unless preceded by a type-only
+/// prefix (`:`, `->`, `as`, `as?`, `is`, `<`, `in`, `out`).
+fn names_class_for_type(all: &[&str], at: usize) -> bool {
+    let (mut i, mut class) = (at, false);
+    while all.get(i) == Some(&"@") {
         i += 1;
-        while t.get(i).is_some_and(|w| identifier(w) || w.starts_with('`')) && matches!(t.get(i + 1), Some(&"." | &":")) { i += 2; }
+        while all.get(i).is_some_and(|w| identifier(w) || w.starts_with('`')) && matches!(all.get(i + 1), Some(&"." | &":")) { i += 2; }
         // The brackets of several annotations come instead of a name.
-        if t.get(i) != Some(&"[") { i += 1; }
-        if t.get(i) == Some(&"<") { return true; }
-        if !matches!(t.get(i), Some(&"(" | &"[")) { continue; }
+        if all.get(i) != Some(&"[") { i += 1; }
+        if all.get(i) == Some(&"<") { return true; }
+        if !matches!(all.get(i), Some(&"(" | &"[")) { continue; }
         let mut depth = 0;
         loop {
-            match t.get(i) {
+            match all.get(i) {
                 Some(&"(" | &"[" | &"{") => depth += 1,
                 Some(&")" | &"]" | &"}") => depth -= 1,
-                Some(&":") => class |= t.get(i + 1) == Some(&":"),
+                Some(&":") => class |= all.get(i + 1) == Some(&":"),
                 None => return true,
                 _ => (),
             }
@@ -167,9 +168,31 @@ fn names_class_for_type(t: &[&str]) -> bool {
             if depth == 0 { break; }
         }
     }
-    class && t.get(i + 1) != Some(&":") && !matches!(t.get(i), Some(&"package" | &"import" | &"class" | &"interface" | &"object" | &"fun" | &"val" | &"var"
-        | &"constructor" | &"public" | &"private" | &"protected" | &"internal" | &"open" | &"abstract" | &"final" | &"sealed" | &"data" | &"enum" | &"annotation"
-        | &"value" | &"inner" | &"companion" | &"override" | &"lateinit" | &"const" | &"inline" | &"operator" | &"infix" | &"tailrec" | &"vararg"))
+    if !class { return false; }
+    let prev = at.checked_sub(1).map(|p| all[p]);
+    let prev2 = at.checked_sub(2).map(|p| all[p]);
+    if matches!(prev, Some("<" | "in" | "out" | "as" | "is"))
+        || (prev == Some(":") && prev2 != Some(":"))
+        || (prev == Some(">") && prev2 == Some("-"))
+        || (prev == Some("?") && prev2 == Some("as"))
+    {
+        return true;
+    }
+    while matches!(all.get(i), Some(
+        &"public" | &"private" | &"protected" | &"internal" | &"open" | &"abstract" | &"final" | &"sealed"
+        | &"data" | &"enum" | &"annotation" | &"value" | &"inner" | &"companion" | &"override" | &"lateinit"
+        | &"const" | &"inline" | &"operator" | &"infix" | &"tailrec" | &"vararg" | &"suspend" | &"expect"
+        | &"actual" | &"external" | &"noinline" | &"crossinline"
+    )) {
+        i += 1;
+    }
+    let declaration = match all.get(i) {
+        Some(&"package" | &"class" | &"interface" | &"object" | &"fun" | &"val" | &"var") => true,
+        Some(&"constructor") => all.get(i + 1) == Some(&"("),
+        Some(&w) if (identifier(w) || w.starts_with('`')) && all.get(i + 1) == Some(&":") && all.get(i + 2) != Some(&":") => true,
+        _ => false,
+    };
+    !declaration
 }
 
 fn names(frame: &str) -> impl Iterator<Item = (&str, &str)> { frame.lines().skip(1).filter_map(|l| l.split_once(' ')) }
@@ -501,12 +524,16 @@ mod tests {
             "val x: suspend T.(a: Int, Int)\n -> Unit = {}", "fun f(g: (`a b`: Int) /* c */ -> Unit) {}", "fun f(g: (@A(1) a: Int) -> Unit) {}",
             "fun f(): @A(B::class) String = x", "val x: List<@a.A(1, b = [C::class]) String>? = null", "fun f(): @N @A(@D(B::class)) @N String = x",
             "fun f(a: (@A(B::class) Int) -> Int) {}", "fun f(a: Map<Int, @A(B::class) Int>) {}", "val x: @`a b`(B::class) suspend () -> Unit = {}",
-            "fun f(): @[N A(B::class)] Int = 1", "fun f(): @A<B>(1) Int = 1"] {
+            "fun f(): @[N A(B::class)] Int = 1", "fun f(): @A<B>(1) Int = 1",
+            "fun f(): @A(B::class) data.Model = x", "fun f(): @A(B::class) internal.Model = x", "fun <data> f(x: data): @A(B::class) data = x",
+            "fun f(): @A(B::class) data? = null", "fun @A(B::class) data.ext() {}", "interface I { val x: @A(B::class) data\n fun y(): Int }",
+            "interface I { fun f(): () -> @A(B::class) data\n fun y(): Int }", "fun f(a: Map<Int, @A(B::class) data>) {}"] {
             assert!(!same_as_class(code), "{code}");
         }
         for code in ["fun f(a: Int): (Int) -> Unit = {}", "class A(val a: Int) { val x: (Map<Int, Int>, () -> Int) -> Unit = { _, _ -> } }",
             "fun f(a: Any) = when (a) { is Int -> 1; (1) -> 2; else -> g(a) { b: Int -> b } }",
             "@file:OptIn(A::class)\npackage a", "@S(with = B::class) @N data class A(@S(B::class) val a: Int, @S(B::class) b: Int)", "@N @Throws(E::class)\nfun f() {}",
+            "@Throws(E::class) suspend fun f() {}", "@OptIn(E::class) public suspend fun f() {}", "class C<T> @S(B::class) constructor(val x: Int)",
             "fun f(): @A(1, \"b\") List<@N Int> = l@{ return@l g(A::class) }", "@[N S(B::class)] class A"] {
             assert!(same_as_class(code), "{code}");
         }

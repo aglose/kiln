@@ -315,15 +315,15 @@ import kotlin.reflect.KClass
 @Target(AnnotationTarget.TYPE) annotation class Of(val type: KClass<*>)
 @Target(AnnotationTarget.TYPE) annotation class All(val types: Array<KClass<*>>, val count: Int = 1)
 '''
-    lib.edit(None, Annotated=declared)
+    lib.edit(None, DataModel="package data\n\nclass Model\n", Annotated=declared)
     lib.edit("Inferred", Inferred="package sample\n\nfun infers(): Int = 1\n")
     for type in ("@Of(String::class) String", "List<@Of(Int::class) String>", "@All([String::class, Int::class], 2) String", "Map<Int, @Of(Kind::class) String>",
-                 "(@Of(Item::class) String) -> Unit"):
+                 "(@Of(Item::class) String) -> Unit", "@Of(String::class) data.Model"):
         for kind in ("fun annotated()", "val annotated"):
             lib.edit(None, Annotated=declared + f"{kind}: {type} = TODO()\n")
             lib.edit(None, Inferred=f"package sample\n\n{kind.replace('annotated', 'infers')} = annotated{kind[13:]}\n")
             lib.edit(None, Inferred="package sample\n\nfun infers(): Int = 1\n")
-    lib.edit(None, "Annotated.kt", "Inferred.kt")
+    lib.edit(None, "DataModel.kt", "Annotated.kt", "Inferred.kt")
     lib.edit("Title", Title=title("a: Int = 1", "\"\" + zone + 9"))
     lib.clean()
 
