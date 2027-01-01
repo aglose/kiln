@@ -1,0 +1,31 @@
+setting,case,elapsed,rss,calls,ksp,app,kotlin,warnings,index,removed,added,offset,first,second
+setup,initial,333.854,6716792,87,136.958,32.742,494.926,2706,,,,,,
+main,restart,0.939,78492,0,0,0,0,0,,,,,,
+main,warm,42.74,3365144,0,0,0,37.543,456,,,,,,
+main,app-body,19.746,4020920,0,0,0,16.916,456,,,,,,
+main,undo,3.649,4094096,0,0,0,1.067,456,,,,,,
+main,app-signature,78.55,6291248,1,15.128,15.128,57.791,801,,,,,,
+main,middle-signature,72.721,6695636,2,10.965,6.984,58.635,1123,,,,,,
+main,low-signature,31.773,7769248,60,51.641,3.56,17.574,358,,,,,,
+c1,restart,0.943,76140,0,0,0,0,0,,,,,,
+c1,warm,38.53,3449748,0,0,0,33.916,456,,,,,,
+c1,app-body,19.303,4428580,0,0,0,16.442,456,,,,,,
+c1,undo,3.407,4439452,0,0,0,0.925,456,,,,,,
+c1,app-signature,86.462,5865820,1,13.535,13.535,66.893,801,707,2,2,25,"  note: similar multibindings: Map<Int, VpnStateCollectorPlugin>, Map<Int, ClientTool>, Map<Int,","  note: similar multibindings: Map<Int, BrokenSiteReportTriggerPlugin>, Map<Int,"
+c1,middle-signature,88.512,6655620,2,13.07,7.657,71.329,1123,996,2,2,25,"  note: similar multibindings: Map<Int, BookmarksImportScreenPromotionPlugin>, Map<Int,","  note: similar multibindings: Map<Int, CustomHeadersPlugin>, Map<Int, DeletableDataManager>,"
+c1,low-signature,37.15,7367264,60,64.05,6.263,20.145,358,,,,,,
+later,restart,0.88,77624,0,0,0,0,0,,,,,,
+later,warm,43.633,3397880,0,0,0,38.681,456,,,,,,
+later,app-body,20.004,4099496,0,0,0,17.039,456,,,,,,
+later,undo,3.787,4100628,0,0,0,1.052,456,,,,,,
+later,app-signature,88.862,5935468,1,15.335,15.335,66.787,801,707,2,2,25,"  note: similar multibindings: Map<Int, VpnStateCollectorPlugin>, Map<Int, ClientTool>, Map<Int,","  note: similar multibindings: Map<Int, DuckPlayerPageSettingsPlugin>, Map<Int,"
+later,middle-signature,78.415,6818948,2,10.767,6.8,64.418,1123,996,2,2,25,"  note: similar multibindings: Map<Int, BookmarksImportScreenPromotionPlugin>, Map<Int,","  note: similar multibindings: Map<Int, SyncSettingsPlugin>, Map<Int, VpnSettingPlugin>, Map<Int,"
+later,low-signature,34.731,7545188,60,58.806,4.359,19.333,358,,,,,,
+main-again,restart,0.736,76204,0,0,0,0,0,,,,,,
+main-again,warm,44.031,3413084,0,0,0,38.842,456,,,,,,
+main-again,app-body,21.564,4138788,0,0,0,18.556,456,,,,,,
+main-again,undo,3.696,4243868,0,0,0,1.102,456,,,,,,
+main-again,app-signature,100.884,6000896,1,17.009,17.009,76.885,801,707,2,2,25,"  note: similar multibindings: Map<Int, VpnStateCollectorPlugin>, Map<Int, ClientTool>, Map<Int,","  note: similar multibindings: Map<Int, SyncEngineLifecycle>, Map<Int,"
+main-again,middle-signature,96.35,6675396,2,16.412,7.116,75.553,1123,996,2,2,25,"  note: similar multibindings: Map<Int, BookmarksImportScreenPromotionPlugin>, Map<Int,","  note: similar multibindings: Map<Int, SyncableDataPersister>, Map<Int,"
+main-again,low-signature,38.356,7309500,60,64.06,5.524,23.653,358,,,,,,
+verify,clean,281.383,7620628,87,130.917,14.56,471.584,2706,,,,,,
