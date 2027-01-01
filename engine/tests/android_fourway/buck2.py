@@ -15,11 +15,9 @@ import subprocess
 
 from fixture import BUILD_TOOLS, COMPILE_SDK, KOTLIN, MIN_SDK, MODULES, TEST_MODULE, library_ids, write
 
-# `buck2 --version`. GitHub keeps only the releases of the 1st and 15th for good, so Linux gets the one after the Mac's:
-# https://github.com/facebook/buck2/releases/download/2027-01-01/buck2-x86_64-unknown-linux-musl.zst
-# sha256 bfeb0c7e8501e81a5937743258983ddee12e516b571708a49c0c589ab5fc019c. No Linux build has run yet: a Mac only analysed
-# this app for a Linux host, with the Mac's version.
-VERSIONS = {"Darwin": "2026-12-25-4feec86538bed662b924799efbdfae371fe2d3cf", "Linux": "2027-01-01-54f31e110b1148b4b6494e076cf0fa49b7851db5"}
+# `buck2 --version`. GitHub keeps only the releases of the 1st and 15th for good, so Linux gets the one after the Mac's, 2027-01-01.
+# That binary answers with its build ID. engine-android-fourway.yml has its URL and SHA-256.
+VERSIONS = {"Darwin": "2026-12-25-4feec86538bed662b924799efbdfae371fe2d3cf", "Linux": "00f426946e682c1af2a96eb028bfc1bb3f061c68cf2eb67dec7cc477b952620d"}
 VERSION = VERSIONS[platform.system()]
 # Maven Central's JARs of Kotlin 2.5.0: sha1, sha256, size.
 KOTLIN_JARS = {
