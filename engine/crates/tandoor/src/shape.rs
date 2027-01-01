@@ -212,6 +212,24 @@ pub fn frame(text: &str) -> Option<String> { frame_of(text, false) }
 /// spite of their annotations, but keep the signatures of those that another
 /// file can call. Whoever asks compares the compiled ABI.
 fn frame_of(text: &str, fragment: bool) -> Option<String> {
+    let (package, imports, kept) = kept(text, fragment)?;
+    let tokens = tokens(&kept)?;
+    if tokens.contains(&"import") { return None; }
+    let mut h = Hasher::new();
+    let mut add = |part: &str| { h.update(&(part.len() as u64).to_le_bytes()); h.update(part.as_bytes()); };
+    add(package);
+    let mut used: Vec<&str> = imports.lines().filter(|line| {
+        metro_import(line).is_some_and(|(_, original, local)| original == "*" || tokens.iter().any(|t| t.trim_matches('`') == local))
+    }).collect();
+    used.sort_unstable();
+    used.into_iter().for_each(&mut add);
+    add("");
+    tokens.into_iter().for_each(&mut add);
+    Some(h.finalize().to_hex()[..32].to_string())
+}
+
+/// The package, the imports and what a frame keeps of the rest.
+fn kept(text: &str, fragment: bool) -> Option<(&str, &str, String)> {
     let (package, imports, code) = metro_header(text);
     if package.is_empty() { return None; }
     let b = code.as_bytes();
@@ -262,19 +280,7 @@ fn frame_of(text: &str, fragment: bool) -> Option<String> {
         }
     }
     kept.push_str(&code[from..]);
-    let tokens = tokens(&kept)?;
-    if tokens.contains(&"import") { return None; }
-    let mut h = Hasher::new();
-    let mut add = |part: &str| { h.update(&(part.len() as u64).to_le_bytes()); h.update(part.as_bytes()); };
-    add(package);
-    let mut used: Vec<&str> = imports.lines().filter(|line| {
-        metro_import(line).is_some_and(|(_, original, local)| original == "*" || tokens.iter().any(|t| t.trim_matches('`') == local))
-    }).collect();
-    used.sort_unstable();
-    used.into_iter().for_each(&mut add);
-    add("");
-    tokens.into_iter().for_each(&mut add);
-    Some(h.finalize().to_hex()[..32].to_string())
+    Some((package, imports, kept))
 }
 
 /// None of these makes a function part of a graph. Each must have its usual
@@ -311,6 +317,32 @@ pub fn metro_fragment_frame(text: &str) -> Option<String> {
     }
     if text.contains("@Composable") && !composable { return None; }
     Some(format!("frame {}", frame_of(text, true)?))
+}
+
+/// Kotlin can call these without their name in the source.
+fn convention(name: &str) -> bool {
+    matches!(name, "plus" | "minus" | "times" | "div" | "rem" | "mod" | "unaryPlus" | "unaryMinus" | "not" | "inc" | "dec"
+        | "plusAssign" | "minusAssign" | "timesAssign" | "divAssign" | "remAssign" | "modAssign" | "rangeTo" | "rangeUntil"
+        | "contains" | "get" | "set" | "invoke" | "iterator" | "next" | "hasNext" | "compareTo" | "equals"
+        | "getValue" | "setValue" | "provideDelegate") || name.starts_with("component")
+}
+
+/// Whether a source that has a [`metro_fragment_frame`] can use these functions
+/// and properties of a dependency only inside the bodies that the frame leaves
+/// out. Then a change of them cannot alter what Metro takes from the file.
+pub fn only_in_bodies(text: &str, members: &std::collections::BTreeSet<String>) -> bool {
+    let changed = |name: &str| members.contains(name);
+    if members.iter().any(|m| !identifier(m) || convention(m)) { return false; }
+    let Some((_, imports, kept)) = kept(text, true) else { return false };
+    // A second name for one of them would have to be followed.
+    if imports.lines().filter_map(metro_import).any(|(_, name, local)| name != local && changed(name)) { return false; }
+    let Some(tokens) = tokens(&kept) else { return false };
+    tokens.iter().enumerate().all(|(i, token)| {
+        if token.starts_with('"') { return !token.contains('$') || !token.split(|c: char| c.is_ascii() && !is_word(c as u8)).any(changed); }
+        // A declaration of the same name, or a parameter, is no use of it.
+        !changed(token) || i > 0 && matches!(tokens[i - 1], "fun" | "val" | "var")
+            || tokens.get(i + 1) == Some(&":") && tokens.get(i + 2) != Some(&":")
+    })
 }
 
 /// Keep the package and annotation mode fixed on both sides of a Metro
@@ -1337,6 +1369,20 @@ mod tests {
         for header in ["import b.Inject as Composable", "import b.Composable", "import b.Scope as OptIn", ""] {
             assert_eq!(super::metro_fragment_frame(&format!("package a\n{header}\n@Composable fun S() {{ }}")), None, "{header}");
         }
+    }
+
+    #[test]
+    fn changed_members_must_stay_inside_bodies() {
+        let only = |code: &str, name: &str| super::only_in_bodies(&format!("package a\nimport b.Inject\nimport b.value\nimport b.old as new\n{code}"),
+            &std::collections::BTreeSet::from([name.to_owned()]));
+        for code in ["fun f(): Int = value()", "@Inject class A(val c: C) { fun f() { c.value() } }", "class A { val x = 1; fun f() { g(\"${value()}\") } }",
+            "fun value(): Int = b.value()", "class A(val value: Int, other: Int)", "fun f(value: Int): Int { return value }",
+            "class A { private fun f(x: Int = value()) { } }"] { assert!(only(code, "value"), "{code}"); }
+        for code in ["fun f() = value()", "class A(val x: Int = value())", "class A { val x = value() }", "fun f(x: Int = value()): Int { return x }",
+            "class A { init { value() } }", "@Named(value) class A", "class A { val x = \"${value()}\" }", "class A { val x = \"$value\" }",
+            "val x = ::value", "val x = value::class", "class A : B(value())", "val x by value"] { assert!(!only(code, "value"), "{code}"); }
+        // Another name for it, a use without any name, and a constructor.
+        for name in ["old", "getValue", "plus", "component1", "<init>"] { assert!(!only("fun f(): Int { return 1 }", name), "{name}"); }
     }
 
     #[test] fn frames_leave_out_ordinary_functions() {

@@ -421,7 +421,7 @@ final class Names implements CompilerLookupTracker {
 
     /**
      * What changed between two states of the project's own classes, as Kotlin's incremental compiler sees it: also the members of subclasses of a changed class.
-     * `before` and `after`: snapshot files of all modules. Answers `name` (hash) for the test above and `class` (binary name) for what a code generator can see.
+     * `before` and `after`: snapshot files of all modules. Answers `name` (hash) for the test above, `class` (binary name) for what a code generator can see and `member` for changed functions and properties of packages.
      */
     static void changes(Msg in, Msg out, Log log) throws Exception {
         var l = Kotlin.anyChain(in).getClass().getClassLoader(); var api = API.computeIfAbsent(l, Diff::new);
@@ -430,8 +430,10 @@ final class Names implements CompilerLookupTracker {
         var names = new TreeSet<Long>(); var classes = new TreeSet<String>();
         for (var c : (Set<?>) api.get(set, "getClasses")) { var o = api.get(c, "getParentClassId"); names.add(hash(fq(o != null ? api.get(o, "asSingleFqName") : api.get(c, "getPackageFqName")), api.get(c, "getShortClassName").toString())); classes.add(binary(api, c)); }
         for (var e : ((Map<?, ?>) api.get(set, "getClassMembers")).entrySet()) { var s = fq(api.get(e.getKey(), "asSingleFqName")); for (var m : (Set<?>) e.getValue()) names.add(hash(s, (String) m)); classes.add(binary(api, e.getKey())); }
-        for (var e : ((Map<?, ?>) api.get(set, "getPackageMembers")).entrySet()) for (var m : (Set<?>) e.getValue()) names.add(hash(fq(e.getKey()), (String) m));
+        var members = new TreeSet<String>();
+        for (var e : ((Map<?, ?>) api.get(set, "getPackageMembers")).entrySet()) for (var m : (Set<?>) e.getValue()) { names.add(hash(fq(e.getKey()), (String) m)); members.add((String) m); }
         for (var n : names) out.put("name", Long.toHexString(n)); for (var c : classes) out.put("class", c);
+        for (var m : members) out.put("member", m);
     }
     static String fq(Object o) { var s = o.toString(); return s.equals("<root>") ? "" : s; }
     static String binary(Diff api, Object id) throws Exception { return api.get(id, "asString").toString().replace('.', '$'); }

@@ -79,6 +79,8 @@ impl Tracked {
 pub struct NameDiff {
     names: HashSet<u64>,
     pub package_only: bool,
+    /// The changed package members by their own names.
+    pub members: BTreeSet<String>,
 }
 
 impl std::ops::Deref for NameDiff {
@@ -660,7 +662,8 @@ impl Engine {
             let mut m = Msg::step("changes"); m.0.extend(kotlin.0.iter().cloned()); let r = self.call(m.all("before", x.iter().map(String::as_str)).all("after", y.iter().map(String::as_str)))?;
             let names = r.msg.list("name").map(|n| u64::from_str_radix(n, 16)
                 .map_err(|e| format!("the comparison gave the odd name {n}: {e}"))).collect::<Res<_>>()?;
-            Ok(NameDiff { names, package_only: r.msg.get("class").is_none() })
+            let members = r.msg.list("member").map(String::from).collect();
+            Ok(NameDiff { names, package_only: r.msg.get("class").is_none(), members })
         });
         Ok(cell)
     }
