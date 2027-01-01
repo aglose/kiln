@@ -1426,7 +1426,7 @@ impl Engine {
                 }
                 let events = config.join("events");
                 let mut candidates = vec![];
-                let mut variants = ["minimum", "slim", "medium"];
+                let mut variants = ["lean", "targeted", "medium"];
                 if config.join("reverse").exists() { variants.reverse(); }
                 for name in variants {
                     let dir = probe.join(name);
@@ -1462,7 +1462,7 @@ impl Engine {
                 let whole = self.retry_kotlin(&at, q);
                 why.push_str(&format!(", forced whole retry {:.3}s", retry.elapsed().as_secs_f32()));
                 if whole.as_ref().is_ok_and(|a| a.notes.is_empty()) {
-                    for name in ["minimum", "slim", "medium"] {
+                    for name in ["lean", "targeted", "medium"] {
                         let dir = probe.join(name);
                         if candidates.contains(&name)
                             && fs::read(dir.join("names")).map_err(err(&dir))? == fs::read(at.join("names")).map_err(err(&at))?

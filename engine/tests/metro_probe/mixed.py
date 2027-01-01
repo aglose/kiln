@@ -1,4 +1,5 @@
 """Standalone diagnostic for an opt-in mixed KMP producer trial. No result is trusted without a whole compile."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,22 @@ import local_structure
 
 records = {}
 problems = []
+ordered_warnings = {}
+
+
+def singleton_sources(classes, common):
+    # Prior bytecode only suggests sources to recompile. The observer still
+    # checks actual reads against both whole compilations.
+    found = set()
+    for artifact in classes.rglob("ComposableSingletons$*Kt.class"):
+        data = artifact.read_bytes()
+        if b"composableLambdaInstance" not in data:
+            continue
+        name = artifact.stem.split("$", 1)[1].removesuffix("Kt") + ".kt"
+        for src in common:
+            if src.name == name and name.encode() in data:
+                found.add(src)
+    return found
 
 
 def configure(arm):
@@ -27,7 +44,11 @@ def configure(arm):
     subprocess.run(["javac", "-proc:none", "-cp", os.pathsep.join(jars), "-d", str(classes),
                     str(Path(__file__).with_name("Observer.java"))], check=True)
     subprocess.run(["jar", "cf", str(folder/"observer.jar"), "-C", str(classes), "."], check=True)
-    arm.env.update(TANDOOR_KMP_METRO_PROBE=str(folder), TANDOOR_OUT=str(arm.temp / "demo-out"))
+    arm.env.update(TANDOOR_KMP_METRO_PROBE=str(folder))
+
+
+def select(arm):
+    folder = arm.temp / "observer"
     src = arm.root / "app/shared/src"
     common = {p:p.read_text() for p in src.glob("commonMain/kotlin/**/*.kt")}
     android = set(src.glob("androidMain/kotlin/**/*.kt"))
@@ -47,9 +68,16 @@ def configure(arm):
     small = ("remember(", "@Composable (", "Modifier =", "if (")
     dense = [(t.count("@Composable"), p) for p,t in common.items()
              if "remember" in t and "actual " not in t and "expect " not in t]
+    singletons = singleton_sources(Path(arm.env["TANDOOR_OUT"]) / "debug/app/shared/kotlin", common)
+    print("Compose lambda sources", sorted((p.stat().st_size,p.name) for p in singletons), flush=True)
+    if not singletons:
+        print("No singleton producer found. Retaining the medium control and testing automatic propagation.")
+    # The first trial relies on the platform files dirtied by Metro. Missing
+    # platform callbacks or even a single changed lookup row reject the trial.
+    lean = models | set(sorted(singletons, key=lambda p: (p.stat().st_size,p))[:1])
     producers = {
-        "minimum": platform | {min(models, key=lambda p: (p.stat().st_size, p))} | compose(("remember(",)),
-        "slim": platform | models | compose(small),
+        "lean": lean,
+        "targeted": lean | platform | compose(small),
         "medium": platform | models | compose(small + ("rememberSaveable(", "when (", "LaunchedEffect("))
                   | {max(dense)[1]},
     }
@@ -101,9 +129,20 @@ def capture(arm, case, out, data, row):
     print("Record",arm.tool,case,step,len(data["warnings"]),checks["apk"],flush=True)
     if arm.tool == "main" and case != "fresh":
         records[case] = checks
+        ordered_warnings[case] = data["warnings"]
         return
     original = records[arm.expected if case=="fresh" else case]
     status = {k: checks[k] == v for k,v in original.items()}
+    if case != "fresh":
+        # Timed arms have matching absolute paths. Compare raw ordered
+        # diagnostics too, before any root substitution used for --once.
+        status["raw_warnings"] = data["warnings"] == ordered_warnings[case]
+        if not status["raw_warnings"]:
+            left, right = data["warnings"], ordered_warnings[case]
+            for index, (actual, expected) in enumerate(zip(left, right)):
+                if actual != expected:
+                    print("First raw warning mismatch", index, str(actual)[:600], str(expected)[:600])
+                    break
     print("Parity",status,flush=True)
     if not all(status.values()):
         problems.append((case,status))
@@ -137,7 +176,7 @@ def capture(arm, case, out, data, row):
     path = standard(os.fsencode(edited))
     facade = edited.read_text().splitlines()[0].split()[1].replace(".", "/") + "/" + edited.stem + "Kt.class"
     row["proof"] = {}
-    for name in ("minimum", "slim", "medium"):
+    for name in ("lean", "targeted", "medium"):
         folder = proof / name
         events = (folder / "events").read_text().splitlines()
         observed -= len(events)
@@ -183,12 +222,30 @@ def run(arms,temp):
     main.mixed = shadow.mixed = True
     gradle.warm()
     main.warm()
+    # D8 diagnostics include input paths and sort by those paths. Run both
+    # tools at the very same locations, with separate fixtures and stores.
+    # Only the ephemeral hosted race directories are moved, after stop().
+    pristine = shadow.root
+    shadow.root, shadow.edits = main.root, deepcopy(main.edits)
+    for key in ("TANDOOR_STORE", "TANDOOR_OUT"):
+        shadow.env[key] = main.env[key]
     configure(shadow)
-    shadow.warm()
-    shadow.rounds = len((temp/"observer/events").read_text().splitlines())
     initial = main.edits.structure.files["middle",True].read_bytes()
-    samples = {key:arms[key].session(1,structural=True) for key in ("gradle-ic","main","candidate")}
+    samples = {key:arms[key].session(1,structural=True) for key in ("gradle-ic","main")}
+    for path in (main.root, Path(main.env["TANDOOR_STORE"]), Path(main.env["TANDOOR_OUT"])):
+        assert path.parent == temp
+        path.rename(temp / ("control-" + path.name))
+    pristine.rename(shadow.root)
+    shadow.warm()
+    select(shadow)
+    shadow.rounds = len((temp/"observer/events").read_text().splitlines())
+    samples["candidate"] = shadow.session(1,structural=True)
     assert main.hashes == shadow.hashes
+    # The same cumulative edits are still present in the second fixture.
+    # Restore the control tree and store for the independent cold main arm.
+    for path in (main.root, Path(main.env["TANDOOR_STORE"]), Path(main.env["TANDOOR_OUT"])):
+        path.rename(temp / ("observed-" + path.name))
+        (temp / ("control-" + path.name)).rename(path)
     for i,case in enumerate(reversed(local_structure.CASES[-2:]),1):
         if i==2:
             main.edits.structure.files["middle",True].write_bytes(initial)
