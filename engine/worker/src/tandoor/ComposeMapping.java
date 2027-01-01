@@ -92,35 +92,40 @@ public final class ComposeMapping implements Tools.Run {
 
     private static final String HASH = "# pg_map_hash: SHA-256 ";
 
-    // The Compose plugin keeps pg_map_id. Only the hash of the combined body
-    // changes. Stream both passes since the R8 mapping can be hundreds of MB.
+    // Preserve pg_map_id. Reserve fixed-width hash fields so we can normalize
+    // and hash even a large R8 map in one pass, then fill in the header.
     static void merge(Path source, Path target, CharSequence compose) throws Exception {
         var digest = MessageDigest.getInstance("SHA-256");
-        var header = new ArrayList<String>();
-        try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest);
-             var writer = new BufferedWriter(new OutputStreamWriter(sink, UTF_8))) {
-            body(source, compose, writer, header);
-        }
-        var hash = HexFormat.of().formatHex(digest.digest());
+        var offsets = new ArrayList<Long>();
         Files.createDirectories(target.toAbsolutePath().getParent());
-        try (var writer = Files.newBufferedWriter(target)) {
-            for (var line : header) writer.append(line.startsWith(HASH) ? HASH + hash : line).append('\n');
-            body(source, compose, writer, null);
-        }
-    }
-
-    private static void body(Path source, CharSequence compose, Writer writer, List<String> header) throws IOException {
-        try (var reader = Files.newBufferedReader(source)) {
+        try (var reader = Files.newBufferedReader(source);
+             var file = new FileOutputStream(target.toFile())) {
+            var channel = file.getChannel();
             var line = reader.readLine();
             while (line != null && line.startsWith("#")) {
-                if (header != null) header.add(line);
+                if (line.startsWith(HASH)) {
+                    file.write(HASH.getBytes(UTF_8));
+                    offsets.add(channel.position());
+                    file.write(new byte[64]);
+                } else {
+                    file.write(line.getBytes(UTF_8));
+                }
+                file.write('\n');
                 line = reader.readLine();
             }
-            while (line != null) {
-                writer.append(line).append('\n');
-                line = reader.readLine();
+            try (var writer = new BufferedWriter(new OutputStreamWriter(new DigestOutputStream(file, digest), UTF_8.newEncoder()))) {
+                while (line != null) {
+                    writer.append(line).append('\n');
+                    line = reader.readLine();
+                }
+                writer.append(compose);
+                writer.flush();
+                var hash = HexFormat.of().formatHex(digest.digest()).getBytes(UTF_8);
+                for (long offset : offsets) {
+                    channel.position(offset);
+                    file.write(hash);
+                }
             }
-            writer.append(compose);
         }
     }
 }

@@ -24,9 +24,14 @@ def check_mapping(mapping, expected_symbol):
     assert data.count(b"ComposeStackTrace -> $$compose:") == 1, data[-400:]
     compose_section = data.split(b"ComposeStackTrace -> $$compose:")[1]
     assert expected_symbol in compose_section, compose_section[:500]
-    assert b"ComposeStackTrace -> $$compose:" not in (mapping.parent / "mapping-base.txt").read_bytes()
-    headers = data.split(b"# pg_map_hash: SHA-256 ", 1)
-    expected, body = headers[1].split(b"\n", 1)
+    base = (mapping.parent / "mapping-base.txt").read_bytes()
+    assert b"ComposeStackTrace -> $$compose:" not in base
+    marker = b"# pg_map_hash: SHA-256 "
+    original_header, original_tail = base.split(marker, 1)
+    header, tail = data.split(marker, 1)
+    expected, body = tail.split(b"\n", 1)
+    assert header == original_header  # Includes pg_map_id.
+    assert body.startswith(original_tail.split(b"\n", 1)[1])
     assert hashlib.sha256(body).hexdigest().encode() == expected
     return data
 
