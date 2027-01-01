@@ -607,6 +607,45 @@ impl Engine {
         Ok(Some(Edit { files: vec![], outside: Some(Outside { every, witnesses, local, dependency }) }))
     }
 
+    /// In KMP, unlocated Metro reads can occur only in the platform
+    /// fragment. Intersecting all rows would miss them. Require exactly
+    /// one fresh common row with no change to graph contributions, and
+    /// reject a changed name read anywhere in the previous whole module.
+    pub fn metro_fragment_compile(&self, at: &Path, step: &str, request: &Msg) -> Option<(Answer, String)> {
+        let file = request.get("modified")?;
+        let previous = self.ver(step)?;
+        let rows = crate::lookups::raw_rows(&fs::read(at.join("names")).ok()?).ok()?;
+        let old = rows.get(file)?.as_ref()?;
+        if old.is_empty() || rows.values().any(Option::is_none) { return None; }
+        let mut attempt = request.clone().with("verify-readers", "true");
+        if attempt.get("fanout").is_none() { attempt = attempt.with("fanout", "true"); }
+        // As for isolated JVM signatures, keep the contribution table of
+        // the whole compile. The caller discards the entire IC directory on
+        // any failure, including a compiler rebuild that removes the backup.
+        let plugins = at.join("ic/caches-jvm/compilerPluginFiles");
+        let saved = at.join("ic/previous-compilerPluginFiles");
+        if !plugins.join("sources-referenced-by-plugins.tab").is_file() || saved.exists() { return None; }
+        fs::rename(&plugins, &saved).ok()?;
+        let answer = self.worker().ok()?.call(attempt).ok()?;
+        remove(&plugins).ok()?;
+        fs::rename(&saved, &plugins).ok()?;
+        if !answer.notes.is_empty() || !only_modified(&[file], &answer.msg)
+            || answer.msg.get("fragment-tracked").is_none() { return None; }
+        if fs::read_to_string(file).ok()?.contains('@')
+            && (!old.contains(&crate::reach::hash("kotlin", "Suppress"))
+                || answer.msg.get("fragment-suppress").is_none()) { return None; }
+
+        let tools = Msg::default().all("compiler", request.list("compiler")).all("plugin", request.list("plugin"));
+        let snap = self.snapshot(&at.join("kotlin"), &tools).ok()?;
+        if snap != previous.snap {
+            let one = |snap: &str| [(step.to_owned(), Ver { snap: snap.into(), ..Default::default() })];
+            let diff = self.changed_names(&one(&previous.snap), &one(&snap), &tools).ok()?;
+            let diff = diff.get()?.as_ref().ok()?;
+            if !diff.package_only || rows.values().flatten().flatten().any(|h| diff.contains(h)) { return None; }
+        }
+        Some((answer, snap))
+    }
+
     /// The caller owns the busy marker. Nothing is indexed, cached or made
     /// available to downstream steps until this check or the retry succeeds.
     pub fn metro_compile(
