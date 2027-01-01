@@ -1,11 +1,11 @@
 name: Local edit race
-run-name: Compare resident Kotlin loaders and verify clean outputs
+run-name: Compare cached Metro loaders with tuned Gradle and verify clean outputs
 on: workflow_dispatch
 permissions: { contents: read }
 jobs:
   low:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 120
     env: { APP: kotlinconf, GRADLE_OPTS: -Dorg.gradle.workers.max=4 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803

@@ -1,6 +1,7 @@
 """KotlinConf only. Inspect per-module evidence and compare every low edit."""
 import hashlib
 from collections import Counter
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import local_race as race
 import local_structure as edits
 
 assert os.environ["APP"] == "kotlinconf"
+assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
 temp = Path(os.environ["RUNNER_TEMP"])
 arms = race.prepare_projects("kotlinconf", temp, True)
 tools = ("main", "candidate")
@@ -76,7 +78,20 @@ def apply(snapshot):
         if data != f.read_bytes():
             f.write_bytes(data)
 
-# Count actual compiler definitions on a separate, untimed first build.
+# Use the structural race's Gradle settings and cold daemon boundaries.
+arms["gradle"].warm()
+trials = race.tune(arms["gradle"])
+if arms["gradle"].setting == "project":
+    arms.pop("gradle-project")
+for name in ("gradle-project", "gradle-ic"):
+    if name in arms:
+        for subdir in ("wrapper/dists", "caches/modules-2"):
+            src = Path(arms["gradle"].env["GRADLE_USER_HOME"]) / subdir
+            if src.is_dir():
+                shutil.copytree(src, Path(arms[name].env["GRADLE_USER_HOME"]) / subdir)
+        arms[name].warm()
+
+# Count actual compiler and registrar definitions in a separate untimed session.
 for tool in tools:
     arm = arms[tool]
     arm.env["TANDOOR_JAVA_OPTIONS"] = f"-Xlog:class+load=info:file={temp}/loads-{tool}-%p.log"
@@ -87,26 +102,37 @@ for tool in tools:
             first = initial
         else:
             compare("prime", first, initial)
+        for level, n in (("app", 91), ("app", 92), ("low", 91), ("low", 0), ("app", 0)):
+            arm.edits.change(level+"-body", n)
+            arm.build("trace", n, marker=f"local_{level}_{n}_body")
+        compare("trace undo", initial, hot(arm))
     finally:
         arm.stop()
     arm.env.pop("TANDOOR_JAVA_OPTIONS")
-    count = sum(p.read_bytes().count(b"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler source:") for p in temp.glob(f"loads-{tool}-*.log"))
-    print("compiler loads",tool,count)
+    for p in temp.glob(f"loads-{tool}-*.log"):
+        data = p.read_bytes()
+        print("class definitions", tool, p.name, "compiler", data.count(b"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler source:"),
+              "Metro", data.count(b"dev.zacsweers.metro.compiler.MetroCompilerPluginRegistrar source:"))
+        p.unlink()
     arm.warm()
 
+tools = race.columns([arms])
 samples = []
 for rev in range(1,6):
     session, saved, results = {}, {}, {}
     for tool in race.order(rev-1,0,tools):
         arm = arms[tool]
+        if tool.startswith("gradle"):
+            session[tool] = arm.session(rev, structural=True)
+            continue
         arm.hashes.clear()
         results[tool] = {}
         row = session[tool] = {}
         try:
-            row["restart"] = arm.build("restart",rev)
+            arm.build("restart",rev)
             arm.edits.change("app-body",50+rev)
-            row["warm"] = arm.build("warm",rev,marker=f"local_app_{50+rev}_body")
-            row["unchanged"] = arm.build("unchanged",rev,same="warm")
+            arm.build("warm",rev,marker=f"local_app_{50+rev}_body")
+            arm.build("unchanged",rev,same="warm")
             for case in edits.CASES:
                 arm.edits.structure.change(case,rev)
                 row[case] = arm.build(case,rev,marker=edits.marker(case,rev))
@@ -125,7 +151,8 @@ for rev in range(1,6):
     for case in edits.CASES:
         compare(case, results["main"][case], results["candidate"][case])
     samples.append(session)
-    Path("loader.json").write_text(json.dumps(samples,indent=2))
+    Path("loader.json").write_text(json.dumps(dict(samples=samples, tuning=trials,
+        setting=arms["gradle"].setting),indent=2))
     # Off timer, replay snapshots against independent cache-off builds.
     arm = arms["main"]
     for case, snapshot in saved.items():
@@ -135,6 +162,9 @@ for rev in range(1,6):
         compare("clean "+case,results["main"][case],summarize(arm,clean,arm.result))
         shutil.rmtree(clean)
     assert not failures, failures
+with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+    with redirect_stdout(summary):
+        race.report(samples, "kotlinconf")
 from statistics import median
 for case in samples[0]["main"]:
     values=[[session[t][case]["seconds"] for session in samples] for t in tools]
