@@ -53,6 +53,64 @@ dispatch commit, creates no latest release and does not update existing releases
 Choose the commit while it is the tip of main. Older or unpublished pins can still
 build from source. This flow is separate from the versioned archives below.
 
+## Private D8 for clean debug builds
+
+A project can build its own D8 executable for one-shot builds. Tandoor never looks
+for a program in a checkout or downloads one. The ordinary JVM is the default.
+R8, L8, release builds, incremental class changes and plugin transforms always
+use the JVM. A persistent compiler server also stays on the JVM.
+
+Use a trusted Linux x86-64-v3 build machine with at least four CPUs and 16 GB
+of RAM. Set `JAVA_HOME` to the project's JDK and `GRAALVM_HOME` to a GraalVM
+with Native Image, G1 and profile-guided optimization. The build needs a debug
+project with a lock file and the matching Tandoor checkout and executable.
+
+```sh
+export TANDOOR="$(command -v tandoor)"
+(cd "$PROJECT" && "$TANDOOR" build :app --variant debug --once --locked)
+python3 engine/native_program.py make "$PROJECT" "$HOME/private-d8" :app
+```
+
+Use a new directory outside the checkout. Training and compiling twice can take
+many minutes, so do this once on a trusted build machine, outside timed CI jobs.
+The script checks each input jar against the lock, traces a debug build, then
+trains the instrumented program and builds the optimized one. It compares two
+fresh builds in the same directory, including the signed APK, dex files,
+dependency graphs and warnings. A failed native request fails the comparison
+even if the JVM successfully took over.
+
+Keep the printed `TANDOOR_NATIVE_SHA256` in trusted CI settings, independently
+of the directory you saved. It pins the manifest, which records the program's
+SHA-256, build inputs, toolchain release hashes, training metadata and profile
+hash. Trust only a pin from your own build. Reading a replacement pin from a
+restored cache or pull request would let its author run code on the runner.
+
+```sh
+export TANDOOR_NATIVE="$HOME/private-d8"
+# TANDOOR_NATIVE_SHA256 is supplied separately by CI.
+(cd "$PROJECT" && "$TANDOOR" build :app --variant debug --once --locked --json)
+```
+
+The `nativeD8` field reports completed requests, warning retries and whether
+the native worker failed. D8 can include runtime-specific details when it
+warns about Kotlin metadata. A request that warns is discarded and repeated
+on the JVM so both its warnings and files come from the same invocation.
+There is no field if the build never tried the program. A changed
+D8 class path, worker source or recipe needs a new program and pin.
+The 6 GiB JVM runs alongside a D8 heap of at most 3 GiB. Smaller settings,
+custom Java options, unsupported machines, a missing pin or a failed check
+leave the work to Java. Strict metadata checks stop a program on a missing
+reflection registration. On failure Tandoor discards that step's partial
+outputs and retries on the JVM. Unset both variables to switch off the feature.
+
+See the [hosted comparisons](benchmarks/native-d8.md) for setup costs,
+warning retries and the number of clean builds needed to recover the cost.
+To exercise an earlier source pin and fresh warning retries from a trusted
+engine checkout, run `python3 engine/tests/native_program.py --metadata` with
+`tandoor` on PATH and the same toolchain. Set `PREVIOUS_WORKER_DIR` to a previous
+`worker/src/tandoor` with different `Dex.java`, `Tools.java` and `D8Tool.java` to
+check each source change independently.
+
 ## Release downloads
 
 Choose a version on [Releases](https://github.com/aglose/tandoor/releases) that offers engine binaries. Download the `.tar.gz` archive for Linux x64 or macOS arm64 along with either its matching `.tar.gz.sha256` file or the multi-platform `SHA256SUMS.txt` bundle (plus `SHA256SUMS.txt.asc` or `SHA256SUMS.txt.sig` when signed) into an empty directory. Substitute the version and platform you chose below.

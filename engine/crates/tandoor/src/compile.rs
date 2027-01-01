@@ -620,7 +620,7 @@ impl Engine {
                 self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
             }
         }
-        self.finish_ksp(&at, dirs, &mut r, known, local)?;
+        self.finish_ksp(&at, dirs, &mut r, valid, known, local)?;
         self.done(&step, r);
         if restored { self.worked(&step, t, "restored previous KSP outputs"); }
         else if cached { self.worked(&step, t, crate::cache::RESTORED); }
@@ -663,13 +663,13 @@ impl Engine {
     }
 
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
-    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>) -> Res<(Msg, String)> {
+    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>, fragments: bool) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
         if let Some(k) = &m.kotlin.kmp {
             let sets = self.sets(m);
             a.push("-Xmulti-platform".into());
             if let Some(arg) = common_sources(&sources[common]) { a.push(arg); }
-            if sets.len() > 2 {
+            if sets.len() > 2 || fragments {
                 // A shared fragment may itself provide an actual or introduce
                 // an expect. Generated sources belong to the platform leaf.
                 let dirs: Vec<_> = sets.iter().flat_map(|name| {
@@ -769,7 +769,7 @@ impl Engine {
         let (src, common) = self.before_kapt(m);
         let c = self.class_path(m, "compile")?;
         let (processors, sums) = self.processor_classpath(m, "kapt")?;
-        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src, common)?;
+        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src, common, false)?;
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
         for arg in self.java_args(m) {
@@ -865,6 +865,48 @@ impl Engine {
                 | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"))
     }
 
+    // KT-86703 needs both the source fragment graph and the corresponding
+    // incremental classpath metadata. Keep the path local to Android debug.
+    fn fragment_ic(&self, m: &Module) -> bool {
+        self.p.kotlin_version == "2.5.0" && self.v.build_type == "debug"
+            && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == "android")
+            && (m.features.compose.is_some() || m.features.kotlin_serialization)
+            && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
+            && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
+            // A partial compile cannot reconstruct Metro's module-wide
+            // lookups. Its own verified path excludes KMP modules.
+            && m.features.metro.is_none() && !m.features.parcelize && m.kotlin.kapt.is_none()
+            && !self.kotlin_preload(m, "kotlin").is_empty()
+            && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
+    }
+
+    // A paired declaration, a generated source or any change in membership
+    // still requires the whole module. Include the *previous* hashes as
+    // evidence too, so deleting an expect or actual keyword cannot slip by.
+    fn fragment_inputs(&self, m: &Module, files: &BTreeMap<String, String>) -> Option<String> {
+        let dir = self.p.root.join(&m.dir).join("src");
+        let generated = [true, false].map(|common| crate::compose::sources(&self.at(&m.path), common));
+        let mut fixed = vec!["fragment-metadata-v1"];
+        for (file, digest) in files {
+            if !file.ends_with(".kt") || file.contains([',', ':']) { return None; }
+            let text = fs::read_to_string(file).ok()?;
+            if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
+            // Our Compose accessors use extension properties delegated to
+            // lazy. They cannot delegate an interface, and their content is
+            // fixed just like their paired expect/actual declarations.
+            if m.features.compose_resources.is_some() && generated.iter().any(|d| Path::new(file).starts_with(d)) {
+                fixed.extend([file.as_str(), digest.as_str()]);
+                continue;
+            }
+            if text.contains("by") && !crate::shape::only_property_delegates(&text) { return None; }
+            if text.contains("JvmPackageName") { return None; }
+            if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
+                fixed.extend([file.as_str(), digest.as_str()]);
+            }
+        }
+        Some(hash(fixed))
+    }
+
     /// Only let Kotlin reuse the IC graph for plain Kotlin sources. Plugins
     /// and generators can inspect declarations outside Kotlin's lookup graph.
     fn kmp_source_ic(&self, m: &Module) -> bool {
@@ -898,7 +940,7 @@ impl Engine {
             if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
             // A local delegated interface can yield a different method order
             // when Kotlin sees a class file instead of its source.
-            if text.contains("by") && !crate::shape::delegated_types(&text)?.is_empty() { return None; }
+            if text.contains("by") && !crate::shape::delegates(&text)?.is_empty() { return None; }
             // A JVM package override can put obsolete package parts in a
             // different metadata bucket from the one Kotlin invalidates.
             if text.contains("JvmPackageName") { return None; }
@@ -940,7 +982,17 @@ impl Engine {
         }
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; remove(&at.join(plugin_folder("kotlin")))?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
-        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common)?;
+        let fragment_key = if self.fragment_ic(m) && !emit && m.features.compose.as_ref().is_none_or(|c| {
+            matches!(self.p.outside.switch(&c.reports), Ok(false)) && matches!(self.p.outside.switch(&c.metrics), Ok(false))
+        }) {
+            self.fragment_inputs(m, &files)
+        } else { None };
+        let fragments = fragment_key.is_some();
+        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common, fragments)?;
+        let compiler = if fragments {
+            q = q.with("common-ic", "true").with("arg", "-Xuse-metadata-on-incremental-classpath");
+            hash([compiler.as_str(), "fragment-metadata-v1"])
+        } else { compiler };
         let key = hash([compiler, c.key.clone(), emit.to_string()]);
         let folders = at.join(plugin_folder("kotlin"));
         let reported = self.plugin_folders(m, &folders).iter().all(|d| d.is_dir());
@@ -992,6 +1044,7 @@ impl Engine {
                     // A later edit still has to match those exact snapshots.
                     r.compiled = o.compiled.clone();
                     r.gives = o.gives.clone();
+                    r.frames = o.frames.clone();
                     self.done(&step, r); return Ok(());
                 }
                 reason = Some(evidence);
@@ -999,7 +1052,7 @@ impl Engine {
         }
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         let kmp = self.standard_kmp(m);
-        let source_ic = kmp && self.kmp_source_ic(m);
+        let source_ic = fragments || (kmp && self.kmp_source_ic(m));
         // On Kotlin 2.5+ we can collect complete lookup evidence (`names`)
         // without enabling JVM IC. Earlier Kotlin versions only populate
         // LOOKUP_TRACKER under IC, so keep IC on for them (restored modules
@@ -1056,8 +1109,9 @@ impl Engine {
         // Kotlin can emit delegated methods in a different order when the
         // interface comes from a previous class file instead of source. In
         // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
-        // Keep no-op and lookup skips above. Once a compile is necessary,
-        // compile the whole module if generated delegation could target local source.
+        // Keep no-op and lookup skips above. Once a compile is necessary, it
+        // includes the wrappers and the sources of their interfaces. The whole
+        // module is compiled if it is not certain which ones these are.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
         // A failed whole-target KMP compile forgets the step but leaves the
@@ -1085,13 +1139,25 @@ impl Engine {
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
-        let fixed = if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
+        let mut fixed = if let Some(digest) = fragment_key {
+            Some((digest, "fragment metadata"))
+        } else if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
         let old = old.filter(|o| {
             if m.kotlin.kmp.is_none() { return true; }
             let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
             if let (Some((expected, kind)), [sources, cache]) = (&fixed, o.gives.as_slice()) {
-                if expected == sources && !modified.is_empty()
-                    && o.files.keys().eq(r.files.keys()) && o.saw == r.saw && o.compiled == r.compiled
+                // Kotlin's metadata-aware compiler also understands changes
+                // in project classpath snapshots. Preserve their order and
+                // membership, and pass libs-same=false for any pending diff.
+                // A different external dependency changes the request key.
+                let inputs = if fragments {
+                    o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id))
+                        && o.compiled.len() == r.compiled.len()
+                        && (!modified.is_empty() || o.compiled != r.compiled)
+                } else {
+                    !modified.is_empty() && o.saw == r.saw && o.compiled == r.compiled
+                };
+                if expected == sources && inputs && o.files.keys().eq(r.files.keys())
                     && self.kotlin_ic_digest(&at).as_ref() == Some(cache) {
                     reason = Some(format!("{why}, KMP {kind} changes"));
                     return true;
@@ -1110,20 +1176,37 @@ impl Engine {
         let metro_inputs = if metro_ic && incremental {
             crate::metro::inputs(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref())
         } else { None };
-        let metro_edit = old.as_ref().zip(metro_inputs.as_ref())
+        if metro_inputs.is_some() {
+            r.frames = crate::metro::frames(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref());
+        }
+        let mut metro_edit = old.as_ref().zip(metro_inputs.as_ref())
             .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
-        // Local delegates still require a whole compile. Keep an exact result
-        // for undo in the same bounded history as the application.
+        // Changes that Metro does not let through still require a whole
+        // compile, which wrappers make long. Keep an exact result for undo in the same
+        // bounded history as the application.
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
-        let delegation = (old.is_some() || delegated_library)
-            && ksp::may_delegate(&at.join("ksp"), old.as_ref().unwrap_or(&r), &r, &c.jars)?;
+        // fragment_inputs already checked every source for interface
+        // delegation. Standard KMP has no KSP wrappers to add.
+        let together = if !fragments && (old.is_some() || delegated_library || can_seed) {
+            self.delegation_index.delegated_sources(&at.join("ksp"), &r, &modified)?
+        } else { Ok(ksp::Delegation::default()) };
+        let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
+        if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
+            metro_edit = self.outside_metro(&at, o, &r, files)?;
+        }
+        let reuse_contributions = metro_inputs.is_some() && self.p.kotlin_version == "2.4.21"
+            && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
+        let local = old.as_ref().filter(|_| reuse_contributions && metro_edit.is_some())
+            .and_then(|o| crate::metro::Local::read(&at, o, &modified));
         let old = match old {
-            Some(o) if delegation => {
+            Some(o) if together.is_err() => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
-                reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
+                let file = together.as_ref().unwrap_err();
+                reason = Some(format!("{why}, full compilation for generated Kotlin delegation in {file}"));
                 None
             }
-            Some(o) if metro_edit.is_some()
+            Some(o) if metro_edit.is_some() && (!reuse_contributions || local.is_some())
+                && o.gives.len() == o.files.len() + 1
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
             Some(o) if metro => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
@@ -1132,7 +1215,27 @@ impl Engine {
             }
             other => other,
         };
-        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; }
+        // Kotlin takes whatever a plugin generated for a file it is told to
+        // compile for changed. With Metro that includes the graph. There it
+        // compiles contributed wrappers in any case, so name the interfaces only.
+        let own = metro_edit.is_some() && old.is_some();
+        let mut extra = 0;
+        let mut include = |modified: &mut Vec<String>| {
+            let witnesses = metro_edit.iter().filter_map(|e| e.outside.as_ref()).flat_map(|o| &o.witnesses);
+            // An interface may simultaneously be a lookup witness. Name it
+            // once and distinguish these extra roots from actual edits.
+            let before = modified.len();
+            for f in together.iter().flat_map(|files| files.sources(own)).chain(witnesses) {
+                if !modified.contains(f) { modified.push(f.clone()); }
+            }
+            // A verified literal publishes a class without touching live
+            // compiler state. Refresh its source on the next normal IC run.
+            if let Some(f) = local.as_ref().and_then(|l| l.deferred.as_ref()) {
+                if !modified.contains(f) { modified.push(f.clone()); }
+            }
+            extra = modified.len() - before;
+        };
+        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }
         self.begin(&step)?;
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
@@ -1174,10 +1277,15 @@ impl Engine {
                         let seed_rem: Vec<String> = seed.files.keys().filter(|f| !r.files.contains_key(*f)).cloned().collect();
                         let total_changed = seed_mod.len() + seed_rem.len();
                         if total_changed > 0 && total_changed * 4 <= r.files.len()
-                            && !ksp::may_delegate(&at.join("ksp"), &seed, &r, &c.jars)?
+                            && together.is_ok()
+                            // The initial delegation scan predates the seed diff.
+                            // Never restore a seed missing manually edited wrapper roots.
+                            && seed_mod.iter().all(|p| !p.ends_with(".kt") || fs::read_to_string(p)
+                                .is_ok_and(|s| !s.contains("by") || crate::shape::delegates(&s).is_some_and(|v| v.is_empty())))
                             && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"], &tree)
                         {
                             modified = seed_mod;
+                            include(&mut modified);
                             removed = seed_rem;
                             why = format!("incremental Kotlin from local seed ({total_changed} changed files)");
                             old = Some(seed);
@@ -1232,6 +1340,8 @@ impl Engine {
             edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
         }
         let mut compile_tools = None;
+        let mut package_before = None;
+        let mut valid_ic = true;
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
@@ -1268,18 +1378,55 @@ impl Engine {
                 _ => {}
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
+            // Diagnostics must not affect action, seed or exact undo keys.
+            let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
+            if trace { q = q.with("fanout", "true"); }
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
                 self.forget(&step)?;
                 let version = if emit { &abi_id } else { &step };
-                self.metro_compile(&at, q, edit, &mut why, version).map(|(answer, checked)| {
+                self.metro_compile(&at, q, edit, &mut why, version, local).map(|(answer, checked)| {
                     snapshot = checked;
                     answer
+                })
+            // Partial KMP compilation can diagnose legal code, including
+            // inherited overrides and constructors (KT-93225, KT-93122,
+            // KT-93466). Only publish diagnostics from the whole compiler.
+            } else if fragments && old.is_some() {
+                self.forget(&step)?;
+                let trial = self.worker()?.call(q.clone());
+                match trial {
+                    Ok(a) if a.notes.is_empty() => Ok(a),
+                    _ => {
+                        why.push_str(", full compilation after fragment diagnostics");
+                        self.retry_kotlin(&at, q)
+                    }
+                }
+            } else if old.is_some() && incremental {
+                self.call_unpublished(q.clone()).and_then(|answer| {
+                    if ksp::late_delegation(&at, &answer.msg) {
+                        self.forget(&step)?;
+                        why.push_str(", full compilation after Kotlin delegation check");
+                        return self.retry_kotlin(&at, q);
+                    }
+                    self.publish_warnings(&answer);
+                    Ok(answer)
                 })
             } else { self.call(q) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
+            if trace {
+                let mode = if why.contains("full compilation after fragment diagnostics") || why.contains("full compilation after Kotlin delegation check") || why.contains("full compilation after Metro lookup check") || why.contains("isolated body check declined") { "retry" }
+                    else if incremental && old.is_some() { "incremental" } else { "full" };
+                let report = crate::lookups::fanout(&a.msg, &r.files, &modified, extra, mode, &self.dir);
+                self.fanout.lock().unwrap().insert(step.clone(), report);
+            }
+            // A failed diagnostic cache write must not invalidate a good build
+            // or leave stale warnings eligible for IC or exact undo.
+            package_before = a.msg.get("package-before").map(str::to_owned);
+            if reuse_contributions { valid_ic = crate::metro::Local::save(&at, &r, &a); }
+            if fragments && !a.notes.is_empty() { fixed = None; }
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();
@@ -1294,6 +1441,12 @@ impl Engine {
             self.look_abi(&abi_id, &abi, &out, &tools, snapshot)?;
         } else {
             self.index(&step, &out, &tools, snapshot, restored_classes)?;
+        }
+        let id = if emit { &abi_id } else { &step };
+        if let Some(before) = package_before {
+            if let Some(after) = self.ver(id) {
+                self.package_edits.lock().unwrap().insert(id.clone(), (before, after.all));
+            }
         }
         // Nobody knows what a third-party plugin writes, in its folders or into the classes.
         let foreign: Vec<&str> = reports.then_some("compose").into_iter()
@@ -1320,11 +1473,11 @@ impl Engine {
         remove(&busy)?;
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
-        if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
+        if let Some(key) = key.filter(|_| valid_ic && !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
             self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
         }
         // Action-cache hits do not carry the IC state for these classes.
-        if let Some(mut inputs) = metro_inputs.filter(|_| !cached) {
+        if let Some(mut inputs) = metro_inputs.filter(|_| valid_ic && !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { inputs.push(cache); r.gives = inputs; }
         }
         if let Some((sources, _)) = fixed.filter(|_| !cached) {

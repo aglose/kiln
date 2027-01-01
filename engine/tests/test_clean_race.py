@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import re
@@ -57,6 +59,37 @@ class CleanRace(unittest.TestCase):
         self.assertEqual((gradle["GRADLE_USER_HOME"], tandoor["GRADLE_USER_HOME"], tandoor["TANDOOR_CACHE"]), ("/g", str(race.NOTHING), "off"))
         self.assertNotIn("SECRET", gradle.keys() | tandoor.keys())
 
+    def test_kotlinconf_lint_matches_the_same_nested_source_and_all_locations(self):
+        with TemporaryDirectory() as folder, patch.object(race, "APP", Path(folder)):
+            module = race.APP / "app/androidApp"
+            gradle = module / "build/reports/lint-results-debug.xml"
+            gradle.parent.mkdir(parents=True)
+            sdk = race.APP / "results.xml"
+            report = {"reports": [{"files": [str(sdk)]}]}
+            issue = ('<issue id="UnusedResources" severity="Warning" message="unused">'
+                     '<location file="src/main/res/values/strings.xml" line="2" column="5"/>'
+                     '<location file="src/main/res/values-fr/strings.xml" line="3"/></issue>')
+            gradle.write_text(f"<issues>{issue}{issue}</issues>")
+            expected = race.lint_findings(race.KOTLINCONF, "gradle", {})
+            self.assertEqual(list(expected.values()), [2])
+
+            def findings(text):
+                sdk.write_text(f"<issues>{text}</issues>")
+                return race.lint_findings(race.KOTLINCONF, "tandoor", report)
+
+            relative = issue.replace('file="src/', 'file="app/androidApp/src/')
+            absolute = issue.replace('file="src/', f'file="{module}/src/')
+            self.assertEqual(findings(relative + absolute), expected)
+            for change in (relative.replace('column="5"', 'column="6"'), relative.replace("values-fr", "values-es"),
+                           relative.replace("unused", "different"), relative.replace("Warning", "Information"), ""):
+                self.assertNotEqual(findings(relative + change), expected)
+            # An actual finding in a different file must stay different.
+            self.assertNotEqual(findings(issue * 2), expected)
+            self.assertEqual(sum(findings('<issue id="X" severity="Warning" message="unlocated"/>').values()), 1)
+            sdk.write_text('<issues type="baseline"/>')
+            with self.assertRaises(race.Failed):
+                race.lint_findings(race.KOTLINCONF, "tandoor", report)
+
     def test_longest_chain_uses_edges_and_adds_graphs(self):
         rows = [[0, 0, 0, 2, [], ":a kotlin"], [0, 1, 0, 5, [], ":b dex"], [0, 2, 2, 6, [0], ":c shrink"], [9, 0, 9, 1, [], ":c apk"]]
         found = race.analyse(rows, 12)
@@ -81,6 +114,33 @@ class CleanRace(unittest.TestCase):
         parts = dict(restore=1.0, build=2.0)
         rows = [sample(tool, s, cache=cache, parts=parts) for cache, s in (("none", 10), ("usual", 5)) for tool in race.TOOLS]
         self.assertEqual({k[2] for k in race.group([dict(metrics(samples=rows), kind="job")])}, {"none", "usual"})
+
+    def test_target_gap_pairs_on_the_same_runner_and_flags_different_work(self):
+        first = metrics(samples=[sample("gradle", 100), sample("tandoor", 25),
+                                 sample("gradle", 200, pair=2), sample("tandoor", 45, pair=2)])
+        second = dict(metrics(samples=[sample("gradle", 40), sample("tandoor", 12)]), runner=1, differences=["lint"])
+        text = "\n".join(race.summary([second, first]))
+        # Median of paired gaps (0, -5, 2), including equality as a hit.
+        self.assertIn("|25.00|+0.00|R0 2/2, R1 0/1|output differences reported|", text)
+        other = dict(first, app="homesafe")
+        self.assertIn("Gradle alone runs stability analysis", "\n".join(race.summary([other])))
+        self.assertNotIn("Gradle alone", "\n".join(race.summary([dict(other, case="stability")])))
+
+    def test_report_retains_missing_runner_cache_and_incomplete_pair(self):
+        job = dict(metrics(samples=[sample("gradle", 12, cache="usual")]), kind="job")
+        jobs = [dict(app="kotlinconf", case="debug", kind="job", runner=i) for i in range(2)]
+        with TemporaryDirectory() as folder, patch.dict("os.environ", {"PLANNED_JOBS": json.dumps(jobs), "JOB_CACHES": "usual"}):
+            Path(folder, "metrics.json").write_text(json.dumps(job))
+            with redirect_stdout(StringIO()) as out:
+                race.report(folder)
+        self.assertIn("runner 1 has no results", out.getvalue())
+        self.assertIn("usual, runner 0, pair 1 lacks tandoor", out.getvalue())
+        self.assertIn("usual, runner 0, pair 2 lacks gradle and tandoor", out.getvalue())
+        self.assertIn("No complete pairs", out.getvalue())
+        self.assertNotIn("none, runner", out.getvalue())
+        self.assertIn("none, runner 0", "\n".join(race.missing([job], jobs, race.CACHES)))
+        with self.assertRaisesRegex(race.Failed, "duplicate"):
+            race.summary([job, job])
 
     def test_deletes_only_caches_of_its_own_run(self):
         rows = [("1", "clean-race-homesafe-77", "2026-02", "1"), ("2", "clean-race-homesafe-76", "2026-02", "1"), ("3", "gradle-deps", "2026-02", "1"),

@@ -23,7 +23,19 @@ fn identity() -> Option<String> {
     let exe = fs::metadata(std::env::current_exe().ok()?).ok()?;
     let file = format!("{}:{}:{}:{}:{}:{}:{}", exe.dev(), exe.ino(), exe.size(),
         exe.mtime(), exe.mtime_nsec(), exe.ctime(), exe.ctime_nsec());
-    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("TANDOOR_") || ["JAVA_HOME", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVACMD", "KONAN_DATA_DIR", "DEVELOPER_DIR", "SDKROOT", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort(); env.extend(crate::cache::secrets().map(|(k, v)| format!("{k}={}", v.to_string_lossy())));
+    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| {
+        let k = k.to_string_lossy();
+        k.starts_with("TANDOOR_") || [
+            "JAVA_HOME", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVACMD",
+            "KONAN_DATA_DIR", "DEVELOPER_DIR", "SDKROOT", "ANDROID_HOME", "ANDROID_SDK_ROOT",
+            "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT",
+            // sign::default_debug_keystore reads the server process environment.
+            "ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR", "XDG_CONFIG_HOME",
+            "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH",
+        ].contains(&k.as_ref())
+    }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect();
+    env.sort();
+    env.extend(crate::cache::secrets().map(|(k, v)| format!("{k}={}", v.to_string_lossy())));
     Some(hash([file, env.join("\n")]))
 }
 fn user() -> u32 { fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).or_else(|_| fs::metadata(std::env::var_os("HOME").unwrap_or_default()).map(|m| std::os::unix::fs::MetadataExt::uid(&m))).unwrap_or(0) }
@@ -52,8 +64,27 @@ pub fn ask(root: &Path, args: &[String], start: bool) -> Res<Option<u8>> {
     // The build files may ask for values of the environment, and that is the one of this command.
     let env: std::collections::HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
     s.write_all(format!("{}\n{}\n{}\n\n", me, serde_json::to_string(&env).map_err(|e| e.to_string())?, args.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
-    for l in BufReader::new(s).lines() { let l = l.map_err(|e| e.to_string())?; match l.split_at_checked(1) { Some(("o", t)) => println!("{t}"), Some(("e", t)) => eprintln!("{t}"), Some(("x", t)) => return Ok(Some(t.parse().unwrap_or(1))), Some(("n", _)) => return ask(root, args, start), _ => {} } }
-    Err("Tandoor's server ended in the middle of the work; .tandoor/server.log may say why".into())
+    let json = args.iter().any(|a| a == "--json");
+    let reply = relay(BufReader::new(s), std::io::stdout().lock(), std::io::stderr(), json).map_err(|e| e.to_string())?;
+    match reply { Some(code) => Ok(Some(code)), None => ask(root, args, start) }
+}
+
+/// JSON is one document. Coalesce its many small lines, keeping interactive
+/// output immediate and preserving the order of stdout and stderr. A reply
+/// without a code requests a new connection only on the explicit 'n' frame.
+fn relay(input: impl BufRead, out: impl Write, mut err: impl Write, json: bool) -> std::io::Result<Option<u8>> {
+    let mut out = std::io::BufWriter::with_capacity(if json { 64 << 10 } else { 0 }, out);
+    for line in input.lines() {
+        let line = line?;
+        match line.split_at_checked(1) {
+            Some(("o", t)) => writeln!(out, "{t}")?,
+            Some(("e", t)) => { out.flush()?; writeln!(err, "{t}")?; }
+            Some(("x", t)) => { out.flush()?; return Ok(Some(t.parse().unwrap_or(1))); }
+            Some(("n", _)) => { out.flush()?; return Ok(None); }
+            _ => {}
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Tandoor's server ended in the middle of the work; .tandoor/server.log may say why"))
 }
 pub type Out = Arc<dyn Fn(char, &str) + Send + Sync>;
 /// Answers commands until it is told to stop or nobody has asked for a long time. One command at a time; only `stop` does not wait.
@@ -78,4 +109,44 @@ pub fn serve(root: &Path, run: impl Fn(&[String], &mut Option<Engine>, &Out) -> 
         let code = run(&args, &mut e, &out); let _ = w.lock().unwrap().write_all(format!("x{code}\n").as_bytes()); let mut g = last.lock().unwrap(); *g = (Instant::now(), g.1 - 1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay;
+    use std::io::{self, BufReader, Write};
+
+    #[test]
+    fn relay_preserves_diagnostics_and_exit_status_across_buffer_boundaries() {
+        let message = "aβ💬".repeat(13_000);
+        let wire = format!("ewaiting\no{{\r\no  \"warning\": \"{message}\"\no}}\no\neanother\nx7\noafter\n");
+        for json in [true, false] {
+            let (mut out, mut err) = (vec![], vec![]);
+            let code = relay(BufReader::with_capacity(37, wire.as_bytes()), &mut out, &mut err, json).unwrap();
+            assert_eq!(code, Some(7));
+            assert_eq!(out, format!("{{\n  \"warning\": \"{message}\"\n}}\n\n").as_bytes());
+            assert_eq!(err, b"waiting\nanother\n");
+        }
+    }
+
+    #[test]
+    fn relay_only_reconnects_on_an_explicit_restart() {
+        let answer = |b: &[u8]| relay(b, io::sink(), io::sink(), true);
+        assert_eq!(answer(b"n\n").unwrap(), None);
+        assert_eq!(answer(b"x0\n").unwrap(), Some(0));
+        assert_eq!(answer(b"xwrong\n").unwrap(), Some(1));
+        assert_eq!(answer(b"ounfinished\n").unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(answer(b"o\xff\nx0\n").unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn relay_cannot_report_success_after_losing_buffered_output() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::ErrorKind::BrokenPipe.into()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let err = relay(&b"oresult\nx0\n"[..], Closed, io::sink(), true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
 }

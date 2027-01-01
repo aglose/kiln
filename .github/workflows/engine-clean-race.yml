@@ -185,6 +185,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { pattern: metrics-*, path: metrics }
       - run: python3 -B harness/engine/tests/clean_race.py report metrics | tee tables.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          PLANNED_RACES: ${{ needs.engine.outputs.race }}
+          PLANNED_JOBS: ${{ needs.engine.outputs.job }}
+          JOB_CACHES: ${{ inputs.caches }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: tables, path: tables.md, retention-days: 30 }
       - name: Delete the caches of this run

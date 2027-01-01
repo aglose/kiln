@@ -5,6 +5,11 @@ on:
       - 'engine/tests/duckduckgo_profile.py'
       - '.github/workflows/engine-profile.yml'
   workflow_dispatch:
+    inputs:
+      fanout_baseline:
+        description: "Optional instrumented commit to compare with this ref in both orders"
+        type: string
+        default: ''
   schedule:
     - cron: '23 6 * * 1'
 permissions: { contents: read }
@@ -14,7 +19,11 @@ concurrency:
 
 jobs:
   profile:
-    name: Verify DuckDuckGo Kotlin edits against clean APKs
+    name: ${{ matrix.order == 'profile' && 'Verify DuckDuckGo Kotlin edits against clean APKs' || format('DuckDuckGo fanout, {0} first', matrix.order) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ${{ fromJSON(inputs.fanout_baseline && '["baseline","candidate"]' || '["profile"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -28,6 +37,12 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
       - uses: actions/checkout@v6
+        if: inputs.fanout_baseline
+        with:
+          ref: ${{ inputs.fanout_baseline }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v6
         with:
           repository: duckduckgo/Android
           ref: ${{ env.DDG_REVISION }}
@@ -36,6 +51,7 @@ jobs:
       - name: Check profiling and parity assertions
         run: |
           python3 -m unittest discover -s engine/tests -p test_duckduckgo_profile.py
+          python3 -m unittest discover -s engine/tests -p test_duckduckgo_fanout.py
           python3 -m unittest discover -s engine/tests -p test_install_sdk.py
       - name: Install the pinned toolchain
         run: |
@@ -43,6 +59,9 @@ jobs:
             'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
           cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      - name: Build instrumented baseline
+        if: inputs.fanout_baseline
+        run: cargo build --release --locked --manifest-path baseline/engine/Cargo.toml -p tandoor
       - uses: actions/cache/restore@v5
         with:
           path: |
@@ -54,10 +73,19 @@ jobs:
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
           TANDOOR_STORE: ${{ runner.temp }}/ddg-store
-        run: python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json" --check-ksp
+          ORDER: ${{ matrix.order }}
+        run: |
+          if [[ "$ORDER" == profile ]]; then
+            python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json" --check-ksp
+          else
+            flags=()
+            if [[ "$ORDER" == candidate ]]; then flags+=(--reverse); fi
+            python3 -u engine/tests/duckduckgo_fanout.py duckduckgo --report "$RUNNER_TEMP/profile.json" \
+              --baseline "$PWD/baseline/engine/target/release/tandoor" "${flags[@]}"
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: duckduckgo-profile
+          name: duckduckgo-${{ matrix.order }}
           path: ${{ runner.temp }}/profile.json
           if-no-files-found: error
           retention-days: 30
