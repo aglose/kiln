@@ -923,6 +923,7 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
 }
 /// An engine that knows this project as it is now, in this variant: the one from last time if it can still be used.
 fn engine<'e>(p: tandoor_xdl::project::Project, l: Lock, v: tandoor_xdl::project::Variant, app: &str, held: &'e mut Option<Engine>) -> Result<&'e mut Engine, String> {
+    if held.as_ref().is_some_and(|e| e.v != v && e.lock == l && e.usable(&l)) { let e = held.take().unwrap().in_variant(p, v, app)?; return Ok(held.insert(e)); }
     // A build type and a flavor/build type combination can share a name but select different source sets.
     if held.as_ref().is_none_or(|e| e.v != v || !e.usable(&l)) { *held = None; return Ok(held.insert(Engine::open(p, l, v, app, Arc::new(files::Store::open()))?)); }
     let e = held.as_mut().unwrap(); e.again(p, l, app)?; Ok(e)
