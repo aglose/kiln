@@ -1,7 +1,8 @@
 """Compare warm Gradle and two Tandoor revisions. Run via engine-local-race.yml."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+import gzip
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,40 @@ def app_profile(steps):
     return result
 
 
+
+def diagnostic_order(message):
+    if "[Metro/SuspiciousUnusedMultibinding]" not in message:
+        return message
+
+    def order_maps(match):
+        items = match[1].replace("\n        ", " ")
+        if not re.fullmatch(r"Map<Int, \w+>(?:, Map<Int, \w+>)*", items):
+            return match[0]
+        return "  note: similar multibindings: " + ", ".join(sorted(re.findall(r"Map<Int, \w+>", items)))
+    return re.sub(r"(?m)^  note: similar multibindings: (.*(?:\n        \S.*)*)", order_maps, message)
+
+
+def check_warnings(failures, label, left, right):
+    # Full comparisons drive the result. The secondary comparison only helps
+    # pinpoint variations in Metro's suggestions across independent JVMs.
+    if left == right:
+        print("Exact warnings", label, len(left), flush=True)
+        return
+    failures.append(label)
+    a, b = Counter(left), Counter(right)
+    def diagnostic(warnings):
+        rows = [json.loads(line) for line in warnings]
+        for row in rows:
+            row["message"] = diagnostic_order(row["message"])
+        return sorted(json.dumps(row, sort_keys=True) for row in rows)
+    record = dict(label=label, left=list((a - b).elements()), right=list((b - a).elements()),
+                  same_after_sorting_suggestions=diagnostic(left) == diagnostic(right))
+    with Path("differences.jsonl").open("a") as out:
+        print(json.dumps(record), file=out)
+    print("RAW WARNING MISMATCH", label, len(record["left"]), len(record["right"]),
+          "diagnostic only, same after ordering suggestions", record["same_after_sorting_suggestions"], flush=True)
+
+
 class Arm:
     def __init__(self, tool, edits, temp):
         self.tool, self.root, self.temp = tool, edits.root, temp
@@ -171,6 +206,7 @@ class Arm:
             self.env["TANDOOR_OUT"] = str(temp / (slot + "-out"))
         self.lock = None if tool == "gradle" else (self.root / "tandoor.lock").read_bytes()
         self.hashes = {}
+        self.raw = {}
         self.warnings = {}
         self.app_warnings = {}
 
@@ -193,7 +229,7 @@ class Arm:
         def snapshots():
             folder = Path(env["TANDOOR_OUT"]) / p.variant / "snapshots"
             return {f.name: (st.st_ino, st.st_mtime_ns) for f in folder.glob("*.snap") if (st := f.stat())}
-        returning = self.tool != "gradle" and case in ("undo", "seed-b", "seed-a", "branch")
+        returning = self.tool != "gradle" and case in ("return-clean", "undo", "seed-b", "seed-a", "branch")
         if returning:
             before = snapshots()
         stdout, row = run(self.root, env, args)
@@ -245,6 +281,9 @@ class Arm:
                                      (env["TANDOOR_STORE"], "$STORE"), (env["XDG_RUNTIME_DIR"], "$RUNTIME")]:
                         line = line.replace(old, new)
                     return line
+                with gzip.open("raw-warnings.jsonl.gz", "at") as f:
+                    print(json.dumps(dict(tool=self.tool, revision=revision, case=case, warnings=data["warnings"])), file=f)
+                self.raw[case] = [json.dumps(w, sort_keys=True) for w in data["warnings"]]
                 self.warnings[case] = sorted(map(normalize, data["warnings"]))
                 self.app_warnings[case] = sorted(normalize(w) for w in data["warnings"]
                     if (w["file"] or "").removeprefix(str(self.root) + "/").startswith("app/src/")
@@ -274,7 +313,12 @@ class Arm:
 
     def warm(self):
         try:
-            self.build("prime", 0, offline=False)
+            self.build("initial", 0, offline=False)
+            if self.tool != "gradle":
+                self.edits.change("app-body", 80)
+                self.build("probe", 80, marker="local_app_80_body")
+                self.edits.change("app-body", 0)
+                self.build("return-clean", 0, same="initial", marker="local_app_0_body")
             # The online and offline invocations can have different configuration keys.
             self.build("prime", 0)
         finally:
@@ -476,7 +520,7 @@ def race():
     if app_only and structural:
         raise ValueError("choose one focused suite")
     arms = prepare_projects(app, temp, structural)
-    assert app == "duckduckgo" and not structural
+    assert app == "duckduckgo" and not structural and app_only
     if app_only:
         del arms["gradle"]
     for arm in arms.values():
@@ -487,26 +531,34 @@ def race():
     reverse = os.getenv("REVERSE") == "true"
     final = "branch"
     failures = []
-    for r in range(1, 3 if app_only else 6):
+    Path("differences.jsonl").touch()
+    for name, arm in arms.items():
+        assert arm.app_warnings["initial"]
+        check_warnings(failures, f"{name} initial clean vs undo app Kotlin",
+                       arm.app_warnings["initial"], arm.app_warnings["return-clean"])
+    assert arms["main"].hashes == arms["candidate"].hashes
+    for case in ("initial", "probe", "return-clean"):
+        check_warnings(failures, f"both tools {case}", arms["main"].warnings[case], arms["candidate"].warnings[case])
+    for r in range(1, 3):
         session = {tool: arms[tool].session(r, app_only, structural, returns=True) for tool in order(r - 1, runner + reverse, tools)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
                 raise ValueError("candidate differs from main at " + case)
-            a, b = main.warnings[case], candidate.warnings[case]
-            if a != b:
-                print("Warning differences", r, case, len(set(a)-set(b)), len(set(b)-set(a)), flush=True)
-                print("Only main", sorted(set(a)-set(b))[:1], "only candidate", sorted(set(b)-set(a))[:1])
-                failures.append((r, case, "warnings"))
-        main.build("clean", r, clean=True, same=final)
-        for case in ("undo", "seed-b", "seed-a", "branch"):
-            a, b = main.app_warnings["clean"], candidate.app_warnings[case]
-            if not a or a != b:
-                print("Clean app Kotlin differences", r, case, len(set(a)-set(b)), len(set(b)-set(a)))
-                print("Only clean", sorted(set(a)-set(b))[:1], "only candidate", sorted(set(b)-set(a))[:1])
-                failures.append((r, case, "clean app warnings"))
-        print("Signed clean APK matches", r, "failures so far", failures, flush=True)
-        shutil.rmtree(temp / f"clean-{r}")
+            check_warnings(failures, f"round {r} both tools {case}", main.warnings[case], candidate.warnings[case])
+        for name, arm in arms.items():
+            for case, original in (("undo", "warm"), ("seed-b", "app-body"), ("seed-a", "warm"), ("branch", "seed-b")):
+                assert arm.raw[original]
+                check_warnings(failures, f"round {r} {name} {original} vs {case}", arm.raw[original], arm.raw[case])
+        if r == 2:
+            main.build("clean", r, clean=True, same=final)
+            assert main.app_warnings["clean"]
+            for name, arm in arms.items():
+                for case in ("undo", "seed-b", "seed-a", "branch"):
+                    check_warnings(failures, f"round {r} clean vs {name} {case} app Kotlin",
+                                   main.app_warnings["clean"], arm.app_warnings[case])
+            print("Signed clean APK matches", r, flush=True)
+            shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
         result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
                       main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],

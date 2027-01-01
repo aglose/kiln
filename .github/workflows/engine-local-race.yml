@@ -1,5 +1,5 @@
 name: Local edit race
-run-name: DDG Kotlin snapshot return screen against ${{ inputs.candidate }}
+run-name: DDG exact replay and reversed path check against ${{ inputs.candidate }}
 on:
   workflow_dispatch:
     inputs:
@@ -115,4 +115,11 @@ jobs:
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
-        with: { name: "local-${{ matrix.app }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
+        with:
+          name: "local-${{ matrix.app }}-${{ matrix.runner }}"
+          path: |
+            metrics.json
+            differences.jsonl
+            raw-warnings.jsonl.gz
+          if-no-files-found: error
+          retention-days: 30
