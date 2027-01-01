@@ -31,8 +31,8 @@ abstract class Node<T : Any>(protected val value: T, internal var next: Node<T>?
     companion object { const val TOP = "top"; val shared = Id("s"); fun of(n: Int): Node<Int> = Leaf(n) }
 }
 class Leaf(n: Int) : Node<Int>(n) { override val depth get() = value; operator fun plus(leaf: Leaf) = Leaf(value + leaf.value); inner class In(val a: Int) }
-typealias Ids = Map<String, Id>
-internal fun hidden(id: Id, ids: Ids = mapOf()): Id = ids[id.text] ?: id
+annotation class Limits(val low: Int = 1, val high: Int = 10)
+internal fun hidden(id: Id, ids: Map<String, Id> = mapOf()): Id = ids[id.text] ?: id
 var changing: Int? = null
 suspend fun waits(n: Int): Id? = if (n > 0) Id("$n") else null
 object Uses { fun all(): String = visible(1) }
@@ -44,6 +44,8 @@ object Uses { fun all(): String = visible(1) }
     "Shown.kt": 'package sample\n\nfun visible(a: Int): String = "v" + a\nfun Any.show(): String = "any"\nfun free(): Int = 1\n',
     "Shows.kt": 'package sample\n\nfun shows(): String = "text".show()\n',
     "inner/Deep.kt": 'package sample.inner\n\nimport sample.*\n\nfun deep(): Int = free() + LIMIT\n',
+    # Every build has to repeat its warning.
+    "Warns.kt": 'package sample\n\nfun warns(a: Int): Int = a!!\n',
 }
 # One line with many things that the compiler takes from the classes of the other files.
 RICH = '''package sample
@@ -73,7 +75,7 @@ fun make(): (Int) -> Shape = { n -> if (n > 1) Shape.Box(n) else Shape.Dot }
 REFERENCES = '''package sample
 
 fun references(a: %s): List<Any> = listOf(::hidden, ::visible, ::changing, Node<Int>::label, Leaf::depth, Item::name, Id::text, Uses::all, Leaf(1)::plus, Item::class, Id::class)
-fun nodes(ids: Ids, node: Node<Int>): Ids {
+fun nodes(ids: Map<String, Id>, node: Node<Int>): Map<String, Id> {
     val check = Check<Int> { it > node.depth && Node.TOP.length < it }
     val leaf = Leaf(1) + Leaf(2)
     leaf.label = Node.TOP + LIMIT + Node.shared
@@ -131,7 +133,8 @@ class Library:
         names, = (self.root / ".tandoor").rglob("names")
         snapshot = Path(json.loads(state.read_text())["outs"][":core kotlin"]["snap"])
         classes = {p.relative_to(names.parent).as_posix(): p.read_bytes() for p in (names.parent / "kotlin").rglob("*") if p.is_file()}
-        return dict(classes, jar=Path(report["jar"]).read_bytes(), snapshot=snapshot.read_bytes(), names=names.read_bytes())
+        return dict(classes, jar=Path(report["jar"]).read_bytes(), snapshot=snapshot.read_bytes(), names=names.read_bytes(),
+                    warnings=report["warnings"])
 
     def edit(self, alone, /, *removed, **changed):
         """Change files and build. `alone`: the names of the files that were compiled, or None for the whole module."""
@@ -142,7 +145,8 @@ class Library:
         if alone is None:
             assert ALONE not in why, why
         else:
-            assert why == f"{ALONE}, compiled only {', '.join(f'{f}.kt' for f in alone.split())}", why
+            first, more = alone.split()[:3], len(alone.split()) - 3
+            assert why == f"{ALONE}, compiled only {', '.join(f'{f}.kt' for f in first)}" + (f" and {more} more" if more > 0 else ""), why
         self.seen[json.dumps(self.files)] = why, self.result(report)
         return why
 
@@ -229,6 +233,10 @@ def whole(lib):
         # The class has more than the source: an inline function's lines, and a serializer with a constructor for it.
         "fun calls2(): Int = twice { 1 }",
         "fun makes(): List<Any> = listOf(::Item)",
+        # The instance has the defaults of the annotation, with the lines of the other file.
+        "fun limits(): Any = Limits(2)",
+        "fun limits(): List<Any> = listOf(1).map { Limits() }",
+        "val limits: Any = Limits(high = 3)",
         "fun text(): String = kotlinx.serialization.json.Json.encodeToString(Item.serializer(), Item(1))",
     ):
         lib.edit(None, Whole=f"package sample\n\n{text}\n")
@@ -239,6 +247,52 @@ def whole(lib):
     lib.edit(None, Named='@file:kotlin.jvm.JvmName("Name")\npackage sample\n\nfun named(): Int = 1\n')
     # A component makes a type usable in another place without its name.
     lib.edit(None, Component="package sample\n\noperator fun Item.component9(): Int = 1\n")
+    lib.clean()
+
+
+def signs(lib):
+    """A name ends where Kotlin ends it, which is before most signs that are not ASCII."""
+    for sign in "°€…²»½":
+        lib.show(BASE)
+        lib.build()
+        lib.edit("Sign", Sign=f'package sample\n\nfun sign(): String = "«$zone{sign}"\n')
+        lib.edit("Sign Title Zone", Zone='package sample\n\nval zone: CharSequence = "Oslo"\n')
+        lib.fails("unresolved reference", Zone="package sample\n\nval zones: String = \"Oslo\"\n", Title=title("a: Int = 1", '""'))
+        lib.fails("private", Zone="package sample\n\nprivate val zone: String = \"Oslo\"\n", Title=title("a: Int = 1", '""'))
+        # It hides the one of the star import.
+        lib.edit("Near", inner__Near=f'package sample.inner\n\nimport sample.*\n\nfun near(): String = "$zone{sign}"\n')
+        lib.edit("Sign Title Zone Hides Near", inner__Hides="package sample.inner\n\nval zone: Int = 1\n")
+        # A class has the name.
+        lib.edit(None, Member=f'package sample\n\nclass Member {{ fun text(): String = "$zone{sign}" }}\n')
+        lib.edit(None, Zone='package sample\n\nval zone: String = "Rome"\n')
+    # These go on. Long.kt has another name, but it could end before the é, and to compile it too does no harm.
+    lib.edit(None, "Member.kt", "Sign.kt", "inner/Near.kt", "inner/Hides.kt")
+    lib.edit("Long", Long='package sample\n\nfun long(zoneé: Int, größe: Int): String = "$zoneé $größe"\n')
+    lib.edit("Long Title Zone", Zone='package sample\n\nval zone: CharSequence = "Oslo"\n')
+    lib.edit("Long Size", Size="package sample\n\nval größe: Int = 1\n")
+    lib.edit("Long Size", Size="package sample\n\nval größe: Long = 1\n")
+    lib.clean()
+
+
+def types(lib):
+    """What the class file of another source does not tell in the same way."""
+    lib.edit("Callback", Callback="package sample\n\nfun callback(): (count: Int, List<Int>) -> Unit = { _, _ -> }\n")
+    lib.edit(None, Inferred="package sample\n\nfun infers() = callback()\n")
+    lib.edit("Callback Inferred", Callback="package sample\n\nfun callback(): (Int, List<Int>) -> Unit = { _, _ -> }\n")
+    lib.edit("Inferred", Inferred="package sample\n\nfun infers() = listOf(callback())\n")
+    lib.edit(None, Alias='''package sample
+
+typealias Numbers = List<Int>
+typealias Named = Map<String, Numbers>
+open class Holder<T>(val held: T)
+class Held(named: Named) : Holder<Named>(named)
+fun named(): Named = mapOf()
+''')
+    for text in ("fun infers(named: Named): Int = 1", "fun infers() = named()", "fun infers(): Int = named().size", "fun infers() = Held(named()).held",
+                 "fun infers(held: Held) = held.held", "fun infers(): Any = kotlin.reflect.typeOf<Named>()"):
+        lib.edit(None, Inferred=f"package sample\n\n{text}\n")
+    lib.edit(None, "Alias.kt", "Inferred.kt")
+    lib.edit("Title", Title=title("a: Int = 1", "\"\" + zone + 9"))
     lib.clean()
 
 
@@ -253,8 +307,12 @@ def errors(lib):
     # The same declaration in two files.
     lib.fails("conflicting", Twice="package sample\n\nfun free(): Int = 2\n")
     lib.fails("no corresponding 'expect' declaration", Real="package sample\n\nactual fun real(): Int = 2\n")
-    # A warning is shown, which takes the whole compiler.
-    lib.edit(None, Warns="package sample\n\nfun warns(a: Int): Int = a!!\n")
+    # A warning is shown, which takes the whole compiler. Without it the file has nothing to say any more.
+    lib.edit(None, Other="package sample\n\nfun other(a: Int): Int = a!!\n")
+    lib.edit("Title", Title=title("a: Int = 1", "\"\" + zone + 8"))
+    assert len(lib.build()["warnings"]) in (0, 2)
+    lib.edit("Warns", Warns="package sample\n\nfun warns(a: Int): Int = a\n")
+    lib.edit("Other", Other="package sample\n\nfun other(a: Int): Int = a\n")
     lib.clean()
 
 
@@ -284,12 +342,28 @@ def damaged(lib):
     lib.seen.clear()
 
 
+def cached(lib):
+    """A result of the action cache has its warnings too."""
+    os.environ["TANDOOR_CACHE"] = "on"
+    try:
+        lib.edit(None, Warns=f"package sample\n\n// {lib.root}\nfun warns(a: Int): Int = a!!\n")
+        state, = (lib.root / ".tandoor").glob("*/state.json")
+        shutil.rmtree(state.parent)
+        report = lib.build()
+        assert report["steps"][0]["why"] == "restored from the action cache", report
+        assert report["warnings"], report
+        lib.edit("Title", Title=title("a: Int = 1", "\"\" + zone + 1"))
+    finally:
+        os.environ["TANDOOR_CACHE"] = "off"
+    lib.clean()
+
+
 if __name__ == "__main__":
     import sys
     os.environ["TANDOOR_CACHE"] = "off"
     for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
-    for check in (plain, rich, whole, errors, damaged):
+    for check in (plain, rich, whole, signs, types, errors, damaged, cached):
         if sys.argv[1:] and check.__name__ not in sys.argv[1:]:
             continue
         with TemporaryDirectory(prefix="tandoor-kmp-declarations-") as tmp:

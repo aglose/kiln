@@ -1400,11 +1400,14 @@ impl Engine {
                 hash(std::iter::once(request).chain(jars))
             })
         } else { None };
+        // What the compiler has to say about the sources as they are now.
+        let mut warnings = vec![];
         let restored = if hit.is_none() && !seeded {
             if let Some(key) = key.as_ref().filter(|_| can_restore) {
-                let warnings = self.kotlin_history.lock().unwrap().restore(&at, key)?;
-                if let Some(warnings) = warnings {
-                    self.notes.lock().unwrap().extend(warnings);
+                let known = self.kotlin_history.lock().unwrap().restore(&at, key)?;
+                if let Some(known) = known {
+                    self.notes.lock().unwrap().extend(known.iter().cloned());
+                    warnings = known;
                     true
                 } else { false }
             } else { false }
@@ -1414,7 +1417,10 @@ impl Engine {
         if old.is_none() && !restored { remove(&at.join("ic"))?; }
         let mut cached = hit.is_some();
         let (mut snapshot, mut restored_classes) = match hit.take() {
-            Some(h) => (h.snapshot, h.classes),
+            Some(h) => {
+                warnings = h.notes;
+                (h.snapshot, h.classes)
+            }
             None => (None, None),
         };
         // Only the loader changes here, after every key that names the request.
@@ -1430,7 +1436,11 @@ impl Engine {
         if let Some(plan) = alone.filter(|_| !incremental && !restored && !cached && edit_tools.is_none()) {
             edit_tools = self.plain_kmp_edit(&at, &q, &r, &plan, &c.key)?;
             plain_edit = edit_tools.is_some();
-            if plain_edit { why = plan.why(); }
+            if plain_edit {
+                why = plan.why();
+                self.notes.lock().unwrap().extend(plan.warnings.iter().cloned());
+                warnings = plan.warnings;
+            }
         }
         let mut compile_tools = None;
         let mut package_before = None;
@@ -1542,6 +1552,7 @@ impl Engine {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();
             }
             cache_notes = (!cached).then(|| a.notes.into_iter().map(|n| n.text).collect::<Vec<_>>());
+            warnings = cache_notes.clone().unwrap_or_default();
         }
         self.new_names(&m.path);
         let tools = match edit_tools.or(compile_tools) { Some(tools) => tools, None => self.kotlin_tools()? };
@@ -1584,7 +1595,7 @@ impl Engine {
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
         if let Some(key) = key.filter(|_| valid_ic && !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
-            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
+            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, warnings.clone());
         }
         // Action-cache hits do not carry the IC state for these classes.
         if let Some(mut inputs) = metro_inputs.filter(|_| valid_ic && !cached) {
@@ -1593,7 +1604,7 @@ impl Engine {
         if let Some((sources, _)) = fixed.filter(|_| !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { r.gives = vec![sources, cache]; }
         }
-        if plain_kmp { self.plain_kmp_done(&at, &mut r); }
+        if plain_kmp { self.plain_kmp_done(&at, &mut r, warnings); }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.

@@ -8,7 +8,7 @@
 use crate::{
     engine::{hash, s, Engine, Rec, Res},
     files::{err, put, remove, unique},
-    shape::{convention, identifier, is_word, metro_header, metro_import, tokens},
+    shape::{self, convention, identifier, metro_header, metro_import, tokens},
     worker::Msg,
 };
 use std::{
@@ -45,7 +45,7 @@ pub fn frame(text: &str) -> Option<String> {
                 while first > 0 && matches!(all[first - 1], "public" | "private" | "internal" | "suspend" | "tailrec" | "infix") { first -= 1; }
                 starts.push((first, i));
             }
-            _ if t.starts_with('"') && t.contains("${") && t.split(|c: char| c.is_ascii() && !is_word(c as u8))
+            _ if t.starts_with('"') && t.contains("${") && shape::names(t)
                 .any(|w| matches!(w, "class" | "interface" | "object" | "fun" | "by")) => return None,
             _ => (),
         }
@@ -58,7 +58,7 @@ pub fn frame(text: &str) -> Option<String> {
         if !identifier(name) || convention(name) { return None; }
         let seen = &all[first..keyword + head];
         // The same type can come from another import.
-        let from = imports.lines().filter(|l| metro_import(l).is_none_or(|(_, _, local)| local == "*" || seen.contains(&local)));
+        let from = imports.lines().filter(|l| metro_import(l).is_none_or(|(_, _, local)| local == "*" || seen.iter().any(|t| shape::names(t).any(|n| n == local))));
         lines.push(format!("{}{name} {}", if typed { "" } else { "?" }, hash(from.chain([""]).chain(seen.iter().copied()))));
     }
     Some(lines.join("\n"))
@@ -120,6 +120,27 @@ pub fn frames(r: &Rec, old: Option<&Rec>) -> BTreeMap<String, String> {
     }).collect()
 }
 
+/// Whether Kotlin writes the same about the declarations of this source when it reads them from a class file. It does not
+/// for a type with the names of its parameters, such as `(a: Int) -> Unit`, when another type is inferred from it. And a
+/// class file has the expansion of a type alias, but not the other aliases in it, which the whole compiler looks up.
+fn same_as_class(text: &str) -> bool {
+    let Some(all) = tokens(text) else { return false };
+    let mut open = vec![];
+    // Whether the parentheses that were closed last have a name with a type in them.
+    let mut named = false;
+    for (i, &t) in all.iter().enumerate() {
+        match t {
+            "typealias" => return false,
+            "(" | "{" | "[" => open.push(false),
+            ")" | "}" | "]" => named = open.pop().unwrap_or(true),
+            ":" if i > 0 && (identifier(all[i - 1]) || all[i - 1].starts_with('`')) => if let Some(last) = open.last_mut() { *last = true; },
+            "-" if named && all[i - 1] == ")" && all.get(i + 1) == Some(&">") => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
 fn names(frame: &str) -> impl Iterator<Item = (&str, &str)> { frame.lines().skip(1).filter_map(|l| l.split_once(' ')) }
 
 /// The files to compile: those that were changed or added, and all that contain a name whose declaration changed.
@@ -157,7 +178,7 @@ fn affected(old: &Rec, new: &Rec) -> Option<BTreeSet<String>> {
         new.files.keys().filter(|f| !files.contains(*f)).map(|f| Some((f, read(f, new)?))).collect::<Option<_>>()?
     };
     loop {
-        let next: Vec<&String> = others.iter().filter(|(_, text)| text.split(|c: char| c.is_ascii() && !is_word(c as u8)).any(|w| changed.contains(w)))
+        let next: Vec<&String> = others.iter().filter(|(_, text)| shape::names(text).any(|w| changed.contains(w)))
             .map(|(f, _)| *f).collect();
         if next.is_empty() { break; }
         for file in next {
@@ -169,7 +190,12 @@ fn affected(old: &Rec, new: &Rec) -> Option<BTreeSet<String>> {
     (files.len() < new.files.len()).then_some(files)
 }
 
-pub struct Plan { files: BTreeSet<String>, added: BTreeSet<String> }
+pub struct Plan {
+    files: BTreeSet<String>,
+    added: BTreeSet<String>,
+    /// What the compiler said about the other files.
+    pub warnings: Vec<String>,
+}
 
 impl Plan {
     pub fn why(&self) -> String {
@@ -200,6 +226,14 @@ fn parts(dir: &Path, facade: &str) -> Option<Vec<PathBuf>> {
         found.push(entry.path());
     }
     Some(found)
+}
+
+/// Whether a class in a facade, named here by what follows the `$`, comes from the code of a function or property in it.
+/// Kotlin also makes classes out of declarations of other files: `annotationImpl$` and `sam$` with the type they
+/// implement. Such a copy can have positions or values that only the source has, like the defaults of an annotation.
+fn own_class(frame: &str, inner: &str) -> bool {
+    let first = inner.split('$').next().unwrap();
+    inner == "WhenMappings" || !matches!(first, "annotationImpl" | "sam") && names(frame).any(|(n, _)| n.trim_start_matches('?') == first)
 }
 
 /// Code of these may differ when what it uses comes from a class file and not from a source: an inline function of this
@@ -278,15 +312,27 @@ fn with_facade(module: &[u8], package: &str, name: &str) -> Option<(bool, Vec<u8
 
 impl Engine {
     /// Remember that the outputs of this compile are complete, so that the next edit can build on them.
-    pub fn plain_kmp_done(&self, at: &Path, r: &mut Rec) {
-        if let Ok(names) = self.hashes.of(&at.join("names")) { r.gives = vec![MARK.into(), names.to_hex().to_string()]; }
+    pub fn plain_kmp_done(&self, at: &Path, r: &mut Rec, warnings: Vec<String>) {
+        if let Ok(names) = self.hashes.of(&at.join("names")) {
+            r.gives = vec![MARK.into(), names.to_hex().to_string()];
+            r.gives.extend(warnings);
+        }
     }
 
     /// Whether an edit can be compiled alone. The record must be about the same settings, libraries and outputs.
     pub fn plain_kmp_plan(&self, step: &str, at: &Path, old: &Rec, new: &Rec) -> Option<Plan> {
-        let [mark, names] = old.gives.as_slice() else { return None };
+        let [mark, names, warnings @ ..] = old.gives.as_slice() else { return None };
         if mark != MARK || old.saw != new.saw || new.files.keys().any(|f| f.contains([',', ':'])) || s(at).contains([',', ':']) { return None; }
         let files = affected(old, new)?;
+        // The compiled files have none, or else the result is not used. The others keep theirs.
+        let mut kept = vec![];
+        for warning in warnings {
+            let place = warning.strip_prefix("file://")?;
+            let file = old.files.keys().find(|f| place.strip_prefix(f.as_str()).is_some_and(|rest| rest.starts_with(':')))?;
+            if !files.contains(file) { kept.push(warning.clone()); }
+        }
+        // A plain source has neither types nor aliases of its own, but its functions can have parameters of a function type.
+        if !new.files.keys().filter(|f| !files.contains(*f)).all(|f| read(f, new).is_some_and(|text| same_as_class(&text))) { return None; }
         if self.hashes.of(&at.join("names")).ok()?.to_hex().as_str() != names { return None; }
         let tree = self.hashes.tree(&at.join("kotlin")).ok()?;
         if hash(tree.iter().flat_map(|(n, h)| [n.as_bytes(), h.as_bytes().as_slice()])) != self.ver(step)?.all { return None; }
@@ -296,7 +342,7 @@ impl Engine {
             let found = parts(&classes.join(new.frames[file].lines().next()?.replace('.', "/")), &facade(file)?)?;
             if found.is_empty() != added.contains(file) { return None; }
         }
-        Some(Plan { files, added })
+        Some(Plan { files, added, warnings: kept })
     }
 
     /// Compile the files of the plan against all other classes of the module. After `None` the outputs are incomplete
@@ -333,7 +379,7 @@ impl Engine {
         let mut expected = BTreeMap::new();
         for file in &plan.files {
             let Some(name) = facade(file) else { return Ok(false) };
-            expected.insert(format!("{}/{name}", r.frames[file].lines().next().unwrap().replace('.', "/")), plan.added.contains(file));
+            expected.insert(format!("{}/{name}", r.frames[file].lines().next().unwrap().replace('.', "/")), (file, plan.added.contains(file)));
         }
         let (mut out, mut modules, mut seen) = (vec![], vec![], 0);
         for file in crate::files::list_all(temp) {
@@ -341,7 +387,7 @@ impl Engine {
             if name.starts_with("META-INF/") && name.ends_with(".kotlin_module") { modules.push(name); continue; }
             let Some(class) = name.strip_suffix(".class") else { return Ok(false) };
             if expected.contains_key(class) { seen += 1; }
-            else if !class.split_once('$').is_some_and(|(owner, _)| expected.contains_key(owner)) { return Ok(false); }
+            else if !class.split_once('$').is_some_and(|(owner, inner)| expected.get(owner).is_some_and(|(file, _)| own_class(&r.frames[*file], inner))) { return Ok(false); }
             let bytes = fs::read(&file).map_err(err(&file))?;
             if !same_from_classes(&bytes, classes) { return Ok(false); }
             out.push((name, bytes));
@@ -350,7 +396,7 @@ impl Engine {
         if seen != expected.len() { return Ok(false); }
         let (Ok(partial), Ok(before)) = (fs::read(temp.join(module)), fs::read(classes.join(module))) else { return Ok(false) };
         let mut list = before;
-        for (class, added) in &expected {
+        for (class, (_, added)) in &expected {
             let Some((package, name)) = class.rsplit_once('/') else { return Ok(false) };
             let package = package.replace('/', ".");
             let (Some((true, _)), Some((listed, next))) = (with_facade(&partial, &package, name), with_facade(&list, &package, name)) else { return Ok(false) };
@@ -408,6 +454,32 @@ mod tests {
             assert_eq!(lines(code), None, "{code}");
         }
         assert_eq!(frame("fun f() {}"), None);
+    }
+
+    #[test]
+    fn names_in_templates_end_before_most_signs() {
+        // The import decides what it is.
+        let imported = |from: &str, sign: &str| frame(&format!("package a\nimport {from}.x\nfun f(t: String = \"$x{sign}\"): Int = 1")).unwrap();
+        for sign in ["°", "…", "²", "»"] { assert_ne!(imported("b", sign), imported("c", sign), "{sign}"); }
+    }
+
+    #[test]
+    fn some_sources_differ_from_their_classes() {
+        for code in ["typealias A = Int", "fun f(): (a: Int) -> Unit = {}", "class A { val x: List<(Int, b: (Int) -> Int) -> Unit>? = null }",
+            "val x: suspend T.(a: Int, Int)\n -> Unit = {}", "fun f(g: (`a b`: Int) /* c */ -> Unit) {}", "fun f(g: (@A(1) a: Int) -> Unit) {}"] {
+            assert!(!same_as_class(code), "{code}");
+        }
+        for code in ["fun f(a: Int): (Int) -> Unit = {}", "class A(val a: Int) { val x: (Map<Int, Int>, () -> Int) -> Unit = { _, _ -> } }",
+            "fun f(a: Any) = when (a) { is Int -> 1; (1) -> 2; else -> g(a) { b: Int -> b } }"] {
+            assert!(same_as_class(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn classes_from_other_declarations_are_not_its_own() {
+        let frame = frame("package a\nfun f(): Int = 1\nval x = 1\nfun sam() {}").unwrap();
+        for inner in ["f$1", "f$1$2", "x$1", "WhenMappings"] { assert!(own_class(&frame, inner), "{inner}"); }
+        for inner in ["annotationImpl$a_A$0", "sam$a_I$0", "EntriesMappings", "g$1", "", "WhenMappings$1"] { assert!(!own_class(&frame, inner), "{inner}"); }
     }
 
     #[test]
