@@ -273,6 +273,8 @@ jobs:
         run: python3 ../tests/test_test_exit.py
       - name: Run one module's test classes in several processes
         run: python3 ../tests/parallel_forks.py
+      - name: Keep the compilers and nothing else when the variant changes
+        run: python3 -B ../tests/variant_switch.py
       - name: Compare separate and combined locked builds and host tests
         run: python3 -B ../tests/build_test.py
       - name: Add and remove the only class in a module
