@@ -472,7 +472,7 @@ impl Engine {
         if mixed != [true, true] { return; }
         if server {
             // A local app edit can warm the same compiler used by a later
-            // fragment edit. Keep Metro in its own per-compilation loader.
+            // fragment edit. Only Metro calls see the child plugin loader.
             if modules.iter().any(|m| self.fragment_ic(m)) {
                 *self.compiler.kotlin.lock().unwrap() = KotlinPlan::Server;
             }

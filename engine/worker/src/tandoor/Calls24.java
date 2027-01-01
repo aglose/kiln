@@ -9,9 +9,20 @@ import tandoor.Worker.*;
 
 /** What of Kotlin's Build Tools API looks different since Kotlin 2.4. The engine takes the file that fits. */
 final class Calls {
+    // Only requested for the pinned Kotlin 2.5 compiler and plugin jars.
+    // The same adapter must compile against 2.4, which lacks this option.
+    @SuppressWarnings("unchecked")
+    private static BuildOperation.Option<Boolean> cachePluginLoader() throws ReflectiveOperationException {
+        return (BuildOperation.Option<Boolean>) BuildOperation.class.getField("ENABLE_CLASSLOADER_CACHE").get(null);
+    }
+
     static JvmCompilationOperation compile(KotlinToolchains kt, Msg in, Path dest, List<String> args, Names names) throws Exception {
         var op = JvmPlatformToolchain.from(kt).jvmCompilationOperationBuilder(in.paths("source"), dest);
         op.getCompilerArguments().applyArgumentStrings(args);
+        // At most eight ordered subsets with Metro fit the default ten slots.
+        // Avoid eviction of in-use loaders with a smaller cache (KT-91193).
+        if (in.on("cache-plugin-loader") && System.getProperty("kotlin.buildtools.classloaders.cache.size") == null)
+            op.set(cachePluginLoader(), true);
         if (in.m.containsKey("ic")) {
             var ic = Path.of(in.one("ic")); var known = in.one("changes").equals("known");
             var modified = in.files("modified");
