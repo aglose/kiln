@@ -437,6 +437,11 @@ records of the compiled files and repeats the warnings of the others. [The edit 
 classes, metadata, lookups, snapshot, JAR and warnings with a clean build after each
 edit.
 
+After an undo, or an edit that other modules cannot see, Tandoor keeps
+Kotlin's snapshot of the classes instead of taking it again. That covers a
+string in a function body, and a plain file whose classes still look the
+same from outside and have no constant fields.
+
 ### Undo and redo
 
 The warm server keeps complete Kotlin results for eligible production KMP
