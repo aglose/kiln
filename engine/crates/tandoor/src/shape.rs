@@ -18,7 +18,7 @@ pub fn local_ksp(src: &[u8]) -> Hash {
     };
     let mut hidden = false;
     let hash = kotlin_shape(text.as_bytes(), true, |body| {
-        hidden |= body.split(|&c| !is_word(c)).any(|word| word == alias.as_bytes());
+        hidden |= std::str::from_utf8(body).is_ok_and(|body| names(body).any(|name| name == alias));
     });
     if hidden { hash } else { kotlin_shape(src, true, |_| {}) }
 }
@@ -39,7 +39,7 @@ fn body_alias(src: &[u8]) -> Option<(String, &str)> {
     }
     // One occurrence of each in the import and just one more use of
     // the alias. The caller checks that use is inside an omitted body.
-    let words = text.split(|c: char| c.is_ascii() && !is_word(c as u8));
+    let words = names(text);
     if words.clone().filter(|&w| w == name).count() != 1
         || words.filter(|&w| w == alias).count() != 2 { return None; }
     let end = text.len() - rest.len() - imports.len() + imports.find(line)? + line.len();
@@ -84,6 +84,18 @@ fn kotlin_shape(src: &[u8], local: bool, mut omitted: impl FnMut(&[u8])) -> Hash
     h.finalize()
 }
 fn is_word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 }
+/// Every name that a text can use, also in the templates of its strings. Any other search for a name has to use this.
+///
+/// In code a name ends at an ASCII character, because Kotlin accepts nothing else there. In a string, `$temp°` and `$temp²`
+/// use `temp`, while `$tempé` uses `tempé`. Kotlin takes letters and decimal digits of any script, and neither its version of
+/// Unicode nor these classes are what Rust's `is_alphanumeric` says. So a name may end before each character that is not
+/// ASCII, and this also returns the shorter ones. One too many only means more work. Look them up in an ordered set, which
+/// does not read all of a long name.
+pub(crate) fn names(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split(|c: char| c.is_ascii() && !is_word(c as u8)).filter(|run| !run.is_empty()).flat_map(|run| {
+        run.char_indices().filter(|&(i, c)| i > 0 && !c.is_ascii()).map(move |(i, _)| &run[..i]).chain([run])
+    })
+}
 fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { i += 1 } i }
 
 /// Words, punctuation and literals of a source, without its comments.
@@ -103,6 +115,10 @@ fn tokens(text: &str) -> Option<Vec<&str>> {
         }
     }
     Some(tokens)
+}
+/// Whether a string among the [`tokens`] uses such a name in a template; None for any other token.
+fn template(token: &str, wanted: impl Fn(&str) -> bool) -> Option<bool> {
+    token.starts_with('"').then(|| token.contains('$') && names(token).any(wanted))
 }
 fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
 
@@ -191,10 +207,14 @@ pub fn header_names<'a>(text: &'a str, name: &str) -> Option<(bool, std::collect
     let mut names = std::collections::BTreeSet::new();
     for (i, &token) in tokens.iter().enumerate() {
         if matches!(token, "interface" | "typealias" | "class" | "object") {
-            let mut rest = tokens[i + 1..].iter().map(|t| t.trim_matches('`'));
-            if rest.next() == Some(name) {
+            if tokens.get(i + 1).is_some_and(|t| t.trim_matches('`') == name) {
                 present = true;
-                names.extend(rest.take_while(|&t| t != "{").filter(|t| identifier(t)));
+                for (before, token) in tokens[i + 1..].iter().zip(&tokens[i + 2..]).take_while(|(_, &t)| t != "{") {
+                    let plain = token.trim_matches('`');
+                    if identifier(plain) { names.insert(plain); }
+                    // A name with a space or a sign is in no index of declared types.
+                    else if plain != *token && !matches!(*before, "fun" | "val" | "var") { return None; }
+                }
             }
         } else if token == "as" && i > 0 {
             names.insert(tokens[i - 1].trim_matches('`'));
@@ -219,7 +239,7 @@ fn frame_of(text: &str, fragment: bool) -> Option<String> {
     let mut add = |part: &str| { h.update(&(part.len() as u64).to_le_bytes()); h.update(part.as_bytes()); };
     add(package);
     let mut used: Vec<&str> = imports.lines().filter(|line| {
-        metro_import(line).is_some_and(|(_, original, local)| original == "*" || tokens.iter().any(|t| t.trim_matches('`') == local))
+        metro_import(line).is_some_and(|(_, original, local)| original == "*" || tokens.iter().any(|t| template(t, |name| name == local).unwrap_or(t.trim_matches('`') == local)))
     }).collect();
     used.sort_unstable();
     used.into_iter().for_each(&mut add);
@@ -338,7 +358,7 @@ pub fn only_in_bodies(text: &str, members: &std::collections::BTreeSet<String>) 
     if imports.lines().filter_map(metro_import).any(|(_, name, local)| name != local && changed(name)) { return false; }
     let Some(tokens) = tokens(&kept) else { return false };
     tokens.iter().enumerate().all(|(i, token)| {
-        if token.starts_with('"') { return !token.contains('$') || !token.split(|c: char| c.is_ascii() && !is_word(c as u8)).any(changed); }
+        if let Some(used) = template(token, changed) { return !used; }
         // A declaration of the same name, or a parameter, is no use of it.
         !changed(token) || i > 0 && matches!(tokens[i - 1], "fun" | "val" | "var")
             || tokens.get(i + 1) == Some(&":") && tokens.get(i + 2) != Some(&":")
@@ -508,8 +528,7 @@ pub(crate) fn metro_header(text: &str) -> (&str, &str, &str) {
 }
 
 fn metro_key(mut hash: Hasher, text: &str, package: &str, imports: &str, refs: &[(&str, bool)]) -> String {
-    use std::collections::HashMap;
-    let mut direct = HashMap::new();
+    let mut direct = std::collections::BTreeMap::new();
     // An operator may be used without spelling its name. Check both
     // spellings because an alias can introduce an operator convention.
     let operator = |name: &str| name.starts_with("component") || matches!(name,
@@ -550,7 +569,7 @@ fn metro_key(mut hash: Hasher, text: &str, package: &str, imports: &str, refs: &
         }
         direct.retain(|_, e| e.1 != 0);
         if !direct.is_empty() {
-            for word in text.split(|c: char| c.is_ascii() && !is_word(c as u8)) {
+            for word in names(text) {
                 if let Some(entry) = direct.get_mut(word) { entry.2 += 1; }
             }
             direct.retain(|_, e| e.2 == e.1 + 1);
@@ -1325,6 +1344,53 @@ mod tests {
     }
     fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
+    #[test]
+    fn a_name_ends_where_kotlin_may_end_it() {
+        let uses = |text: &str, name: &str| super::names(text).any(|n| n == name);
+        // All checked with the compiler. Rust calls the last four alphanumeric.
+        for end in ["°", "€", "…", "»", "\u{200d}", "\u{a0}", "\u{301}", "²", "½", "Ⓐ", "〇"] {
+            assert!(uses(&format!("«$temp{end} x»"), "temp"), "{end}");
+            assert!(uses(&format!("$größe{end}"), "größe"), "{end}");
+            assert!(uses(&format!("${{a.温度}}{end}$temp{end}"), "温度"), "{end}");
+        }
+        assert!(uses("a + `größe`.b_2", "größe") && uses("x.b_2", "b_2"));
+        assert!(!uses("temps + _temp + temp2 + $tem° + ${a}emp", "temp"));
+        assert!(!uses("größe", "ße") && !uses("größe", "röße"));
+        assert_eq!(super::names("a-bc°d").collect::<Vec<_>>(), ["a", "bc", "bc°d"]);
+    }
+
+    #[test]
+    fn a_template_outside_a_body_uses_its_name() {
+        // What Metro reads of a file, if the import or the dependency changes.
+        let frame = |import: &str, text: &str| super::frame(&format!("package a\nimport {import}\n@Named(\"{text}\") class A\n")).unwrap();
+        for text in ["$KEY", "$KEY°", "${KEY}²", "x${f(KEY)}"] { assert_ne!(frame("b.KEY", text), frame("c.KEY", text), "{text}"); }
+        for text in ["KEY", "$KEYS"] { assert_eq!(frame("b.KEY", text), frame("c.KEY", text), "{text}"); }
+        let only = |text: &str| super::only_in_bodies(&format!("package a\nimport b.temp\nclass A {{ val a: String = \"{text}\" }}\n"),
+            &["temp".to_string()].into());
+        for text in ["$temp°", "«$temp»", "$temp²"] { assert!(!only(text), "{text}"); }
+        assert!(only("$temps°") && only("temp°"));
+        // An import that only serves calls in bodies can be replaced there. Here the annotation needs it, too.
+        let key = |import: &str, text: &str| super::metro_bodies(
+            format!("package a\nimport {import}\n@Named(\"{text}\") class A\nfun f(): String {{ return temp() }}\n").as_bytes()).unwrap();
+        let hash = |key: String| key.split(':').next().unwrap().to_owned();
+        for text in ["$temp", "$temp°", "$temp²"] { assert_ne!(hash(key("b.temp", text)), hash(key("c.temp", text)), "{text}"); }
+        assert_eq!(hash(key("b.temp", "x°")), hash(key("c.temp", "x°")));
+    }
+
+    #[test]
+    fn an_alias_in_a_template_is_another_use() {
+        let source = |use_: &str| format!("package p\nimport x.Widget as Box\nval t: String = \"{use_}\"\nfun make(): Any {{ return Box() }}");
+        assert!(super::body_alias(source("Box").replace("Box\"", "B\"").as_bytes()).is_some());
+        for text in ["$Box", "$Box°", "$Box²"] { assert!(super::body_alias(source(text).as_bytes()).is_none(), "{text}"); }
+    }
+
+    #[test]
+    fn a_supertype_that_no_index_knows_is_not_skipped() {
+        assert!(super::header_names("package a\ninterface Api : `My Base` { }", "Api").is_none());
+        let (found, names) = super::header_names("package a\ninterface Api : `Base`, Größe\nfun `a test`() { }", "Api").unwrap();
+        assert!(found && names.contains("Base") && names.contains("Größe"));
+    }
+
     #[test]
     fn metro_fragments_keep_the_package_and_exclude_graph_changes() {
         let key = |body| super::metro_fragment(&format!("package example\n{body}"));
