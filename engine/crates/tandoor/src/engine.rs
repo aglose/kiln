@@ -620,6 +620,9 @@ impl Engine {
         let mut m = Msg::step("snapshot");
         m.0.extend(kotlin.0.iter().cloned());
         let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
+        if !a.notes.is_empty() {
+            self.kotlin_history.lock().unwrap().snapshot_diagnostics = true;
+        }
         Ok(a.msg.get("file").ok_or("the snapshot step gave no file")?.into())
     }
     pub fn classes(&self, v: &Ver) -> Res<Arc<Classes>> {

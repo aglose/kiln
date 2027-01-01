@@ -196,6 +196,33 @@ def run(root, args):
         assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
 
 
+def snapshot_undo(root):
+    # Start from two server compilations even if the initial project came
+    # from the action cache. A body edit keeps the same member snapshot.
+    graph = project(root, 4)
+    flags = ["--locked", "--offline"]
+
+    def revision(label, n):
+        edit(root, graph, n, 0, "Int", "Clock", 0)
+        return build(root, label, *flags, check_restore=True, diagnostics=True)[2]
+
+    edit(root, graph, 0, 0, "Int", "Clock", 0)
+    build(root, "initial")
+    first = revision("first", 31)
+    second = revision("second", 32)
+    state = json.loads((root / ".tandoor/debug/state.json").read_text())
+    snapshot = Path(state["outs"][":app kotlin"]["snap"])
+    # Kotlin replaces the file on every snapshot call. Hold the old inode
+    # open to distinguish reuse from re-creating an identical file.
+    with snapshot.open("rb") as original:
+        assert revision("app undo", 31) == first
+        assert os.path.samefile(snapshot, original.fileno())
+    snapshot.write_bytes(b"damaged")
+    assert revision("app redo", 32) == second
+    snapshot.unlink()
+    assert revision("app undo", 31) == first
+
+
 def contributions(root):
     """A plain edit must leave the plugin's contribution set intact for the next edit."""
     project(root, 4, compose=True)
@@ -423,3 +450,6 @@ if __name__ == "__main__":
             contributions(root)
         with workspace() as root:
             delegate_witness(root)
+        os.environ["TANDOOR_CACHE"] = "on"
+        with workspace() as root:
+            snapshot_undo(root)

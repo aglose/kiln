@@ -1317,10 +1317,14 @@ impl Engine {
                 hash(std::iter::once(request).chain(jars))
             })
         } else { None };
+        let keep_snapshot = remember && app && !emit && self.cache_enabled()
+            && self.v.build_type == "debug" && self.debuggable(m) && self.minified(m) == Ok(false);
+        let mut previous_snapshot = None;
         let restored = if hit.is_none() && !seeded {
             if let Some(key) = key.as_ref().filter(|_| can_restore) {
                 let warnings = self.kotlin_history.lock().unwrap().restore(&at, key)?;
-                if let Some(warnings) = warnings {
+                if let Some((warnings, saved)) = warnings {
+                    if keep_snapshot { previous_snapshot = saved; }
                     self.notes.lock().unwrap().extend(warnings);
                     true
                 } else { false }
@@ -1332,7 +1336,7 @@ impl Engine {
         let cached = hit.is_some();
         let (mut snapshot, restored_classes) = match hit.take() {
             Some(h) => (h.snapshot, h.classes),
-            None => (None, None),
+            None => (previous_snapshot, None),
         };
         let mut cache_notes = None;
         let mut edit_tools = None;
@@ -1474,7 +1478,10 @@ impl Engine {
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
         if let Some(key) = key.filter(|_| valid_ic && !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
-            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
+            let version = if keep_snapshot {
+                self.ver(&step).filter(|v| Path::new(&v.snap).parent() == Some(&self.dir.join("snapshots")))
+            } else { None };
+            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default(), version);
         }
         // Action-cache hits do not carry the IC state for these classes.
         if let Some(mut inputs) = metro_inputs.filter(|_| valid_ic && !cached) {

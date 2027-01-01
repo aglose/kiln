@@ -2,8 +2,8 @@
 //! Keep recent app and KMP compilations in the warm server. Kotlin's
 //! incremental caches and lookup tracker must go back with the class files.
 use crate::{
-    engine::{hash, Rec, Res},
-    files::{put, remove, write},
+    engine::{hash, Rec, Res, Ver},
+    files::{put, remove, sha256, write},
     worker::Msg,
 };
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
@@ -30,6 +30,9 @@ const PARTS: [&str; 3] = ["kotlin", "ic", "names"];
 #[derive(Default)]
 pub struct History {
     recent: VecDeque<ResultFiles>,
+    // Snapshot diagnostics are separate from the compiler warnings stored
+    // below. Keep invoking the snapshotter if it ever reported any.
+    pub snapshot_diagnostics: bool,
 }
 
 struct StoredFile {
@@ -45,6 +48,7 @@ struct ResultFiles {
     compressed: bool,
     source: Option<edit::Source>,
     warnings: Vec<String>,
+    snapshot: Option<String>,
 }
 
 /// Include the ordered request (tools, options, sources, output locations and
@@ -162,7 +166,33 @@ impl ResultFiles {
             compressed,
             source: None,
             warnings: vec![],
+            snapshot: None,
         })
+    }
+
+    // Engine::index hashes relative paths in path order. Check that the
+    // bytes captured for undo really belong to the version it indexed.
+    fn snapshot_for(&self, version: Ver) -> Option<String> {
+        let mut classes = Vec::new();
+        for (path, file) in &self.files {
+            let Ok(name) = path.strip_prefix("kotlin") else { continue };
+            if name.components().any(|c| c.as_os_str().as_encoded_bytes().starts_with(b".")) {
+                return None;
+            }
+            classes.push(name.to_str()?.as_bytes());
+            classes.push(file.digest.as_bytes());
+        }
+        (hash(classes) == version.all).then_some(version.snap)
+    }
+
+    // The snapshot lives on disk and a clean or another process may have
+    // removed or overwritten it. A miss still restores all compiler outputs.
+    fn checked_snapshot(&self) -> Option<String> {
+        let name = self.snapshot.as_ref()?;
+        let path = Path::new(name);
+        if !path.symlink_metadata().ok()?.is_file() { return None; }
+        let digest = sha256(path).ok()?;
+        (path.file_name()?.to_str()? == format!("{}.snap", &digest[..32])).then(|| name.clone())
     }
 
     fn restore(&self, at: &Path) -> Res {
@@ -237,7 +267,7 @@ impl History {
         }
     }
 
-    pub fn remember(&mut self, at: &Path, key: String, incremental: bool, source: Option<edit::Source>, warnings: Vec<String>) {
+    pub fn remember(&mut self, at: &Path, key: String, incremental: bool, source: Option<edit::Source>, warnings: Vec<String>, version: Option<Ver>) {
         self.recent.retain(|r| r.key != key);
         let notes = (warnings.capacity() * std::mem::size_of::<String>()
             + warnings.iter().map(String::capacity).sum::<usize>()) as u64;
@@ -247,6 +277,13 @@ impl History {
             if result.size + notes > LIMIT { return; }
             result.size += notes;
             result.warnings = warnings;
+            if let Some(snapshot) = version.and_then(|v| result.snapshot_for(v)) {
+                let charge = (snapshot.capacity() + std::mem::size_of::<String>()) as u64;
+                if result.size + charge <= LIMIT {
+                    result.size += charge;
+                    result.snapshot = Some(snapshot);
+                }
+            }
             if result.size + extra <= LIMIT {
                 result.size += extra;
                 result.source = source;
@@ -256,22 +293,23 @@ impl History {
         }
     }
 
-    pub fn restore(&mut self, at: &Path, key: &str) -> Res<Option<Vec<String>>> {
+    pub fn restore(&mut self, at: &Path, key: &str) -> Res<Option<(Vec<String>, Option<String>)>> {
         let Some(index) = self.recent.iter().position(|r| r.key == key) else {
             return Ok(None);
         };
         let result = self.recent.remove(index).unwrap();
         result.restore(at)?;
         let warnings = result.warnings.clone();
+        let snapshot = if self.snapshot_diagnostics { None } else { result.checked_snapshot() };
         self.recent.push_back(result);
-        Ok(Some(warnings))
+        Ok(Some((warnings, snapshot)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engine::Ver, files::unique};
+    use crate::files::unique;
 
     #[test]
     fn undo_requires_complete_inputs_in_order() {
@@ -326,14 +364,14 @@ mod tests {
             }
         };
         save(b"first");
-        h.remember(&at, "first".into(), true, None, vec!["warning".into()]);
+        h.remember(&at, "first".into(), true, None, vec!["warning".into()], None);
         save(b"second");
         put(&at.join("kotlin/Extra.class"), b"extra").unwrap();
-        h.remember(&at, "second".into(), true, None, vec![]);
+        h.remember(&at, "second".into(), true, None, vec![], None);
         assert!(h.restore(&at, "other").unwrap().is_none());
         remove(&at.join("ic")).unwrap();
         remove(&at.join("names")).unwrap();
-        assert_eq!(h.restore(&at, "first").unwrap().unwrap(), ["warning"]);
+        assert_eq!(h.restore(&at, "first").unwrap().unwrap().0, ["warning"]);
         assert!(!at.join("kotlin/Extra.class").exists());
         for path in ["kotlin/Graph.class", "ic/sub/.data", "names"] {
             assert_eq!(fs::read(at.join(path)).unwrap(), b"first");
@@ -341,6 +379,43 @@ mod tests {
         assert!(h.restore(&at, "second").unwrap().is_some());
         assert_eq!(fs::read(at.join("kotlin/Extra.class")).unwrap(), b"extra");
         assert_eq!(fs::read(at.join("ic/sub/.data")).unwrap(), b"second");
+        remove(&at).unwrap();
+    }
+
+    #[test]
+    fn snapshot_requires_the_indexed_tree_and_an_intact_file() {
+        let at = std::env::temp_dir().join(unique());
+        let mut history = History::default();
+        let class = at.join("kotlin/p/Main.class");
+        put(&class, b"main").unwrap();
+        put(&at.join("names"), b"lookups").unwrap();
+        let temp = at.join("tmp");
+        put(&temp, b"snapshot").unwrap();
+        let snap = at.join(format!("{}.snap", &sha256(&temp).unwrap()[..32]));
+        fs::rename(&temp, &snap).unwrap();
+        let version = Ver {
+            all: hash([b"p/Main.class".as_slice(), blake3::hash(b"main").as_bytes()]),
+            snap: snap.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        history.remember(&at, "a".into(), false, None, vec!["warning".into()], Some(version.clone()));
+        put(&class, b"edit").unwrap();
+        history.remember(&at, "b".into(), false, None, vec![], Some(version.clone()));
+        assert_eq!(history.restore(&at, "b").unwrap().unwrap().1, None);
+        let (warnings, saved) = history.restore(&at, "a").unwrap().unwrap();
+        assert_eq!(warnings, ["warning"]);
+        assert_eq!(saved, Some(version.snap));
+        assert_eq!(fs::read(&class).unwrap(), b"main");
+        history.snapshot_diagnostics = true;
+        assert_eq!(history.restore(&at, "a").unwrap().unwrap().1, None);
+        history.snapshot_diagnostics = false;
+        put(&snap, b"corrupt!").unwrap();
+        assert_eq!(history.restore(&at, "a").unwrap().unwrap().1, None);
+        remove(&snap).unwrap();
+        assert_eq!(history.restore(&at, "a").unwrap().unwrap().1, None);
+        put(&temp, b"snapshot").unwrap();
+        std::os::unix::fs::symlink(temp, snap).unwrap();
+        assert_eq!(history.restore(&at, "a").unwrap().unwrap().1, None);
         remove(&at).unwrap();
     }
 
@@ -354,13 +429,13 @@ mod tests {
             for path in ["kotlin/A.class", "ic/cache", "names"] {
                 put(&dir.join(path), key.as_bytes()).unwrap();
             }
-            h.remember(&dir, key, true, None, vec![]);
+            h.remember(&dir, key, true, None, vec![], None);
         }
         let dir = at.join("module0");
         put(&dir.join("kotlin/A.class"), b"edited").unwrap();
         assert!(h.restore(&dir, "module0").unwrap().is_some());
         assert_eq!(fs::read(dir.join("kotlin/A.class")).unwrap(), b"module0");
-        h.remember(&dir, "extra".into(), true, None, vec![]);
+        h.remember(&dir, "extra".into(), true, None, vec![], None);
         assert_eq!(h.recent.len(), ENTRIES);
         assert!(h.restore(&at.join("module1"), "module1").unwrap().is_none());
         // Only the newest result fits in the remaining space.
@@ -376,10 +451,10 @@ mod tests {
         let at = std::env::temp_dir().join(unique());
         let mut history = History::default();
         put(&at.join("kotlin/A.class"), b"original").unwrap();
-        history.remember(&at, "missing".into(), false, None, vec![]);
+        history.remember(&at, "missing".into(), false, None, vec![], None);
         assert!(history.recent.is_empty());
         put(&at.join("names"), b"lookups").unwrap();
-        history.remember(&at, "full".into(), false, None, vec![]);
+        history.remember(&at, "full".into(), false, None, vec![], None);
         put(&at.join("kotlin/A.class"), b"changed").unwrap();
         put(&at.join("kotlin/stale/Extra.class"), b"stale").unwrap();
         put(&at.join("ic/last-build.bin"), b"stale").unwrap();
@@ -398,7 +473,7 @@ mod tests {
         let names = at.join("names");
         put(&class, b"original").unwrap();
         put(&names, b"lookups").unwrap();
-        history.remember(&at, "full".into(), false, None, vec![]);
+        history.remember(&at, "full".into(), false, None, vec![], None);
 
         remove(&class).unwrap();
         remove(&names).unwrap();
@@ -420,7 +495,7 @@ mod tests {
         for revision in ["first", "other"] {
             put(&at.join(edited), revision.as_bytes()).unwrap();
             put(&at.join("names"), revision.as_bytes()).unwrap();
-            history.remember(&at, revision.into(), false, None, vec![]);
+            history.remember(&at, revision.into(), false, None, vec![], None);
         }
         let (a, b) = (&history.recent[0], &history.recent[1]);
         assert_eq!(a.size, b.size);
@@ -453,7 +528,7 @@ mod tests {
             put(&dir.join(cache), b"shared").unwrap();
             fs::OpenOptions::new().write(true).open(dir.join(cache)).unwrap()
                 .set_len(LIMIT / 4).unwrap();
-            h.remember(&dir, revision, true, None, vec![]);
+            h.remember(&dir, revision, true, None, vec![], None);
             // Simulate a large app and library together occupying more than
             // half the budget, without allocating those buffers in the test.
             h.recent.back_mut().unwrap().size = LIMIT / 2 + 1;
@@ -477,12 +552,12 @@ mod tests {
             put(&at.join("ic/cache"), revision.as_bytes()).unwrap();
             fs::OpenOptions::new().write(true).open(at.join("ic/cache")).unwrap()
                 .set_len(LIMIT).unwrap();
-            h.remember(&at, revision.into(), true, None, vec![revision.into()]);
+            h.remember(&at, revision.into(), true, None, vec![revision.into()], None);
         }
         assert_eq!(h.recent.len(), 2);
         assert!(h.recent.iter().all(|r| r.compressed && r.size < LIMIT));
         remove(&at).unwrap();
-        assert_eq!(h.restore(&at, "first").unwrap().unwrap(), ["first"]);
+        assert_eq!(h.restore(&at, "first").unwrap().unwrap().0, ["first"]);
         assert_eq!(fs::read(at.join("kotlin/Graph.class")).unwrap(), b"first");
         assert_eq!(fs::read(at.join("names")).unwrap(), b"first");
         let cache = fs::read(at.join("ic/cache")).unwrap();
