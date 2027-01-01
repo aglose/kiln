@@ -5,10 +5,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from r8_jit import compare, outputs
+from r8_jit import C1, DELAYED, compare, jit_flags, outputs
 
 
 class ShrinkParity(unittest.TestCase):
+    def test_jit_selection_detects_mixed_and_partial_policies(self):
+        ordinary = [b"java", b"-XX:FreqInlineSize=100", b"-Xmx6g"]
+        self.assertEqual(jit_flags(ordinary), ())
+        self.assertEqual(jit_flags([*ordinary, *C1]), C1)
+        self.assertEqual(jit_flags([*ordinary, *reversed(DELAYED)]), DELAYED)
+        for wrong in [DELAYED[:-1], C1 + DELAYED, (b"-XX:TieredStopAtLevel=2",)]:
+            self.assertNotIn(jit_flags([*ordinary, *wrong]), [C1, DELAYED, ()])
+
     def test_archives_and_reports(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp)

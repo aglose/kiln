@@ -1,6 +1,6 @@
 """Compare one-shot R8 workers of two engines in the hosted clean race fixture.
 
-Use the source, SDK and environment of engine-clean-race.yml, with the old and new
+Use the source, SDK and environment of engine-clean-race.yml, with the tier 4 ×16 and size-aware
 engines in RUNNER_TEMP/engine/{baseline,tandoor}. No product or warning leaves the job.
 """
 from hashlib import sha256
@@ -25,6 +25,15 @@ def outputs(report, *, signed):
     return {p.relative_to(folder): sha256(p.read_bytes()).digest() for p in files}, report["warnings"]
 
 
+def jit_flags(args):
+    return tuple(sorted(a for a in args if a.startswith((b"-XX:Tier4", b"-XX:TieredStopAtLevel="))))
+
+
+DELAYED = jit_flags([b"-XX:Tier4InvocationThreshold=80000", b"-XX:Tier4MinInvocationThreshold=9600",
+                     b"-XX:Tier4CompileThreshold=240000", b"-XX:Tier4BackEdgeThreshold=640000"])
+C1 = (b"-XX:TieredStopAtLevel=1",)
+
+
 def check(engine, offline=True, small=False):
     _, _, _, variant, _ = race.config()
     race.fresh("tandoor")
@@ -46,7 +55,7 @@ def check(engine, offline=True, small=False):
             except (OSError, ValueError):
                 continue
             if b"-XX:FreqInlineSize=100" in args:
-                seen.add(sum(a.startswith(b"-XX:Tier4") for a in args))
+                seen.add(jit_flags(args))
 
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
@@ -59,11 +68,13 @@ def check(engine, offline=True, small=False):
     report = json.loads(output)
     settings = report["settings"]
     shrink, = (s["seconds"] for s in report["steps"] if s["step"].endswith(" shrink"))
-    print(engine, settings, stats, "shrink", shrink, "tier 4 flags", sorted(seen))
+    print(engine, settings, stats, "shrink", shrink, "JIT flags", sorted(seen))
     if small:
         if limits.killed(events.read_text()) or settings["cpus"] != 2 or settings["memoryMiB"] != 8192:
             raise ValueError("expected a two-CPU 8 GiB build without OOM kills")
-    if seen != ({4} if engine == "tandoor" and not small else {0}):
+    use_c1 = engine == "tandoor" and race.config()[0] == race.KOTLINCONF and settings["cpus"] == settings["threads"] == 4
+    expected = () if small else C1 if use_c1 else DELAYED
+    if seen != {expected}:
         raise ValueError("unexpected R8 JVM policy")
     return outputs(report, signed=race.config()[0] == race.HOMESAFE)
 

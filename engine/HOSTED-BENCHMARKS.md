@@ -814,7 +814,7 @@ to half of Gradle's time.
 
 #### Checking the guarded default against main
 
-The [identity test](tests/r8_jit.py) compared `99a8cec` with [3150117](https://github.com/aglose/tandoor/commit/3150117),
+The [identity test](https://github.com/aglose/tandoor/blob/f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6/engine/tests/r8_jit.py) compared `99a8cec` with [3150117](https://github.com/aglose/tandoor/commit/3150117),
 with the same engine sources apart from the R8 JVM options. Each case
 started with an online control to fetch dependencies, then one offline pair.
 The test sampled R8's command line. All four tier 4 flags appeared only
@@ -864,6 +864,113 @@ on small machines.
 | 1 | original | 236.337 / 222.075 | 173.0 / 158.9 | 2232 / 2110 |
 | 2 | ×16 | 239.237 / 221.698 | 176.0 / 157.7 | 2144 / 2128 |
 | 3 | original | 231.913 / 227.872 | 169.4 / 163.4 | 2148 / 2121 |
+
+### Two JVM changes for minified builds
+
+The [KotlinConf comparison](https://github.com/aglose/tandoor/actions/runs/53036410972)
+measured each change alone and both together. Sharing the Kotlin compiler saved
+work during the compilation that precedes fatal lint checks. Running R8 on C1
+avoided spending CPU time on HotSpot’s tier 4 compiler. The compiler count
+fell from two to one in separate probes. We also checked the JVM options of
+each worker in every timed build.
+
+| Build | Tuned Gradle s | Main s | Share Kotlin s | C1 for R8 s | Both s | Both vs main | Both vs Gradle | Target s | Gap s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| APK | 132.36 | 89.25 | 84.07 | 82.85 | 76.05 | −14.96% | −44.16% | 33.09 | 42.65 |
+| Bundle | 137.49 | 87.16 | 80.53 | 79.35 | 75.75 | −13.40% | −45.49% | 34.37 | 41.31 |
+
+Times are medians of six clean builds per case. Percentages and gaps are
+medians within pairs. On each runner 0 of 3 pairs per case reached the
+target of 25% of Gradle time. R8 alone still took 53.61 s for APKs and
+53.42 s for bundles with both changes. The combined build beat main in all
+12 rounds, by 9.79–22.25% for APKs and 11.07–18.99% for bundles.
+
+Sharing alone saved a median 6.52% on APKs and 7.34% on bundles. C1 alone
+saved 8.21% and 7.72%. Its one loss was APK round 1 on runner 0, 3.34%
+slower overall even though R8 took 0.43 s less. Peak memory from main to
+both changed from 3,113 to 3,099 MiB on APKs and 3,046 to 3,076 MiB on
+bundles. This measures the largest drop in available host memory sampled
+every 250 ms. CPU seconds cover the whole machine.
+
+The [harness](https://github.com/aglose/tandoor/blob/cd8d4a7b002807e0d25c64ff15ae745c4bca3069/engine/tests/optimized_pairs.py)
+used [main](https://github.com/aglose/tandoor/commit/f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6),
+[compiler sharing](https://github.com/aglose/tandoor/commit/6ffffa214605c4b977df8d111b54d6b15985abd9)
+and [the R8 patch](https://github.com/aglose/tandoor/commit/8d4d792aa8687334b31f093dfd8c8e718049969b)
+on each. The measurements precede integration with newer main, including
+the optional native D8 worker. KotlinConf `2e543d6` used Temurin 21, four
+CPUs, a 6 GiB engine heap and the [tuned Gradle command](#settings) with
+Kotlin in process and C1. Each offline build started fresh with downloads
+present and the action cache off. Gradle, main and the three candidates all
+ran the same release task with fatal lint checks. The order was main, sharing, C1, both, Gradle on runner 0
+in round 1. It reversed with each round and each runner.
+
+All 41 engine comparisons matched on 1,124 files and three warnings,
+including complete unsigned APK or bundle bytes, class files, Kotlin
+metadata, DEX, shrink reports, mappings and profiles. Each APK comparison to Gradle
+reported one difference, identical across engine versions within each round.
+The bundle checks reported none.
+See the [existing differences](#what-is-not-equal). A separate APK build
+with a two-CPU quota, 8 GiB and no swap kept two compiler loads, the
+original R8 flags and a 3 GiB heap. It took 119.45 s, used 1,908 MiB
+and matched the same outputs with no OOM kill. No speed claim is made for that configuration.
+
+<details>
+<summary>Every round and setup costs</summary>
+
+Runner [0](https://github.com/aglose/tandoor/actions/runs/53036410972/job/164225045114)
+was an EPYC 9V45 with 15,983 MiB. Runner
+[1](https://github.com/aglose/tandoor/actions/runs/53036410972/job/164225045519)
+was a Xeon 6975P-C with 15,701 MiB. Elapsed times below are in Gradle /
+main / sharing / C1 / both order. Other columns give main / both.
+
+| Build and runner | Round | First | Elapsed s | R8 s | Peak MiB | CPU s |
+|---|---:|---|---|---|---|---|
+| APK 0 | 1 | main | 124.968 / 77.943 / 77.918 / 80.545 / 70.313 | 52.334 / 49.878 | 3028 / 3099 | 229.0 / 192.2 |
+| APK 0 | 2 | gradle | 124.570 / 85.341 / 76.710 / 78.437 / 73.133 | 58.374 / 52.065 | 3113 / 3080 | 251.0 / 200.7 |
+| APK 0 | 3 | main | 125.287 / 86.834 / 81.499 / 77.025 / 67.510 | 59.121 / 47.586 | 2887 / 3061 | 254.6 / 185.5 |
+| APK 1 | 1 | gradle | 139.429 / 93.578 / 86.909 / 85.163 / 78.973 | 63.886 / 55.15 | 3008 / 3092 | 276.9 / 213.6 |
+| APK 1 | 2 | main | 142.653 / 94.578 / 88.053 / 86.691 / 79.047 | 64.391 / 55.214 | 2977 / 2821 | 278.8 / 213.8 |
+| APK 1 | 3 | gradle | 142.757 / 91.669 / 86.650 / 85.396 / 78.990 | 61.781 / 55.194 | 3090 / 3000 | 269.6 / 213.7 |
+| Bundle 0 | 1 | main | 130.656 / 85.229 / 78.969 / 76.045 / 69.046 | 57.742 / 48.493 | 3046 / 2896 | 250.7 / 188.4 |
+| Bundle 0 | 2 | gradle | 128.945 / 81.208 / 75.245 / 75.492 / 70.643 | 55.149 / 49.741 | 2986 / 3076 | 237.7 / 193.3 |
+| Bundle 0 | 3 | main | 132.418 / 85.973 / 78.652 / 76.420 / 73.866 | 59.093 / 52.967 | 2881 / 2909 | 252.3 / 200.5 |
+| Bundle 1 | 1 | gradle | 144.322 / 90.142 / 84.968 / 83.975 / 78.225 | 60.795 / 54.467 | 3017 / 2974 | 266.2 / 212.0 |
+| Bundle 1 | 2 | main | 142.555 / 88.348 / 83.725 / 83.265 / 78.570 | 59.644 / 54.586 | 2784 / 2875 | 262.0 / 212.7 |
+| Bundle 1 | 3 | gradle | 143.143 / 89.835 / 82.088 / 82.280 / 77.639 | 60.845 / 53.871 | 2987 / 2910 | 265.7 / 210.6 |
+
+Setup covers SDK and fixture preparation with binaries, JDK and checkout
+already available. The initial builds fetch dependencies. The engine
+builds outside the rounds also log compiler loads. The sharing probe
+uses the populated download store.
+
+| Build and runner | Setup s | Initial Gradle s | Initial main s | Sharing probe s |
+|---|---:|---:|---:|---:|
+| APK 0 | 35.58 | 202.49 | 86.11 | 80.67 |
+| APK 1 | 33.49 | 187.84 | 92.36 | 85.13 |
+| Bundle 0 | 22.60 | 199.34 | 85.28 | 80.02 |
+| Bundle 1 | 16.52 | 187.37 | 91.97 | 84.61 |
+
+</details>
+
+#### Where C1 applies
+
+The [profile](https://github.com/aglose/tandoor/actions/runs/53029190191)
+counted 93.9 MB of uncompressed program classes in KotlinConf and
+186.6 MB in HomeSafe. The [earlier isolated test](https://github.com/aglose/tandoor/actions/runs/52940767770/job/163911178466)
+also tried enlarged inputs. C1 won at 104.1 MB and lost at 118.4 MB.
+This only informed the conservative 96 MiB cutoff. Program size is a
+heuristic and shrink cost also depends on the rules. The default applies
+only to eligible four-CPU runs without resource shrinking, feature splits
+or bytecode instrumentation.
+
+On HomeSafe with the stability analyzer, R8 took 133.91 of 255.22 s
+for the APK and 134.05 of 254.81 s for the bundle. Delaying tier 4
+further to ×64 raised shrink time to 157.04 and 146.07 s, so we kept ×16.
+The signed products, mappings, 11 analyzer reports and warnings matched.
+The raw resource debug log varied between main runs and with ×64.
+Profile generation already overlapped Compose mapping, which took
+6.07 and 6.06 s. Packaging took 0.25 and 1.53 s. This single screen
+included no Gradle timing.
 
 ## Clean optimized APKs and Play bundles
 
