@@ -20,6 +20,7 @@ from duckduckgo_profile import sha256
 from kotlinconf_migrate import migrate
 from local_edits import CASES, Edits, PROJECTS
 import local_structure
+import local_stability
 
 TOOLS = ("gradle", "main", "candidate")
 APP_CASES = ("app-body", "undo", "app-signature")
@@ -149,7 +150,9 @@ def app_profile(steps):
 
 
 class Arm:
-    def __init__(self, tool, edits, temp):
+    def __init__(self, tool, edits, temp, analyzer=None):
+        self.analyzer = analyzer
+        self.reports = {}
         self.tool, self.root, self.temp = tool, edits.root, temp
         self.edits = edits
         self.project = self.edits.project
@@ -228,6 +231,12 @@ class Arm:
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
                 self.hashes[case] = digest
+        if self.analyzer and not test and case not in ("prime", "tune"):
+            out = None if self.tool == "gradle" else env["TANDOOR_OUT"]
+            reports = local_stability.findings(self.analyzer, self.root, out)
+            if same and reports != self.reports[same]:
+                raise ValueError("restored or clean stability findings differ")
+            self.reports[case] = reports
         if case.endswith("-signature"):
             # A change in the boxed parameter type must change the packaged DEX.
             previous = self.previous_dex
@@ -335,8 +344,9 @@ def import_duckduckgo(source, tree):
             time.sleep(90 * (attempt + 1))
 
 
-def prepare_projects(app, temp, structural=False):
+def prepare_projects(app, temp, structural=False, stability=False):
     source = Path("source").resolve()
+    analyzer = None
     tree = temp / "project"
     home = "ddg-gradle" if app == "duckduckgo" else "gradle-home"
     os.environ.update(GRADLE_USER_HOME=str(temp / home), TANDOOR_STORE=str(temp / "main-store"),
@@ -360,6 +370,11 @@ def prepare_projects(app, temp, structural=False):
                 file.write_text(text.replace(old, "runtimeClasspath [:libs.compose.ui.tooling]"))
         else:
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
+            if stability:
+                analyzer = local_stability.prepare(source, tree, temp, lambda root: run(
+                    root, os.environ, ["tandoor", "lock", PROJECTS[app].module, "--variant", "debug"]))
+                shutil.rmtree(tree / ".tandoor", ignore_errors=True)
+                print("Verified HomeSafe analyzer overlay and lock", flush=True)
     other = temp / "other"
     shutil.copytree(tree, other, symlinks=True)
     extra = {}
@@ -369,7 +384,7 @@ def prepare_projects(app, temp, structural=False):
             shutil.copytree(gradle, copy, symlinks=True)
             edits = Edits(copy, app)
             edits.structure = local_structure.StructuralEdits(edits)
-            arm = Arm("gradle", edits, temp)
+            arm = Arm("gradle", edits, temp, analyzer)
             arm.common_ic = name == "gradle-ic"
             arm.env["GRADLE_USER_HOME"] = str(temp / (name + "-home"))
             extra[name] = arm
@@ -382,7 +397,7 @@ def prepare_projects(app, temp, structural=False):
         # discovers the test classpath from sources present at lock time.
         run(tree, os.environ, ["tandoor", "lock", PROJECTS[app].module, "--variant", "debug"])
         shutil.copyfile(tree / "tandoor.lock", other / "tandoor.lock")
-    return {key: Arm(key, edits, temp) for key, edits in zip(TOOLS, fixtures)} | extra
+    return {key: Arm(key, edits, temp, analyzer) for key, edits in zip(TOOLS, fixtures)} | extra
 
 
 def columns(samples):
@@ -411,9 +426,19 @@ def label(case):
     return "compose-string" if case == "compose" else case
 
 
-def report(samples, app=None):
+def report(samples, app=None, stability=False, ic_differences=()):
     tools = columns(samples)
-    if app == "homesafe":
+    unverified = {case for differences in ic_differences for case in differences}
+    if unverified:
+        print("HomeSafe stability reports differed with Gradle common-source incremental compilation. "
+              "Affected edits retain their raw timings and have no score. Both engines matched default Gradle.\n")
+        for i, differences in enumerate(ic_differences, 1):
+            for case, counts in differences.items():
+                print(f"- Round {i}, {case}, differing module counts (default, gradle-ic) {counts}")
+        print()
+    elif stability:
+        print("HomeSafe stability findings matched across all tools after each timed APK build and the final clean build of every round.\n")
+    elif app == "homesafe":
         print("HomeSafe enables Compose stability analysis in Gradle only. Treat these timings as different workloads.\n")
     print("The target is 25% of the fastest Gradle median for each edit. Positive gaps are seconds still to save. "
           "Pairs use that same Gradle configuration in every round.\n")
@@ -423,7 +448,10 @@ def report(samples, app=None):
         hits = sum(c <= g / 4 for c, g in zip(values["candidate"], values[fastest]))
         delta = median((c / m - 1) * 100 for c, m in zip(values["candidate"], values["main"]))
         cells = " | ".join(f"{mid[t]:.3f} ({min(values[t]):.3f}–{max(values[t]):.3f})" for t in tools)
-        print(f"| {label(case)} | {cells} | {fastest} | {mid[fastest] / 4:.3f} | {gap:+.3f} | {hits}/{len(samples)} | {delta:+.1f}% |")
+        if case in unverified:
+            print(f"| {label(case)} | {cells} | unverified | — | — | — | {delta:+.1f}% |")
+        else:
+            print(f"| {label(case)} | {cells} | {fastest} | {mid[fastest] / 4:.3f} | {gap:+.3f} | {hits}/{len(samples)} | {delta:+.1f}% |")
     print("\nAll pairs in execution order, seconds. Each cell gives wall time and sampled peak MiB.\n")
     print("| Round | Case | " + " | ".join(f"Run {n+1}" for n in range(len(tools))) + " |")
     print("|---|---|" + "---|" * len(tools))
@@ -440,9 +468,10 @@ def race():
     temp = Path(os.environ["RUNNER_TEMP"])
     app_only = os.getenv("APP_ONLY") == "true"
     structural = os.getenv("STRUCTURAL") == "true"
+    stability = app == "homesafe" and os.getenv("STABILITY") == "true"
     if app_only and structural:
         raise ValueError("choose one focused suite")
-    arms = prepare_projects(app, temp, structural)
+    arms = prepare_projects(app, temp, structural, stability)
     for name in TOOLS:
         arms[name].warm()
     trials = tune(arms["gradle"])
@@ -459,24 +488,30 @@ def race():
             arms[name].warm()
     tools = columns([arms])
     samples = []
+    ic_differences = []
     reverse = os.getenv("REVERSE") == "true"
     final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
     for r in range(1, 6):
+        for arm in arms.values():
+            arm.reports.clear()
         session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse, tools)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
                 raise ValueError("candidate differs from main at " + case)
+        if stability:
+            ic_differences.append(local_stability.compare(arms, final))
         main.build("clean", r, clean=True, same=final)
         shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
         result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
                       main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
-                      tuning=trials, setting=arms["gradle"].setting, samples=samples)
+                      tuning=trials, setting=arms["gradle"].setting, stability=stability,
+                      gradle_ic_differences=ic_differences, samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         with redirect_stdout(summary):
-            report(samples, app)
+            report(samples, app, stability, ic_differences)
 
 
 if __name__ == "__main__":

@@ -248,6 +248,64 @@ class LocalRace(unittest.TestCase):
         self.assertEqual(arms["main"].lock, b"test dependencies")
         self.assertEqual(arms["candidate"].lock, arms["main"].lock)
 
+    def test_stability_reports_use_per_arm_outputs_and_compare_every_edit(self):
+        from types import SimpleNamespace
+        import local_stability as stability
+        module = "features/atlas"
+        native = SimpleNamespace(PLUGIN="analyzer", gate=SimpleNamespace(MODULES=[module], report=str.splitlines))
+        gradle = self.folder / module / "build/stability/compileAndroidMain/stability-info.json"
+        out = self.folder / "one"
+        report = out / "debug/atlas/plugins/analyzer/stabilityOutputDir/stability-info.json"
+        write(gradle, "a\nb\na")
+        write(report, "b\na\na")
+        reference = stability.findings(native, self.folder, None)
+        actual = stability.findings(native, self.folder, out)
+        self.assertEqual(actual, reference)
+        for variant in ("benchmarkRelease", "release"):
+            with self.assertRaises(FileNotFoundError):
+                stability.findings(native, self.folder, out, variant)
+            write(out / variant / report.relative_to(out / "debug"), "a\nb\na")
+            self.assertEqual(stability.findings(native, self.folder, out, variant), reference)
+        with self.assertRaises(FileNotFoundError):
+            stability.findings(native, self.folder, self.folder / "clean")
+        arms = {name: SimpleNamespace(reports={"edit": reference, "final": actual}) for name in (*TOOLS, "gradle-ic")}
+        stability.compare(arms, "final")
+        write(report, "b\na")
+        arms["gradle-ic"].reports["edit"] = stability.findings(native, self.folder, out)
+        self.assertEqual(stability.compare(arms, "final"), {"edit": [(3, 2)]})
+        arms["candidate"].reports["edit"] = arms["gradle-ic"].reports["edit"]
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            stability.compare(arms, "final")
+        arms["candidate"].reports["edit"] = reference
+        del arms["gradle-ic"].reports["edit"]
+        with self.assertRaisesRegex(ValueError, "missing stability comparison"):
+            stability.compare(arms, "final")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            stability.compare(arms, "missing")
+
+    def test_disputed_gradle_ic_outputs_have_no_target_score(self):
+        values = {"gradle": 12, "gradle-ic": 8, "main": 4, "candidate": 1}
+        sample = {k: {c: dict(seconds=v, peak_mib=15) for c in ("first", "second")} for k, v in values.items()}
+        out = StringIO()
+        with redirect_stdout(out):
+            report([sample], "homesafe", True, [{"first": [(3, 2)]}])
+        rows = {line.split("|")[1].strip(): line for line in out.getvalue().splitlines()
+                if line.startswith(("| first |", "| second |"))}
+        self.assertIn("unverified | — | — | —", rows["first"])
+        self.assertIn("gradle-ic | 2.000 | -1.000 | 1/1", rows["second"])
+
+    def test_stability_overlay_declares_report_directory_and_rejects_drift(self):
+        import local_stability as stability
+        reports = self.folder / "absolute path"
+        model = self.folder / "shared/tandoor.xdl"
+        write(model, 'compilerPlugins [{ id "analyzer", options ["enabled=true", '
+              f'"stabilityOutputDir={reports}/shared", "strongSkipping=true"] }}]')
+        stability.declare_outputs(self.folder, reports, ["shared"])
+        self.assertEqual(model.read_text(), 'compilerPlugins [{ id "analyzer", options ["enabled=true", '
+                         '"strongSkipping=true"], outputs ["stabilityOutputDir"] }]')
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            stability.declare_outputs(self.folder, reports, ["shared"])
+
     def test_startup_waits_for_the_previous_worker_with_a_deadline(self):
         from unittest.mock import patch
         from local_race import settle

@@ -21,6 +21,7 @@ def warm(self):
 def session(arm, rev):
     e = arm.edits
     arm.hashes.clear()
+    arm.reports.clear()
     diagnostics = {}
     outputs = {}
     run = race.run
@@ -74,7 +75,8 @@ def compare():
     app = os.environ["APP"]
     temp = Path(os.environ["RUNNER_TEMP"])
     runner = int(os.environ["RUNNER_INDEX"])
-    arms = race.prepare_projects(app, temp)
+    stability = app == "homesafe"
+    arms = race.prepare_projects(app, temp, stability=stability)
     race.Arm.warm = warm
     for tool in race.order(0, runner):
         arms[tool].warm()
@@ -86,19 +88,25 @@ def compare():
         warnings = {}
         for tool in race.order(rev - 1, runner):
             rows[tool], warnings[tool] = session(arms[tool], rev)
+        if stability:
+            race.local_stability.compare(arms, "value")
         if main.hashes != candidate.hashes:
             raise ValueError("signed APK bytes differ")
+        if warnings["main"].keys() != warnings["candidate"].keys() or len(warnings["main"]) != len(rows["main"]):
+            raise ValueError("missing diagnostic checks")
         for index, values in warnings["main"].items():
             if values != warnings["candidate"][index]:
                 raise ValueError("different warnings at step " + str(index))
         samples.append(rows)
         print("Equal signed APKs and warnings for session", rev)
         Path("metrics.json").write_text(json.dumps(dict(
-            app=app, runner=runner, main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
+            app=app, runner=runner, stability=stability, main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
             tuning=trials, setting=arms["gradle"].setting, samples=samples), indent=2))
-    main.build("clean", rev, clean=True, same="value")
-    shutil.rmtree(temp / f"clean-{rev}")
-    print("Clean signed APK matches")
+    for arm in (main, candidate):
+        arm.build("clean", rev, clean=True, same="value")
+        shutil.rmtree(temp / f"clean-{rev}")
+    print("Both clean signed APKs match")
+    race.report(samples, app, stability, [])
 
 
 if __name__ == "__main__":
