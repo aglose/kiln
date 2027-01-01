@@ -113,16 +113,19 @@ def content(apk):
 class Arm:
     def __init__(self, tool, work, env, caches, log, pause):
         self.pause = pause
-        self.root = work / tool / "app"
+        # "gradle:project" is gradle.py with the setting "project", as an arm of its own.
+        module, _, setting = tool.partition(":")
+        folder = work / tool.replace(":", "-")
+        self.root = folder / "app"
         # A private home for the daemon's socket, so that no other session can share or stop it.
-        runtime = work / tool / "run"
+        runtime = folder / "run"
         runtime.mkdir(parents=True, mode=0o700)
-        self.env = dict(env, XDG_RUNTIME_DIR=str(runtime))
+        self.env = dict(env, XDG_RUNTIME_DIR=str(runtime), RACE_SETTING=setting)
         generate(self.root)
         stage(self.root, caches)
         self.edits = Edits(self.root)
         self.tool, self.log = tool, log
-        self.adapter = importlib.import_module(tool).prepare(self.root, self.env)
+        self.adapter = importlib.import_module(module).prepare(self.root, self.env)
         self.state = dict.fromkeys(("app-string", "middle-string", "low-string", "compose-string", "resource-value", "new-resource", "manifest"), 0)
         self.signatures = dict.fromkeys(LEVELS, 0)
         self.verified, self.edited = set(), False
@@ -162,7 +165,7 @@ class Arm:
             self.verify(apk, row["apk_sha256"])
         if hasattr(self.adapter, "steps"):
             row["steps"] = self.adapter.steps(done.stdout)
-        print(f"{self.tool:8} {job:17} {seconds:8.3f}s  load {load:.1f}", flush=True)
+        print(f"{self.tool:14} {job:17} {seconds:8.3f}s  load {load:.1f}", flush=True)
         return row
 
     def verify(self, apk, digest):
@@ -296,9 +299,9 @@ def environment(args):
         raise SystemExit("set JAVA_HOME to JDK 21")
     env.setdefault("TANDOOR_STORE", str(Path.home() / ".cache/tandoor"))
     env.setdefault("BAZEL_REPOSITORY_CACHE", str(args.work.parent / "bazel-repositories"))
-    for tool in args.tools:
-        if not shutil.which(env.get(tool.upper(), "")):
-            raise SystemExit(f"set {tool.upper()} to its executable")
+    for variable in {tool.split(":")[0].upper() for tool in args.tools}:
+        if not shutil.which(env.get(variable, "")):
+            raise SystemExit(f"set {variable} to its executable")
     return env, version
 
 

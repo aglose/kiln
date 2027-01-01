@@ -4,7 +4,7 @@
 
 ```sh
 python3 fixture.py NEW_FOLDER                    # only the sources, resources and locked libraries
-python3 race.py --tools tandoor,gradle,bazel --work FOLDER --out rounds.json
+python3 race.py --tools tandoor,gradle,gradle:project,bazel --work FOLDER --out rounds.json
 ```
 
 ## Layout
@@ -58,7 +58,7 @@ A module `TOOL.py` with `prepare(root, env)`. `root` holds a fresh fixture and i
 
 There is a pause of one second (`--pause`) between an edit and its build, the same for all tools and not timed. On a busy Mac file events can come seconds late: Gradle's file watching and Bazel's `--watchfs` both returned an old APK, so their adapters leave watching off. A tool that has to watch may need a longer pause for everybody. A stale APK ends the session as a failure.
 
-The command may resolve dependencies only in the untimed warm-up. Turn off remote and shared caches. The list of tools is open: `--tools buck2` loads `buck2.py`, nothing else changes.
+The command may resolve dependencies only in the untimed warm-up. Turn off remote and shared caches. The list of tools is open: `--tools buck2` loads `buck2.py`, nothing else changes. `TOOL:SETTING` is another arm with the same adapter, which finds the setting in `env["RACE_SETTING"]`. Use it when it is not clear which configuration of a tool is fastest: `gradle` has one 6 GiB heap with the Kotlin compiler inside, `gradle:project` a 4 GiB heap and a Kotlin daemon. Tandoor is compared with the fastest arm of each job.
 
 ## Jobs
 

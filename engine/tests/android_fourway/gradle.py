@@ -113,6 +113,6 @@ class Gradle:
 
 
 def prepare(root, env):
-    heap = env.get("RACE_GRADLE_HEAP", "6g")
+    heap = env["RACE_SETTING"] or "6g"
     build_files(root, env["RACE_THREADS"], heap)
     return Gradle(root, env, heap)

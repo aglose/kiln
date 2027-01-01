@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       revision: { description: Tandoor to measure, type: string, default: main }
-      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,bazel" }
+      tools: { description: "Comma-separated, one adapter each in engine/tests/android_fourway", type: string, default: "tandoor,gradle,gradle:project,bazel" }
       cpus: { type: choice, options: ['4', '2'], default: '4' }
       rounds: { type: string, default: '5' }
 permissions: { contents: read }
