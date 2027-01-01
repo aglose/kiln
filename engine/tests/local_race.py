@@ -230,9 +230,9 @@ class Arm:
                     for label, name in (("middle", "duckchat-impl"), ("low", "common-utils")):
                         row[label] = app_profile([{**s, "step": s["step"].replace(":" + name + " ", ":app ")}
                                                   for s in data["steps"] if s["step"].startswith(":" + name + " ")])
-                if case in ("app-signature", "clean"):
+                if case in ("warm", "app-body", "app-signature", "clean") or (case == "prime" and not offline):
                     self.diagnostics[case] = sorted(
-                        json.dumps(w, sort_keys=True).replace(str(self.root), "SRC").replace(env["TANDOOR_OUT"], "OUT")
+                        json.dumps(w, sort_keys=True)
                         for w in data["warnings"] if (w["file"] or "").removeprefix(str(self.root) + "/").startswith("app/src/")
                         and w["file"].endswith(".kt"))
                     row["app_warnings"] = len(self.diagnostics[case])

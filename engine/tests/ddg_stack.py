@@ -1,5 +1,5 @@
 """Hosted DuckDuckGo stack experiment. Share the local race's app-only prefix."""
-from contextlib import redirect_stdout
+from collections import Counter
 import hashlib
 import json
 import os
@@ -8,8 +8,6 @@ import shutil
 import struct
 
 import local_race as race
-
-
 
 
 def lookup_rows(output, root):
@@ -56,24 +54,19 @@ def session(arm, revision):
     return {"warm": arm.warm_row, **rows}
 
 
-def verify(main, candidate, rows, clean, revision):
-    for case, digest in main.hashes.items():
-        if candidate.hashes[case] != digest:
-            raise ValueError("candidate differs from main at " + case)
-    profile = rows["candidate"]["app-signature"]["app"]
-    if profile["kotlin"]["mode"] != "isolated" or profile["ksp"]["seconds"] <= 0:
-        raise ValueError("expected isolated Kotlin compilation and real KSP")
-    main.build("clean", revision, clean=True, same="app-signature")
-    if candidate.diagnostics["app-signature"] != main.diagnostics["clean"]:
-        raise ValueError("app Kotlin warnings differ from clean")
-    # Prime also included a filtered test. Do the same for clean after checking
-    # the APK. Compare all lookup rows including those from the test module.
-    main.build("test", 0, clean=True, clean_dir=clean)
-    expected = lookup_rows(clean, main.root)
-    if not any("@test/" in key for key, _ in expected):
-        raise ValueError("missing clean test lookup rows")
-    compare(lookup_rows(Path(candidate.env["TANDOOR_OUT"]), candidate.root), expected)
-    shutil.rmtree(clean)
+def diagnostics(label, warm, clean):
+    # Exact records including complete message text, location, fix and multiplicity.
+    before, after = Counter(warm), Counter(clean)
+    removed, added = before - after, after - before
+    print(label, len(warm), len(clean), "only warm", removed.total(), "only clean", added.total())
+    if not warm or not clean:
+        raise ValueError("no app Kotlin warnings")
+    # This experiment is restricted to the pinned public DDG checkout. Keep
+    # full differing diagnostics in the job output, out of timing artifacts.
+    for side, delta in (("warm", removed), ("clean", added)):
+        for record, count in delta.items():
+            print(label, side, count, record)
+    return not removed and not added
 
 
 def main():
@@ -82,21 +75,64 @@ def main():
         raise RuntimeError("hosted DuckDuckGo app_only only")
     temp = Path(os.environ["RUNNER_TEMP"])
     arms = race.prepare_projects("duckduckgo", temp)
-    runner = int(os.environ["RUNNER_INDEX"])
-    for tool in race.TOOLS:
-        arms[tool].warm()
-    trials = race.tune(arms["gradle"])
-    samples = []
-    for r in range(1, 6):
-        rows = {tool: session(arms[tool], r) for tool in race.order(r-1, runner)}
-        verify(arms["main"], arms["candidate"], rows, temp / f"clean-{r}", r)
-        samples.append(rows)
-        result = dict(app="duckduckgo", runner=runner, app_only=True, samples=samples,
-                      main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
-                      tuning=trials, setting=arms["gradle"].setting)
-        Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary, redirect_stdout(summary):
-        race.report(samples)
+    main = arms["main"]
+    candidate = arms["candidate"]
+    # Keep both trials on precisely the same checkout with independent
+    # processes, stores and outputs. Reset the fixture before each prime.
+    arms["original"] = race.Arm("original", candidate.edits, temp)
+    rows, failures = {}, []
+    reference = None
+    for tool in ("main", "original", "candidate"):
+        arm = arms[tool]
+        arm.edits.change("app-signature", 0)
+        arm.edits.change("app-body", 0)
+        arm.warm()
+        rows[tool] = session(arm, 1)
+        if tool != "main":
+            for case, digest in main.hashes.items():
+                if case != "clean" and digest != arm.hashes[case]:
+                    failures.append((tool, case, "APK vs baseline"))
+            profile = rows[tool]["app-signature"]["app"]
+            if profile["kotlin"]["mode"] != "isolated" or profile["ksp"]["seconds"] <= 0:
+                failures.append((tool, "missing isolated Kotlin or KSP"))
+        clean = temp / f"check-{tool}"
+        arm.build("clean", 1, clean=True, clean_dir=clean)
+        if arm.hashes["clean"] != arm.hashes["app-signature"]:
+            failures.append((tool, "APK vs own clean"))
+        print(tool, "clean signed APK equal", arm.hashes["clean"] == arm.hashes["app-signature"])
+        d = arm.diagnostics
+        if tool == "main":
+            # Original main did not replay unaffected source diagnostics.
+            # Its uncached full compile is the reference for both trials.
+            reference = d["clean"]
+        else:
+            for case in ("warm", "app-body", "app-signature"):
+                if not diagnostics(tool + " " + case + " vs prime", d[case], d["prime"]):
+                    failures.append((tool, case, "prime diagnostics"))
+            if not diagnostics(tool + " vs own clean", d["app-signature"], d["clean"]):
+                failures.append((tool, "own clean diagnostics"))
+            if not diagnostics(tool + " vs baseline clean", d["app-signature"], reference):
+                failures.append((tool, "baseline clean diagnostics"))
+            if not diagnostics(tool + " clean vs baseline clean", d["clean"], reference):
+                failures.append((tool, "clean control diagnostics"))
+        # Clean APK established above. Match the initial test before
+        # comparing every row. Report both checks even on a warning mismatch.
+        arm.build("test", 0, clean=True, clean_dir=clean)
+        expected = lookup_rows(clean, arm.root)
+        if not any("@test/" in key for key, _ in expected):
+            raise ValueError("missing clean test lookup rows")
+        if tool == "main":
+            baseline = expected
+        try:
+            compare(lookup_rows(Path(arm.env["TANDOOR_OUT"]), arm.root), expected)
+            if tool != "main":
+                compare(expected, baseline)
+        except ValueError as error:
+            failures.append((tool, str(error)))
+        shutil.rmtree(clean)
+        Path("metrics.json").write_text(json.dumps(dict(samples=rows, failures=failures), indent=2) + "\n")
+    if failures:
+        raise ValueError(failures)
 
 
 if __name__ == "__main__":

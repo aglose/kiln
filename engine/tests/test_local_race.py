@@ -289,18 +289,14 @@ class Stack(unittest.TestCase):
             self.assertNotEqual(rows(a, 1), rows(b, 1, 2))
             self.assertNotEqual(rows(a, 0), rows(b, -1))
 
-    def test_gate_checks_isolation_and_diagnostics(self):
-        from ddg_stack import verify
-        from local_race import app_profile
-        from unittest.mock import Mock
-        main = Mock(hashes={"app-signature": 1}, diagnostics={"clean": ["warning"]})
-        candidate = Mock(hashes=main.hashes, diagnostics={"app-signature": []})
-        steps = [{"step": ":app kotlin", "seconds": 1, "why": "incremental Kotlin for an edit outside Metro"},
-                 {"step": ":app ksp", "seconds": 2, "why": "changed"}]
-        def check():
-            verify(main, candidate, {"candidate": {"app-signature": {"app": app_profile(steps)}}}, None, 1)
-        with self.assertRaisesRegex(ValueError, "expected isolated"):
-            check()
-        steps[0]["why"] += ", reused unchanged contributions"
-        with self.assertRaisesRegex(ValueError, "warnings differ"):
-            check()
+    def test_full_diagnostics_and_duplicate_counts(self):
+        from ddg_stack import diagnostics
+        from unittest.mock import patch
+        a = "warning\nsimilar multibindings A, B"
+        b = "warning\nsimilar multibindings B, A"
+        with patch("builtins.print"):
+            self.assertTrue(diagnostics("test", [a, b], [b, a]))
+            self.assertFalse(diagnostics("test", [a], [b]))
+            self.assertFalse(diagnostics("test", [a, a], [a]))
+            with self.assertRaises(ValueError):
+                diagnostics("test", [], [])

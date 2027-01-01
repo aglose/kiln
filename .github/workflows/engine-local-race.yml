@@ -1,11 +1,11 @@
 name: Local edit race
-run-name: Local edit race, ${{ inputs.app }} against ${{ inputs.candidate }}
+run-name: DDG app signature warning evidence at ${{ inputs.candidate }}
 on:
   workflow_dispatch:
     inputs:
       app: { type: choice, options: [duckduckgo], default: duckduckgo }
       baseline: { type: string, default: 99a8cecfee66b0662d836ea53b824e2107065cd9 }
-      candidate: { type: string, default: f5d8129d685b76c943d27d45961033d2ed8f8327 }
+      candidate: { type: string, default: 47668f2d5894f03e53bf53e5f737a16951c92c28 }
       app_only: { description: "Only time app body, undo and app signature", type: boolean, default: true }
       structural: { description: Time statements and functions at all levels plus Compose calls, type: boolean, default: false }
       small: { description: Limit the job to two CPUs and 8 GiB, type: boolean, default: false }
@@ -27,9 +27,11 @@ jobs:
         with: { persist-credentials: false, path: main, ref: "${{ inputs.baseline }}" }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { persist-credentials: false, path: candidate, ref: "${{ inputs.candidate }}" }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: original, ref: "f5d8129d685b76c943d27d45961033d2ed8f8327" }
       - id: compile
         run: |
-          for tool in main candidate; do
+          for tool in main candidate original; do
             cargo build --release --locked -p tandoor --manifest-path "$tool/engine/Cargo.toml"
             mkdir -p "bin/$tool"
             cp "$tool/engine/target/release/tandoor" "bin/$tool/"
@@ -40,10 +42,6 @@ jobs:
 
   race:
     needs: build
-    # Keep runner 1 queued until the previous stack's runner 1 releases its slot.
-    concurrency:
-      group: ${{ matrix.runner == 1 && 'engine-full-workflow_dispatch-refs/heads/perf/verified-signatures-compose' || format('ddg-app-gate-{0}', github.run_id) }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -51,7 +49,7 @@ jobs:
         app: ${{ fromJSON(inputs.app == 'all' && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
         runner: ${{ fromJSON(inputs.runners == '2' && '[0,1]' || '[0]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+    timeout-minutes: 145
     env:
       APP: ${{ matrix.app }}
       APP_ONLY: ${{ inputs.app_only }}
@@ -103,7 +101,7 @@ jobs:
             duckduckgo) sdk=('cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358') ;;
           esac
           python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${sdk[@]}"
-      - name: Alternate five editing sessions and check clean APKs
+      - name: Check signature diagnostics, clean APKs and every lookup row
         run: |
           command=(python3 -Bu harness/engine/tests/ddg_stack.py)
           if [[ "$SMALL" == true ]]; then
