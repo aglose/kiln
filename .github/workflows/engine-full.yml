@@ -144,7 +144,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'compose')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -203,6 +203,10 @@ jobs:
         run: python3 -u engine/tests/kmp_shared.py --check-backend
       - name: Check isolated shared Kotlin edits, diagnostics and clean output parity
         run: python3 -u engine/tests/kmp_string_edits.py
+      - name: Compare ordinary shared Kotlin edits with clean signed APKs
+        run: python3 -u engine/tests/kmp_fragments.py
+      - name: Compare ordinary shared edits beside a Metro graph with clean builds
+        run: python3 -u engine/tests/kmp_fragment_metro.py
       - name: Verify Metro application undo, redo and changed dependencies against clean APKs
         run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
       - name: Compare Metro body edits with and without Compose against clean builds
