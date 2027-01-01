@@ -6,8 +6,9 @@ in each job costs much more than it saves. A worker source change, including a
 change to `Dex.java`, invalidates the image even with the same locked D8.
 Count only builds **between** rebuilds when deciding whether training pays.
 
-Gradle includes the Compose stability analyzer for HomeSafe in all of the
-debug-only tables below, including the prototype. Tandoor does not.
+For HomeSafe, use the [matched stability builds](#matched-homesafe-stability-builds)
+to compare against Gradle. In the older debug runs, only Gradle ran the
+Compose stability analyzer.
 
 The two [clean race](../HOSTED-BENCHMARKS.md#clean-race) projects use their
 own locked tools. HomeSafe uses R8 9.6.0-alpha16 and KotlinConf uses 9.3.28.
@@ -26,6 +27,48 @@ duplicates. The builder also checks full store paths against the identical
 engine with native execution disabled. A program failure invalidates the run.
 A D8 warning discards that request's output, including any graph, and repeats
 that request on the JVM. Those retries count towards wall time.
+
+## Matched HomeSafe stability builds
+
+The [two-runner experiment](https://github.com/aglose/tandoor/actions/runs/53068319495)
+ran `:androidApp:assembleDebug` at HomeSafe `5c903fa` with the analyzer enabled
+on all three engines. It compared tuned Gradle with the shared Kotlin compiler
+at `7837b77` and the same revision with private D8 and the pipe deadline
+([experiment source](https://github.com/aglose/tandoor/commit/9adc827)).
+These timings predate the Java worker source updates described below.
+
+Native D8 finished first in all six rounds. The median of the within-round
+time reductions was **14.1% against JVM D8** (12.1–14.8%) and **48.3% against
+Gradle** (43.5–49.6%). No round reached the 75% goal.
+
+Each triple lists **Gradle / JVM / native**. The JVM ran second in each round.
+CPU time measures busy seconds across the host, excluding idle and I/O wait.
+
+| Runner | Round | Started first | Wall s | Memory MiB | Host CPU s |
+|---|---:|---|---:|---:|---:|
+| [Xeon 6975P-C](https://github.com/aglose/tandoor/actions/runs/53068319495/job/164329644670) | 1 | Gradle | 213.715 / 126.925 / 110.286 | 6838 / 4768 / 6978 | 709.7 / 469.7 / 390.2 |
+| Xeon 6975P-C | 2 | Native | 214.433 / 126.365 / 109.034 | 6745 / 4869 / 6746 | 705.9 / 466.1 / 384.9 |
+| Xeon 6975P-C | 3 | Gradle | 212.500 / 125.336 / 107.194 | 6620 / 4941 / 7037 | 705.1 / 461.6 / 379.1 |
+| [EPYC 9V45](https://github.com/aglose/tandoor/actions/runs/53068319495/job/164329645149) | 1 | Native | 172.979 / 111.217 / 97.742 | 6689 / 5015 / 7055 | 570.4 / 410.7 / 343.8 |
+| EPYC 9V45 | 2 | Gradle | 172.252 / 106.739 / 91.244 | 6720 / 5343 / 7127 | 568.4 / 392.6 / 320.5 |
+| EPYC 9V45 | 3 | Native | 175.290 / 106.404 / 90.699 | 6803 / 5691 / 6809 | 576.5 / 392.0 / 317.5 |
+
+On each runner, all nine builds agreed on the findings in 11 stability reports.
+The six Tandoor builds matched byte for byte across the 11 raw reports and
+17,249 build and store files, including the signed APK. Ordered warnings
+matched too. Each native build completed 268 requests without a retry or
+fallback. The Gradle comparison checks APK compatibility and analyzer findings.
+
+| Runner | Median wall s (Gradle / JVM / native) | 25% of Gradle s | Further cut needed s | Setup s | Builds to break even |
+|---|---:|---:|---:|---:|---:|
+| Xeon 6975P-C | 213.715 / 126.365 / 109.034 | 53.429 | 55.605 | 1,088.73 | 63 |
+| EPYC 9V45 | 172.979 / 106.739 / 91.244 | 43.245 | 47.999 | 872.71 | 57 |
+
+Compared with JVM D8, the maximum memory drop increased by 2,096 MiB on
+Xeon and 1,436 MiB on EPYC. Median host CPU time with native D8 was 384.9
+and 320.5 s. Even with all four CPUs busy, the target allows only 213.7 and
+173.0 CPU seconds respectively. That suggests cutting CPU work is necessary.
+The host totals alone cannot isolate D8's share from Kotlin and other work.
 
 ## With the shared Kotlin compiler
 
@@ -97,8 +140,8 @@ on the JVM and matched all 24 fixture files and warnings. The failure and
 tampering checks passed again.
 
 This integration check includes a deadline for blocked writes to a native
-worker. The earlier timed rows predate that change and the source updates.
-Those rows do not measure performance on the refreshed worker.
+worker. Only the matched stability runs include that deadline. None of the
+timed rows measure performance on the refreshed Java worker.
 
 ## What failed validation
 
