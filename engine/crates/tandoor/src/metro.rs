@@ -267,6 +267,23 @@ fn package_readers(rows: &crate::lookups::Rows, new: &Rec, names: &HashSet<u64>)
     (!readers.is_empty()).then_some(readers)
 }
 
+/// The only source of a mixed KMP target that reads a changed package member
+/// of a dependency, if it is a common file with ordinary functions. A platform
+/// row can hold Metro's unlocated reads, so it counts as a reader of its own.
+pub fn fragment_reader(at: &Path, common: &Path, new: &Rec, names: &HashSet<u64>) -> Option<String> {
+    let rows = crate::lookups::raw_rows(&fs::read(at.join("names")).ok()?).ok()?;
+    only_reader(&rows, common, new, names)
+}
+
+fn only_reader(rows: &crate::lookups::Rows, common: &Path, new: &Rec, names: &HashSet<u64>) -> Option<String> {
+    if rows.values().any(Option::is_none) { return None; }
+    let mut readers = rows.iter().filter(|(_, row)| row.iter().flatten().any(|h| names.contains(h))).map(|x| x.0);
+    let file = readers.next().filter(|_| readers.next().is_none())?;
+    let text = fs::read_to_string(file).ok()?;
+    (Path::new(file).starts_with(common) && &blake3::hash(text.as_bytes()).to_hex()[..32] == new.files.get(file)?
+        && shape::metro_fragment(&text).is_some()).then(|| file.clone())
+}
+
 // plain_readers requires every affected source to have been compiled.
 // Replay prior warnings only for other, known sources. An unrecognized
 // warning location or one on a changed input forces a fresh compile.
@@ -851,6 +868,41 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn a_changed_dependency_needs_one_ordinary_common_reader() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        let common = root.join("common");
+        fs::create_dir_all(&common).unwrap();
+        let mut new = Rec::default();
+        let mut file = |path: std::path::PathBuf, text: &str| {
+            fs::write(&path, text).unwrap();
+            let path = crate::engine::s(&path);
+            new.files.insert(path.clone(), blake3::hash(text.as_bytes()).to_hex()[..32].to_string());
+            path
+        };
+        let plain = file(common.join("Plain.kt"), "package a\nfun read(): Int = b.value()\n");
+        let graph = file(common.join("Graph.kt"), "package a\nimport b.value\n@Provides fun read() = value()\n");
+        let inferred = file(common.join("Inferred.kt"), "package a\nfun next() = b.value()\n");
+        let platform = file(root.join("Platform.kt"), "package a\nfun other(): Int = b.value()\n");
+        let changed = HashSet::from([7]);
+        let only = |rows: &[(&String, Option<Vec<u64>>)], new: &Rec| {
+            let rows = rows.iter().map(|(f, row)| ((*f).clone(), row.clone())).collect();
+            only_reader(&rows, &common, new, &changed)
+        };
+        let (reads, calm) = (Some(vec![1, 7]), Some(vec![1]));
+        assert_eq!(only(&[(&plain, reads.clone()), (&graph, calm.clone()), (&platform, calm.clone())], &new), Some(plain.clone()));
+        // A second reader, an unlocated read on the platform row, unknown reads, another kind of source.
+        assert_eq!(only(&[(&plain, reads.clone()), (&graph, reads.clone())], &new), None);
+        assert_eq!(only(&[(&plain, reads.clone()), (&platform, reads.clone())], &new), None);
+        assert_eq!(only(&[(&plain, reads.clone()), (&platform, None)], &new), None);
+        assert_eq!(only(&[(&graph, reads.clone()), (&plain, calm.clone())], &new), None);
+        assert_eq!(only(&[(&inferred, reads.clone()), (&plain, calm.clone())], &new), None);
+        assert_eq!(only(&[(&platform, reads.clone()), (&plain, calm)], &new), None);
+        new.files.insert(plain.clone(), "changed meanwhile".into());
+        assert_eq!(only(&[(&plain, reads)], &new), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn graph_calls_are_not_plain_witnesses() {

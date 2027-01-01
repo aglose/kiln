@@ -1,6 +1,7 @@
 """Verify ordinary common-source edits alongside a live Android Metro graph."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -147,6 +148,44 @@ fun use(service: Service): String = service.label(Mode.First)
     assert subprocess.run([TANDOOR, "build", ":app", "--locked", "--offline"], cwd=root, capture_output=True).returncode
     service.write_text(legal)
     build(warm)
+    # The signature of a dependency with exactly one ordinary reader compiles
+    # that reader. Its own callers see no change.
+    leaf.write_text(leaf.read_text() + 'fun label(option: Int? = null): String = "label" + option\n')
+    reader = write(common, "Reads.kt", 'package example\npublic fun reads(): String = "reads" + leaf.label()\n')
+    compare(False)
+    for kind in ("Long", "Double"):
+        leaf.write_text(re.sub(r"option: \w+", f"option: {kind}", leaf.read_text()))
+        compare(True)
+    # The body of an edit still goes through after such a change, and the reverse.
+    reader.write_text(reader.read_text().replace('"reads"', '"read"'))
+    compare(True)
+    leaf.write_text(leaf.read_text().replace("option: Double", "option: Short"))
+    compare(True)
+    # An inferred type follows the dependency, so that reader is not ordinary.
+    write(common, "Types.kt", "package example\npublic fun kind() = leaf.original()\n")
+    compare(False)
+    leaf.write_text(leaf.read_text().replace("original() = 1", "original() = 1L"))
+    compare(False)
+    # Edits on both sides, a second reader and a platform reader stay whole.
+    leaf.write_text(leaf.read_text().replace("option: Short", "option: Byte"))
+    reader.write_text(reader.read_text().replace('"read"', '"both"'))
+    compare(False)
+    second = write(common, "Second.kt", 'package example\npublic fun second(): String = leaf.label()\n')
+    compare(False)
+    leaf.write_text(leaf.read_text().replace("option: Byte", "option: Float"))
+    compare(False)
+    second.unlink()
+    platform = root / "shared/src/androidMain/kotlin/Platform.kt"
+    platform.write_text(platform.read_text() + "fun native(): String = leaf.label()\n")
+    compare(False)
+    leaf.write_text(leaf.read_text().replace("option: Float", "option: Int"))
+    compare(False)
+    # So does a dependency that changes a class.
+    leaf.write_text(leaf.read_text() + "class Added\n")
+    write(common, "Types.kt", "package example\npublic fun kind() = leaf.Added().toString()\n")
+    compare(False)
+    leaf.write_text(leaf.read_text().replace("class Added", "class Added(val n: Int = 0)"))
+    compare(False)
     # Changing a name with a known reader must rebuild that reader too.
     write(common, "Caller.kt", 'package example\nfun caller() = extra("test")\n')
     compare(False)
