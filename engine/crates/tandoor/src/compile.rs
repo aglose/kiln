@@ -925,6 +925,19 @@ impl Engine {
         Some(hash(fixed))
     }
 
+    /// Libraries whose plain files can be compiled alone, see [`crate::kmp_edit`]. All sources are common: with even one
+    /// platform source, common code could use its declarations from the classes, which a clean build rejects.
+    fn plain_kmp(&self, m: &Module, src: &[PathBuf]) -> bool {
+        let f = &m.features;
+        let common = self.p.root.join(&m.dir).join("src/commonMain/kotlin");
+        self.p.kotlin_version == "2.5.0" && self.standard_kmp(m) && !self.kmp_source_ic(m)
+            && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == "jvm") && self.sets(m).len() == 2 && m.sources.is_empty()
+            && f.compose.is_none() && f.compose_resources.is_none() && f.metro.is_none() && !f.parcelize
+            && f.compiler_plugins.is_empty() && m.kotlin.kapt.is_none()
+            && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) && !self.kotlin_preload(m, "kotlin").is_empty()
+            && src.iter().all(|f| f.starts_with(&common) && f.extension().is_some_and(|e| e == "kt"))
+    }
+
     /// Only let Kotlin reuse the IC graph for plain Kotlin sources. Plugins
     /// and generators can inspect declarations outside Kotlin's lookup graph.
     fn kmp_source_ic(&self, m: &Module) -> bool {
@@ -1022,6 +1035,20 @@ impl Engine {
         let busy = at.join("compiling");
         let previous = self.rec(&step);
         let missing_record = previous.is_none();
+        let plain_kmp = !emit && self.plain_kmp(m, &src);
+        let mut alone = None;
+        if plain_kmp {
+            r.frames = crate::kmp_edit::frames(&r, previous.as_ref());
+            if let Some(o) = previous.as_ref().filter(|_| out.is_dir() && !busy.exists()) {
+                // The names of the sources are part of the key. Without the added files it has to be the old one.
+                let before: Vec<PathBuf> = src.iter().filter(|f| o.files.contains_key(&s(f))).cloned().collect();
+                let same = o.key == r.key || before.len() < src.len() && {
+                    let (_, compiler) = self.kotlin_args(m, &at, "kotlin", &before, 0..before.len(), false)?;
+                    o.key == hash([compiler, c.key.clone(), emit.to_string()])
+                };
+                if same { alone = self.plain_kmp_plan(&step, &at, o, &r); }
+            }
+        }
         let old = previous.filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let mut reason = (!(intact && reported) && old.is_some()).then(|| {
             if intact { "missing output of a compiler plugin" } else { "missing or damaged Kotlin ABI jar or snapshot" }.to_string()
@@ -1396,6 +1423,12 @@ impl Engine {
         if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
             edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
         }
+        let mut plain_edit = false;
+        if let Some(plan) = alone.filter(|_| !incremental && !restored && !cached && edit_tools.is_none()) {
+            edit_tools = self.plain_kmp_edit(&at, &q, &r, &plan, &c.key)?;
+            plain_edit = edit_tools.is_some();
+            if plain_edit { why = plan.why(); }
+        }
         let mut compile_tools = None;
         let mut package_before = None;
         let mut valid_ic = true;
@@ -1405,6 +1438,8 @@ impl Engine {
             // We may have filled snapshots before rejecting the previous graph.
             r.compiled.clear();
             why = crate::cache::RESTORED.into();
+        } else if plain_edit {
+            source = None;
         } else if edit_tools.is_some() {
             // Keep pointing at the original whole compile, never this trial.
             r.gives = edit_reference.unwrap_or_default();
@@ -1555,6 +1590,7 @@ impl Engine {
         if let Some((sources, _)) = fixed.filter(|_| !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { r.gives = vec![sources, cache]; }
         }
+        if plain_kmp { self.plain_kmp_done(&at, &mut r); }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.

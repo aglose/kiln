@@ -272,6 +272,7 @@ python3 -u engine/tests/kmp_leaf.py --benchmark
 python3 -u engine/tests/kmp_leaf.py --common-only --benchmark
 python3 -u engine/tests/kmp_shared.py --check-backend
 python3 -u engine/tests/kmp_string_edits.py
+python3 -u engine/tests/kmp_declaration_edits.py
 ```
 
 On 26 December 2026 the [48 timed edits](benchmarks/kmp-platform-edits.json)
@@ -403,6 +404,32 @@ sessions together went from 53.03 s to 14.62 s of successful CLI calls
 edits following injected errors required a whole build. The median worker
 RSS sample fell from 931 to 747 MiB. The host was shared, and two pairs
 give limited evidence about timing variability.
+
+### Changed and new declarations
+
+In a JVM library whose sources are all in `commonMain/kotlin`, the warm
+server also compiles a changed or added file alone, next to the classes of
+the other files. Look for `KMP declaration edit, compiled only` and the
+file names. This needs Kotlin 2.5.0, the two standard source sets, no
+compiler plugin except serialization, and the complete result of the last
+build.
+
+The file may contain ordinary top-level functions and properties only:
+no types, annotations, `inline`, `const`, `operator`, `expect`, `actual`,
+delegates, accessors or extension properties. Such a declaration can reach
+another file by its name alone, as a new overload can. So Tandoor compares
+the declarations without their bodies, and searches all other sources for
+the names that differ. Every file with such a word is compiled too, and
+has to be as plain as the edited one. A type that is not written down
+counts as changed.
+
+Tandoor compiles the whole module instead after any diagnostic, for a
+deleted file, for the first file of a package, and when the new code uses
+serialization or an inline function of the same module. It adds a new file
+to the Kotlin module metadata and replaces the lookup records of the
+compiled files. [The edit checks](tests/kmp_declaration_edits.py) compare
+classes, metadata, lookups, snapshot and JAR with a clean build after each
+edit.
 
 ### Undo and redo
 
