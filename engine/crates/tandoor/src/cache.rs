@@ -712,6 +712,8 @@ pub struct Restored {
     pub snapshot: Option<String>,
     /// `(Ver.all, Ver.classes)` when the compiler class index was restored alongside the class tree.
     pub classes: Option<(String, String)>,
+    /// What the step had said, which [`Engine::recall`] has repeated.
+    pub notes: Vec<String>,
 }
 fn rows(b: &[u8], mut visit: impl FnMut(&str, i32, &[u8]) -> Option<()>) -> Option<()> {
     let mut i = 0;
@@ -875,7 +877,7 @@ impl Engine {
         let dex_warnings = if a.kind == "dex" {
             crate::dex_warnings::Metadata::collect(at, notes.iter().map(String::as_str))
         } else { None };
-        self.notes.lock().unwrap().extend(notes);
+        self.notes.lock().unwrap().extend(notes.iter().cloned());
         // The manifest and all file checksums were verified before restore.
         // Publish atomically only after the class tree has been written. On
         // a miss or write failure Kotlin can always snapshot that tree.
@@ -897,7 +899,7 @@ impl Engine {
             let all = crate::engine::hash(class_tree.iter().flat_map(|(n, h)| [n.as_bytes(), h.as_bytes().as_slice()]));
             Some((all, id))
         });
-        Ok(Some(Restored { snapshot, classes, dex_warnings }))
+        Ok(Some(Restored { snapshot, classes, dex_warnings, notes }))
     }
     /// Keeps what a complete, successful execution left. `inputs`: files that somebody may have changed meanwhile, in
     /// which case the result may belong to neither the old nor the new content. Without `outs`: everything below `at`.

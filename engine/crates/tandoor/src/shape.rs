@@ -99,7 +99,7 @@ pub(crate) fn names(text: &str) -> impl Iterator<Item = &str> + Clone {
 fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { i += 1 } i }
 
 /// Words, punctuation and literals of a source, without its comments.
-fn tokens(text: &str) -> Option<Vec<&str>> {
+pub(crate) fn tokens(text: &str) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     let mut tokens = vec![];
     let mut i = 0;
@@ -120,7 +120,7 @@ fn tokens(text: &str) -> Option<Vec<&str>> {
 fn template(token: &str, wanted: impl Fn(&str) -> bool) -> Option<bool> {
     token.starts_with('"').then(|| token.contains('$') && names(token).any(wanted))
 }
-fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
+pub(crate) fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
 
 /// A fragment can use property delegates but must never implement an
 /// interface by delegation. Reject ambiguous declarations and templates.
@@ -340,7 +340,7 @@ pub fn metro_fragment_frame(text: &str) -> Option<String> {
 }
 
 /// Kotlin can call these without their name in the source.
-fn convention(name: &str) -> bool {
+pub(crate) fn convention(name: &str) -> bool {
     matches!(name, "plus" | "minus" | "times" | "div" | "rem" | "mod" | "unaryPlus" | "unaryMinus" | "not" | "inc" | "dec"
         | "plusAssign" | "minusAssign" | "timesAssign" | "divAssign" | "remAssign" | "modAssign" | "rangeTo" | "rangeUntil"
         | "contains" | "get" | "set" | "invoke" | "iterator" | "next" | "hasNext" | "compareTo" | "equals"
@@ -489,7 +489,7 @@ fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn metro_import(line: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn metro_import(line: &str) -> Option<(&str, &str, &str)> {
     let import = line.strip_prefix("import ")?;
     let (path, alias) = import.split_once(" as ").map_or((import, None), |(p, a)| (p, Some(a)));
     let (scope, name) = path.rsplit_once('.')?;
