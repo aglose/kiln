@@ -23,6 +23,19 @@ def started():
     return Path(env("RUNNER_TEMP")) / "tandoor-engine/started.json"
 
 
+def pending_digest(program):
+    """Only the exact path returned by step: start can use its prebuilt pin for a cache lookup."""
+    if not started().is_file():
+        return None
+    pin = json.loads(started().read_text())
+    if pin["from"] != "prebuilt" or program != pin["path"]:
+        return None
+    if (not COMMIT.fullmatch(pin["commit"]) or not SHA256.fullmatch(pin["sha256"])
+            or Path(program) != started().parent / pin["commit"] / "tandoor"):
+        sys.exit("invalid pending engine pin")
+    return pin["sha256"]
+
+
 def output(values):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print(*(f"{name}={value}" for name, value in values.items()), sep="\n", file=out)
@@ -83,13 +96,18 @@ def fetching():
     os.write(int(sys.argv[2]), b"installed" if r.returncode == 0 else b"failed")
 
 
-def fetched():
-    program = Path(env("PROGRAM"))
+def installed(program):
+    """Wait for the installer, including GitHub's attestation check. Leave its result for step: finish."""
     with open(program.with_name("state"), encoding="utf-8") as state:
         fcntl.flock(state, fcntl.LOCK_SH)
-        said = state.read()
+        return state.read() == "installed"
+
+
+def fetched():
+    program = Path(env("PROGRAM"))
+    ok = installed(program)
     print(program.with_name("log").read_text(errors="replace"), end="", flush=True)
-    if said != "installed":
+    if not ok:
         sys.exit("the engine could not be installed")
 
 

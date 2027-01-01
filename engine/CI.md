@@ -168,7 +168,7 @@ Most of the step's 3 to 5 s is waiting for the attestation. To use that time, gi
   with: { step: finish }
 ```
 
-`finish` fails if a check failed, and only then is the program on `PATH`. Run no code of the project between the two, and put `compiled-outputs` after `finish`, since it needs the program.
+`finish` fails if a check failed. Only a successful `finish` puts the program on `PATH`. Run no project code between the two steps.
 
 One pin file for all workflows matters: outputs of another engine are never found. `source: true` compiles the commit if the pin has no SHA-256 or the machine is not Linux x64, and keeps the program in the cache. Use it to try a commit that is not published yet. Never set it in a release job. If a published binary fails its checks, the job stops, whatever `source` says.
 
@@ -187,6 +187,20 @@ A check then needs one step after the engine and the JDK, and before the build:
 - uses: aglose/tandoor/actions/compiled-outputs@TANDOOR_COMMIT
   with: { mode: restore, family: debug }        # shadow: true at first
 ```
+
+To fetch the outputs while GitHub checks the engine, pass the path from `start` to the restore step immediately before `finish`. Use the same action revision for all three steps. The JDK must already be installed.
+
+```yaml
+- id: engine
+  uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
+  with: { step: start, pin-file: tandoor.pin, sdk-packages: "platforms;android-36" }
+- uses: aglose/tandoor/actions/compiled-outputs@TANDOOR_COMMIT
+  with: { mode: restore, family: debug, tandoor: "${{ steps.engine.outputs.path }}" }
+- uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
+  with: { step: finish }
+```
+
+The lookup uses the pinned SHA-256 of the prebuilt and the same JDK checksum as a normal restore. The downloaded entry stays outside the build store until the installer succeeds, including attestation, and the full binary checksum matches the pin. A build from source still uses the checksum of the compiled program. Keep the save workflow unchanged.
 
 A family is one set of compiler options, such as a variant. Builds of another variant find nothing. `also` lists what else the checks compile, such as host tests with `prepare-axiom` or device tests with `device-test --assemble-only`. `prepare` is a script for files that are not in Git.
 

@@ -6,7 +6,7 @@ description: >-
 inputs:
   mode: { description: "restore, in a check, before the build. save, in the one workflow that fills the cache. delete, in a job of its own after it", required: true }
   family: { description: "A name for one set of compiler options, such as debug. Letters and digits. Needed to restore and save", required: false, default: "" }
-  tandoor: { description: "The tandoor program. Its checksum is part of the name of an entry", required: false, default: "tandoor" }
+  tandoor: { description: "The tandoor program. For restore this may be the path output of actions/engine step: start", required: false, default: "tandoor" }
   store: { description: "restore: the Tandoor store that gets the outputs. Default: TANDOOR_STORE, or ~/.cache/tandoor", required: false, default: "" }
   shadow: { description: "restore: true only fetches the entry and says what is in it. The build then compiles everything", required: false, default: "false" }
   project: { description: "save: folder of the project", required: false, default: "." }
@@ -57,6 +57,8 @@ runs:
       if: inputs.mode == 'restore'
       shell: bash
       env:
+        TANDOOR: ${{ inputs.tandoor }}
+        PENDING: ${{ steps.entry.outputs.pending }}
         ENTRY: ${{ steps.entry.outputs.path }}
         MATCHED: ${{ steps.saved.outputs.cache-matched-key }}
         STORE: ${{ inputs.store }}

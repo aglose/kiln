@@ -271,6 +271,54 @@ class Outputs(Runner):
         for bad in (dict(FAMILY="a-b"), dict(FAMILY=""), dict(MODE="other"), dict(KEEP="2"), dict(TANDOOR="nothing"), dict(JAVA_HOME="")):
             self.entry_fails(**bad)
 
+    def test_only_a_pending_prebuilt_can_supply_its_pin_for_restore(self):
+        first = self.entry()
+        program = self.home / "temp/tandoor-engine" / COMMIT / "tandoor"
+        program.parent.mkdir(parents=True)
+        started = program.parents[1] / "started.json"
+        digest = hashlib.sha256((self.bin / "tandoor").read_bytes()).hexdigest()
+        pin = {"from": "prebuilt", "commit": COMMIT, "sha256": digest, "path": str(program)}
+        started.write_text(json.dumps(pin))
+        restore = dict(MODE="restore", EVENT="pull_request", TANDOOR=str(program))
+        entry = self.entry(**restore)
+        self.assertEqual(entry, {**first, "pending": digest})
+        self.entry_fails(TANDOOR=str(program))
+        self.entry_fails(**{**restore, "TANDOOR": str(program.with_name("other"))})
+        for change in ({"from": "source"}, {"sha256": digest[:16]}, {"commit": "0" * 40}):
+            started.write_text(json.dumps({**pin, **change}))
+            self.entry_fails(**restore)
+
+    def test_pending_restores_wait_for_success_and_require_the_entire_pinned_digest(self):
+        self.check(FULL="false")
+        self.keep()
+        program = self.home / "temp/tandoor-engine" / COMMIT / "tandoor"
+        program.parent.mkdir(parents=True)
+        started = program.parents[1] / "started.json"
+        state = program.with_name("state")
+        digest = hashlib.sha256((self.bin / "tandoor").read_bytes()).hexdigest()
+        pin = {"from": "prebuilt", "commit": COMMIT, "sha256": digest, "path": str(program)}
+        started.write_text(json.dumps(pin))
+        entry = self.entry(MODE="restore", EVENT="merge_group", TANDOOR=str(program))
+        store = self.home / "store"
+        place = dict(ENTRY=entry["path"], MATCHED=entry["key"], SHADOW="false", EVENT="merge_group",
+                     STORE=str(store), TANDOOR=str(program), PENDING=entry["pending"])
+        script = "actions/compiled-outputs/compiled_outputs.py"
+        shutil.copytree(self.home / "cache", self.folder)
+        shutil.copy(self.bin / "tandoor", program)
+        for status in ("", "failed"):
+            state.write_text(status)
+            self.run_script(script, "place", ok=False, **place)
+            self.assertFalse(store.exists())
+        state.write_text("installed")
+        wrong = digest[:16] + ("f" if digest[16] == "0" else "0") + digest[17:]
+        started.write_text(json.dumps({**pin, "sha256": wrong}))
+        self.run_script(script, "place", ok=False, **{**place, "PENDING": wrong})
+        self.assertFalse(store.exists())
+        started.write_text(json.dumps(pin))
+        self.assertEqual(self.run_script(script, "place", **place)["restored"], "true")
+        self.assertEqual(state.read_text(), "installed")
+        self.assertEqual(json.loads(started.read_text()), pin)
+
     def entry_fails(self, **env):
         self.run_script("actions/compiled-outputs/compiled_outputs.py", "entry", ok=False, **{"MODE": "save", "FAMILY": "debug", **env})
 

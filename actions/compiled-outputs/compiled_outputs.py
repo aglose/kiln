@@ -57,9 +57,15 @@ def sha256(*paths):
     return total.hexdigest()
 
 
-def prefix(family, program, java):
+def prefix(family, digest, java):
     """Tandoor puts its own program and these two files of the JDK in every key, so with others nothing could be found."""
-    return f"{NAME}{family}-{platform.system()}-{platform.machine()}-{sha256(program)[:16]}-{sha256(java / 'release', java / 'lib/modules')[:16]}-"
+    return f"{NAME}{family}-{platform.system()}-{platform.machine()}-{digest[:16]}-{sha256(java / 'release', java / 'lib/modules')[:16]}-"
+
+
+def engine_action():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+    import engine
+    return engine
 
 
 def entry():
@@ -72,13 +78,19 @@ def entry():
         sys.exit("keep is only for mode: delete")
     if not re.fullmatch("[A-Za-z0-9]{1,40}", family):
         sys.exit("family is a name of letters and digits, such as debug")
-    program = shutil.which(env("TANDOOR") or "tandoor")
+    program = env("TANDOOR") or "tandoor"
+    # Only the lookup can run ahead of verification. Save always hashes the installed program.
+    pending = engine_action().pending_digest(program) if mode == "restore" and os.path.isabs(program) else None
+    if not pending:
+        program = shutil.which(program)
     if not program or not env("JAVA_HOME"):
         sys.exit("run this step after tandoor and the JDK are installed: both are part of the name of an entry")
     # The same text on every machine, because actions/cache finds an entry only under the path it was saved from.
     path = f"~/.cache/tandoor-outputs/{family}"
     shutil.rmtree(Path(path).expanduser(), ignore_errors=True)
-    name = prefix(family, program, Path(env("JAVA_HOME")))
+    name = prefix(family, pending or sha256(program), Path(env("JAVA_HOME")))
+    if pending:
+        output(pending=pending)
     output(path=path, prefix=name, key=f"{name}{env('SHA')}-{env('GITHUB_RUN_ID')}-{env('GITHUB_RUN_ATTEMPT')}")
 
 
@@ -127,6 +139,12 @@ def place():
         shutil.rmtree(source)
         say(f"Shadow: {env('MATCHED')} has {count} files, {bytes_ / 1e6:.0f} MB. They are not used: everything is compiled here.")
         return output(restored="false")
+    if pending := env("PENDING"):
+        program = env("TANDOOR")
+        engine = engine_action()
+        if (engine.pending_digest(program) != pending or not engine.installed(Path(program))
+                or not shutil.which(program) or sha256(program) != pending):
+            sys.exit("cannot use compiled outputs without the verified pinned engine")
     count, bytes_ = transfer(source, store() / "actions", move=True)
     shutil.rmtree(source)
     say(f"Starting from the outputs of the default branch: {env('MATCHED')}, {count} files, {bytes_ / 1e6:.0f} MB.")
