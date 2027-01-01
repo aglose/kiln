@@ -22,7 +22,11 @@ final class Calls {
             if (in.on("common-ic")) {
                 if (!args.contains("-Xuse-metadata-on-incremental-classpath") || args.stream().noneMatch(a -> a.startsWith("-Xfragments=")))
                     throw new IllegalArgumentException("common source IC requires fragment metadata");
-                o.set(BaseIncrementalCompilationConfiguration.UNSAFE_INCREMENTAL_COMPILATION_FOR_MULTIPLATFORM, true);
+                // Kotlin 2.3.20 and 2.3.21 have builders but not this type, and
+                // compile this file too. Only Kotlin 2.5 gets here.
+                var base = "org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration";
+                var option = Class.forName(base).getField("UNSAFE_INCREMENTAL_COMPILATION_FOR_MULTIPLATFORM").get(null);
+                Class.forName(base + "$Builder").getMethod("set", Class.forName(base + "$Option"), Object.class).invoke(o, option, true);
             }
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.ROOT_PROJECT_DIR, Path.of(in.one("root")));
             o.set(JvmSnapshotBasedIncrementalCompilationConfiguration.MODULE_BUILD_DIR, Path.of(in.one("module-out")));
