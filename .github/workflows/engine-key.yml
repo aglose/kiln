@@ -2,7 +2,7 @@
 name: Engine, key of an APK
 on:
   pull_request:
-    paths: ['.github/workflows/engine-key.yml', 'actions/saved-apk/**', 'engine/crates/tandoor/src/build_key*.rs', 'engine/tests/build_key.py', 'engine/tests/test_saved_apk.py']
+    paths: ['.github/workflows/engine-key.yml', 'actions/saved-apk/**', 'engine/crates/**', 'engine/worker/**', 'engine/tests/build_key.py', 'engine/tests/test_saved_apk.py']
   push:
     branches: [main]
     paths: ['.github/workflows/engine-key.yml', 'actions/saved-apk/**', 'engine/crates/**', 'engine/worker/**', 'engine/tests/build_key.py']
@@ -19,9 +19,21 @@ jobs:
     name: Build Tandoor once
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs: { application: "${{ steps.scope.outputs.application }}" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 2 }
+      # The sample runs for every change of the engine. The large application takes much longer, so a pull request runs it only
+      # when it changes the key itself.
+      - id: scope
+        run: |
+          application=true
+          if [ "$GITHUB_EVENT_NAME" = push ]; then application=false; fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            grep -qE '^(\.github/workflows/engine-key\.yml|actions/saved-apk/.*|engine/crates/tandoor/src/build_key.*\.rs|engine/tests/(build_key|test_saved_apk)\.py)$' <<< "$changed" || application=false
+          fi
+          echo "application=$application" >> "$GITHUB_OUTPUT"
       - run: python3 -B -m unittest discover -s engine/tests -p test_saved_apk.py
       # Every job signs with the same throwaway key, which a runner would otherwise make for itself.
       - run: |
@@ -58,7 +70,7 @@ jobs:
   # counts, and nothing of the project is uploaded.
   application:
     name: HomeSafe, ${{ matrix.part }}
-    if: github.event_name != 'push'
+    if: needs.engine.outputs.application == 'true'
     needs: engine
     runs-on: ubuntu-24.04
     timeout-minutes: 45

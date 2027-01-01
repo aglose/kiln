@@ -267,6 +267,9 @@ public fun kind(): Any { leaf.original(); return createGraph<Small>().extra }
 
 
 if __name__ == "__main__":
+    # With CI set, Tandoor builds without its server, whose warm compiler this test is about.
+    for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
+        os.environ.pop(name, None)
     with TemporaryDirectory(prefix="fragment-metro-") as tmp:
         project = Path(tmp).resolve()
         try:

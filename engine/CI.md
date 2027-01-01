@@ -391,7 +391,7 @@ The [key fixture](tests/build_key.py) checks all this with builds: it edits each
 | A pull request or merge that touches the engine | [Engine](../.github/workflows/engine.yml): the Rust and Python tests, then debug, release, incremental and test builds of the example without Gradle. One job. |
 | A pull request that touches the Gradle plugin | [Test](../.github/workflows/test.yml) on Gradle 8.6 and 9.9.4. A merge runs all four versions. |
 | A pull request or merge that touches `actions/engine`, `actions/compiled-outputs` or `release-app.yml`, and every week | [Engine, CI actions](../.github/workflows/engine-actions.yml): [who may save and restore](tests/test_ci_actions.py), then KotlinConf and the example clean and from outputs, and a release in two jobs. |
-| Every night, and a pull request that touches the key or its action | [Engine, key of an APK](../.github/workflows/engine-key.yml): [the key](#reuse-a-finished-apk) against real builds of a sample and of HomeSafe, and a round trip through the action. |
+| Every night, and a pull request that touches the engine or its Java worker | [Engine, key of an APK](../.github/workflows/engine-key.yml): [the key](#reuse-a-finished-apk) against real builds of a sample, and a round trip through the action. HomeSafe runs every night and when a pull request touches the key or its action. |
 | Every night, if `main` changed since the last night that passed | [Engine, full suite](../.github/workflows/engine-full.yml): comparisons with Gradle, Kotlin Multiplatform, Compose, signing, lint, emulators, 201 modules and DuckDuckGo. |
 | Every week | Binaries, Element X, KotlinConf, DuckDuckGo releases, incremental profile and clean rebuild. |
 

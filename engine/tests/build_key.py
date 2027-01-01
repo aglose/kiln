@@ -471,6 +471,11 @@ def asked(trace, cwd):
         return places[p]
 
     for line in lines_of(trace):
+        if m := CHILD.match(line):
+            # CMake goes to a folder, starts a compiler there and goes back, maybe before the compiler asks for its first file.
+            if m[3] == process(m[3]):
+                places.setdefault(m[3], place(m[1]))
+            continue
         if m := FOLDER.match(line):
             places[process(m[1])] = raw(m[2])
             continue
