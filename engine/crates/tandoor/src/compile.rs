@@ -902,7 +902,7 @@ impl Engine {
             if text.contains("JvmPackageName") { return None; }
             if m.features.metro.is_some() {
                 if Path::new(file).starts_with(dir.join("commonMain/kotlin")) {
-                    if let Some(frame) = crate::shape::metro_fragment(&text) {
+                    if let Some(frame) = crate::shape::metro_fragment(&text).or_else(|| crate::shape::metro_fragment_frame(&text)) {
                         fixed.extend([file.clone(), frame]);
                         continue;
                     }
@@ -1262,7 +1262,9 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let (action, latest, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, None, String::new()) };
+        let (mut action, latest, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, None, String::new()) };
+        // A rejected Metro trial needs the whole module. An undo may still find it.
+        let whole = if fragments && metro && old.is_some() { self.kotlin_action(m, &q, &c, &src, &r, emit)?.0 } else { None };
         let seed_key = (can_seed && incremental && action.is_some()).then(|| {
             hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });
@@ -1351,8 +1353,8 @@ impl Engine {
         // A seed sets old and server history restores its own graph. Neither
         // exact nor lookup-assisted action hits include IC for their classes.
         if old.is_none() && !restored { remove(&at.join("ic"))?; }
-        let cached = hit.is_some();
-        let (mut snapshot, restored_classes) = match hit.take() {
+        let mut cached = hit.is_some();
+        let (mut snapshot, mut restored_classes) = match hit.take() {
             Some(h) => (h.snapshot, h.classes),
             None => (None, None),
         };
@@ -1435,7 +1437,15 @@ impl Engine {
                 } else { self.worker()?.call(q.clone()).ok() };
                 match trial {
                     Some(a) if a.notes.is_empty() => Ok(a),
-                    _ => {
+                    _ => if let Some(hit) = self.recall(&step, whole.as_ref(), &at, &kept)? {
+                        remove(&at.join("ic"))?;
+                        r.compiled.clear();
+                        cached = true;
+                        why = crate::cache::RESTORED.into();
+                        (snapshot, restored_classes) = (hit.snapshot, hit.classes);
+                        Ok(Default::default())
+                    } else {
+                        action = whole;
                         why.push_str(if metro { ", full compilation after Metro lookup check" }
                             else { ", full compilation after fragment diagnostics" });
                         self.retry_kotlin(&at, q)
@@ -1469,7 +1479,7 @@ impl Engine {
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
                 r.gives = input.save_reference(&at, session, self.threads).unwrap_or_default();
             }
-            cache_notes = Some(a.notes.into_iter().map(|n| n.text).collect::<Vec<_>>());
+            cache_notes = (!cached).then(|| a.notes.into_iter().map(|n| n.text).collect::<Vec<_>>());
         }
         self.new_names(&m.path);
         let tools = match edit_tools.or(compile_tools) { Some(tools) => tools, None => self.kotlin_tools()? };

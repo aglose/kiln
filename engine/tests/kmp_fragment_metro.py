@@ -44,6 +44,22 @@ private fun format(input: String): String {
 fun read(input: String): String = format(input)
 ''')
     decorated = write(common, "Decorated.kt", 'package example\n@Suppress("unused")\npublic fun decorated(): Int = 1\n')
+    service = write(common, "Service.kt", '''package example
+import androidx.compose.runtime.Composable
+import dev.zacsweers.metro.Inject
+enum class Mode { First, Second }
+@Inject class Extra0
+@Inject class Service {
+    private val prefix = "service"
+    fun label(mode: Mode): String { return prefix + mode }
+}
+@Composable fun Widget(content: @Composable () -> Unit) { content() }
+''')
+    write(common, "ServiceReader.kt", """package example
+import androidx.compose.runtime.Composable
+fun use(service: Service): String = service.label(Mode.First)
+@Composable fun Page(service: Service) { Widget { service.label(Mode.Second) } }
+""")
     subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
     warm, clean = root / ".tandoor", root / ".control"
 
@@ -66,6 +82,7 @@ fun read(input: String): String = format(input)
         assert actual[1] == expected[1], "lookup mismatch"
         assert actual[2] == expected[2], "signed APK mismatch"
         assert (", verified Metro fragment" in why) == partial, why
+        return why
 
     build(warm, initial=True)
     edited.write_text(edited.read_text().replace("return value", "val trimmed = value.trim()\n    return trimmed"))
@@ -84,6 +101,46 @@ fun read(input: String): String = format(input)
     assert not any(s["step"] == ":shared kotlin" for s in skipped["steps"])
     edited.write_text(edited.read_text().replace("return trimmed", 'return trimmed + "!"'))
     compare(True)
+    # Bodies in a file with imports, an injected class and a composable.
+    def edit(old, new, partial):
+        text = service.read_text()
+        assert text.count(old) == 1, old
+        service.write_text(text.replace(old, new))
+        compare(partial)
+
+    edit("return prefix + mode", 'return listOf(mode).joinToString { if (it == Mode.First) return@joinToString "${prefix}!"; "$it" }', True)
+    edit("{ content() }", "{ content(); androidx.compose.runtime.remember { Mode.First } }", True)
+    # The first `when` over an enum adds a class, which changes its owner.
+    branch = "if (when (mode) { Mode.First -> 1; else -> 2 } == 2) "
+    edit("return listOf(mode)", branch + 'return "second"\n        return listOf(mode)', False)
+    edit("    fun label", "    private fun hidden(text: String): String { return text }\n    fun label", True)
+    edit('return "second"', 'return hidden("second")', True)
+    # Each rejected trial leaves its whole result in the action cache. An
+    # undo that Kotlin cannot compile alone is restored from there.
+    before = service.read_text()
+    without = before.replace(branch + 'return hidden("second")\n        ', "")
+    assert without != before
+    service.write_text(without)
+    compare(False)
+    service.write_text(before)
+    compare(False)
+    edit('return hidden("second")', 'return hidden("2")', True)
+    service.write_text(without)
+    assert compare(False) == "restored from the action cache"
+    edit("    fun label", "    private fun last(): Int { return 1 }\n    fun label", False)
+    # Another ABI, initializer or constructor affects callers or the graph.
+    edit("mode: Mode): String {", 'mode: Mode, suffix: String = ""): String {', False)
+    edit('prefix = "service"', 'prefix = "other"', False)
+    edit("class Service {", "class Service(private val extra: Extra0) {", False)
+    # Common code must not see declarations left by the platform sources.
+    write(root, "shared/src/androidMain/kotlin/Only.kt", "package example\nfun androidOnly(): Int = 1\n")
+    compare(False)
+    legal = service.read_text()
+    service.write_text(legal.replace("{ content();", "{ content(); androidOnly();"))
+    os.environ.update(TANDOOR_OUT=str(warm), TANDOOR_CACHE="on")
+    assert subprocess.run([TANDOOR, "build", ":app", "--locked", "--offline"], cwd=root, capture_output=True).returncode
+    service.write_text(legal)
+    build(warm)
     # Changing a name with a known reader must rebuild that reader too.
     write(common, "Caller.kt", 'package example\nfun caller() = extra("test")\n')
     compare(False)

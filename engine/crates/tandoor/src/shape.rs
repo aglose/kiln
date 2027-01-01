@@ -206,7 +206,12 @@ pub fn header_names<'a>(text: &'a str, name: &str) -> Option<(bool, std::collect
 /// graph: those with a body and without an annotation. Their modifiers, types and
 /// bodies are left out, and so are imports whose name occurs nowhere else.
 /// `None`: something in the file is not understood.
-pub fn frame(text: &str) -> Option<String> {
+pub fn frame(text: &str) -> Option<String> { frame_of(text, false) }
+
+/// With `fragment`, also leave out functions that Metro cannot collect in
+/// spite of their annotations, but keep the signatures of those that another
+/// file can call. Whoever asks compares the compiled ABI.
+fn frame_of(text: &str, fragment: bool) -> Option<String> {
     let (package, imports, code) = metro_header(text);
     if package.is_empty() { return None; }
     let b = code.as_bytes();
@@ -221,11 +226,13 @@ pub fn frame(text: &str) -> Option<String> {
             continue;
         }
         if b[i] == b'@' {
+            let at = i;
             i = word(b, i + 1);
             while matches!(b.get(i), Some(b'.' | b':')) { i = word(b, i + 1); }
+            let known = fragment && !annotated && FRAGMENT_ANNOTATIONS.contains(&&code[at + 1..i]);
             if b.get(i) == Some(&b'<') { return None; }
             if b.get(i) == Some(&b'(') { i = block(b, i)?; }
-            (start, annotated) = (None, true);
+            if known { start.get_or_insert(at); } else { (start, annotated) = (None, true); }
             continue;
         }
         if !is_word(b[i]) { i += 1; start = None; annotated = false; continue; }
@@ -235,9 +242,13 @@ pub fn frame(text: &str) -> Option<String> {
             | "operator" | "infix" | "tailrec" => { start.get_or_insert(i); i = end; }
             "fun" => {
                 match body(b, end) {
-                    Some((_, close)) if !annotated && !b[i..close].contains(&b'@')
-                        && !b[i..close].windows(2).any(|w| w == b"${") => {
-                        kept.push_str(&code[from..start.unwrap_or(i)]);
+                    Some((open, close)) if !annotated && if fragment { ordinary(&b[end..close]) } else {
+                        !b[i..close].contains(&b'@') && !b[i..close].windows(2).any(|w| w == b"${") } => {
+                        let head = start.unwrap_or(i);
+                        // Another signature changes the ABI as a rule. Do not
+                        // spend a partial compile on finding that out.
+                        let private = code[head..i].split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "private");
+                        kept.push_str(&code[from..if fragment && !private { open } else { head }]);
                         kept.push('\n');
                         from = close;
                         i = close;
@@ -264,6 +275,42 @@ pub fn frame(text: &str) -> Option<String> {
     add("");
     tokens.into_iter().for_each(&mut add);
     Some(h.finalize().to_hex()[..32].to_string())
+}
+
+/// None of these makes a function part of a graph. Each must have its usual
+/// meaning, see [`metro_fragment_frame`].
+const FRAGMENT_ANNOTATIONS: [&str; 3] = ["Composable", "OptIn", "Suppress"];
+
+/// A function with labels, composable types and templates, but without any
+/// other annotation or a declaration hidden in a template.
+fn ordinary(function: &[u8]) -> bool {
+    let labels = function.iter().enumerate().filter(|(_, &c)| c == b'@').all(|(i, _)|
+        i > 0 && is_word(function[i - 1]) || &function[i + 1..word(function, i + 1)] == b"Composable");
+    labels && (!function.windows(2).any(|w| w == b"${")
+        || !function.split(|&c| !is_word(c)).any(|w| matches!(w, b"class" | b"object" | b"interface" | b"fun")))
+}
+
+/// What Metro can take from any other common source of a mixed library: all
+/// of it except private functions and the bodies of others, ordinary or
+/// composable. Equal frames do not prove an equal ABI, because a type can be
+/// inferred. The caller has to compare that. Files that
+/// declare or create graphs, supply bindings, belong to an expect/actual pair
+/// or declare inline functions always need the whole module.
+pub fn metro_fragment_frame(text: &str) -> Option<String> {
+    if text.contains('`') || ["createGraph", "createDynamicGraph", "asContribution", "DependencyGraph", "GraphExtension",
+        "BindingContainer", "Provides", "Binds", "Multibinds"].iter().any(|word| text.contains(word)) { return None; }
+    if tokens(text)?.iter().any(|t| matches!(*t, "expect" | "actual" | "inline" | "external" | "contract")) { return None; }
+    let (_, imports, _) = metro_header(text);
+    // An annotation is known by its name alone. Exclude anything imported
+    // under that name, and require the import of the only one that needs it.
+    let mut composable = false;
+    for line in imports.lines() {
+        let Some((scope, name, local)) = metro_import(line) else { continue };
+        if scope == "androidx.compose.runtime" && name == "Composable" && local == name { composable = true; }
+        else if FRAGMENT_ANNOTATIONS.contains(&local) { return None; }
+    }
+    if text.contains("@Composable") && !composable { return None; }
+    Some(format!("frame {}", frame_of(text, true)?))
 }
 
 /// Keep the package and annotation mode fixed on both sides of a Metro
@@ -1261,6 +1308,35 @@ mod tests {
             "fun f(): Graph = dev.zacsweers.metro.createGraph<Graph>()", "@Provides fun f(): Int = 1",
             "fun f(): Int = 1\nclass A", "fun f(): String = \"$value\"",
         ] { assert_eq!(key(body), None, "{body}"); }
+    }
+
+    #[test]
+    fn metro_fragment_frames_leave_out_bodies_and_keep_what_a_graph_reads() {
+        let key = |code: &str| super::metro_fragment_frame(&format!("package a\nimport androidx.compose.runtime.Composable\nimport b.Inject\n{code}"));
+        let same = |a: &str, b: &str| { assert!(key(a).is_some(), "{a}"); assert_eq!(key(a), key(b), "{a}\n{b}"); };
+        let differs = |a: &str, b: &str| { assert!(key(a).is_some(), "{a}"); assert_ne!(key(a), key(b), "{a}\n{b}"); };
+        same("@Inject class A(val b: B) { fun f() { b.c() } }", "@Inject class A(val b: B) { fun f() { b.d() } }");
+        same("@Inject class A { fun f() { g { return@g } } }", "@Inject class A { fun f() { g { h(); return@g } } }");
+        same("@Composable fun S(c: @Composable () -> Unit) { c() }", "@Composable fun S(c: @Composable () -> Unit) { T(\"${x()}\") { c() } }");
+        same("@OptIn(X::class)\n@Composable\nprivate fun S() { a() }", "@OptIn(X::class)\n@Composable\nprivate fun S() { b() }");
+        same("class A { fun f() { b() } } // one", "class A { fun f() { b() } } // two");
+        differs("@Inject class A(val b: B) { fun f() { } }", "@Inject class A(val b: C) { fun f() { } }");
+        differs("class A { fun f() { } }", "@Inject class A { fun f() { } }");
+        same("class A { fun f() { g() } }", "class A { fun f() { h() }\n@OptIn(X::class) private suspend fun h() { } }");
+        differs("class A { fun f() { } }", "class A { fun f(a: Int) { } }");
+        differs("class A { fun f() { } }", "class A { fun f() { }\nfun g() { } }");
+        differs("class A { val x = b() }", "class A { val x = c() }");
+        differs("class A { init { b() } }", "class A { init { c() } }");
+        differs("@Inject @Composable fun S() { a() }", "@Inject @Composable fun S() { b() }");
+        differs("@Composable @Inject fun S() { a() }", "@Composable @Inject fun S() { b() }");
+        differs("fun f() { @Inject class L }", "fun f() { @Inject class M }");
+        differs("fun f() { g(\"${object : X {}}\") }", "fun f() { g(\"${object : Y {}}\") }");
+        differs("fun f(@Named(\"a\") s: String) { }", "fun f(@Named(\"b\") s: String) { }");
+        for code in ["fun f() { createGraph<G>() }", "@DependencyGraph interface G { fun f() { a() } }", "@Provides fun f(): A { return a() }",
+            "expect fun f()", "actual fun f() { }", "inline fun f() { }"] { assert_eq!(key(code), None, "{code}"); }
+        for header in ["import b.Inject as Composable", "import b.Composable", "import b.Scope as OptIn", ""] {
+            assert_eq!(super::metro_fragment_frame(&format!("package a\n{header}\n@Composable fun S() {{ }}")), None, "{header}");
+        }
     }
 
     #[test] fn frames_leave_out_ordinary_functions() {

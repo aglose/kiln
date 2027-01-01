@@ -200,16 +200,30 @@ uses Kotlin's snapshot comparison. A skip preserves the last compiled
 snapshots so that a later edit still sees any pending difference.
 
 With Metro 1.6.1 and an intermediate source set, the server can recompile a
-single existing common file containing ordinary top-level functions with
-no imports. It also recognizes an existing `@Suppress("unused")` when both
-compiles record `kotlin.Suppress`. Look for `verified Metro fragment`.
+single existing common file. Look for `verified Metro fragment`. Two kinds of
+edit qualify:
+
+- In a file of ordinary top-level functions with no imports, any change to
+  these functions. An existing `@Suppress("unused")` is recognized when both
+  compiles record `kotlin.Suppress`.
+- In other files, the body of a function, a private function, or an import
+  that nothing else in the file names. The function may have `@Composable`,
+  `@OptIn` and `@Suppress`, and its class may be injected or contributed.
+
+Everything else in the file must stay the same, for example annotations,
+constructors, property initializers and signatures. A file with `expect`,
+`actual` or `inline` declarations always needs the whole module, as does one
+that declares or creates a graph, or provides or binds a dependency.
+
 The package and graph inputs must stay fixed. A pending dependency
 change must have already passed the lookup check. The compiler
 must report just that file and its fresh lookups. A changed declaration
 must be a package member with no previous readers anywhere in the target,
-including platform plugin reads. Otherwise Tandoor discards the attempt
-and compiles the whole target. The [Metro test](tests/kmp_fragment_metro.py)
-compares classes, lookup records and signed APKs with clean builds.
+including platform plugin reads. A body can change the ABI too: an inferred
+type, the first coroutine in a class or the first UI call in a composable.
+In these cases Tandoor discards the attempt and compiles the whole target.
+The [Metro test](tests/kmp_fragment_metro.py) compares classes, lookup records
+and signed APKs with clean builds.
 
 In this configuration a debug Metro app and the eligible KMP libraries
 share the loaded Kotlin compiler with non-Metro modules. Each operation
