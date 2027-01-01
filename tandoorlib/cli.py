@@ -7,6 +7,9 @@ from .spike import spike
 
 
 def main():
+    if sys.argv[1:2] == ["benchmark"]:
+        import runpy
+        return runpy.run_path(str(HOME / "engine/benchmark.py"))["main"](sys.argv[2:])
     argv = sys.argv[1:]; rest = []
     if "--" in argv:
         i = argv.index("--"); argv, rest = argv[:i], argv[i + 1:]
@@ -30,6 +33,7 @@ def main():
     p = cmd("deps", "answer dependency questions from a snapshot; Gradle runs only after a build file changed"); p.add_argument("question", nargs="*", help="nothing: overview | users X | why A B | unused [MODULE]"); p.add_argument("--fresh", action="store_true")
     if argv[:1] == ["try"]:  # the build that stays open, for the edit loop; it has its own options
         return os.spawnv(os.P_WAIT, sys.executable, [sys.executable, str(HOME / "hold/tandoor-try.py"), *argv[1:], *(["--", *rest] if rest else [])])
+    sub.add_parser("benchmark", help="compare Tandoor engine and Gradle builds on disposable Android checkouts")
     sub.add_parser("try", help="measure a build that stays open while you edit. Example: tandoor try PROJECT :app:assembleDebug")
     a = ap.parse_args(argv)
     if getattr(a, "tasks", None):

@@ -61,6 +61,8 @@ use server::Out;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
+tandoor benchmark [-p PROJECT] [--quick] [--variant NAME] [--module MODULE] [--rounds N] [--out DIR]
+      compare a trusted Android checkout with Gradle in disposable copies (Python 3.9+).
 tandoor build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--unsigned] [--runtime-classpath] [--steps] [--json] [--once] [--offline] [--locked]
       build an application or library; without a module, builds the application or all libraries when there is no app.
       --unsigned leaves the signature out and needs no key, whatever the build file says about signing. The file ends in -unsigned.
@@ -154,6 +156,22 @@ fn main() -> ExitCode {
             if std::env::var_os(&name).is_none() { std::env::set_var(name, value); }
             std::env::remove_var(key);
         }
+    }
+    if std::env::args().nth(1).as_deref() == Some("benchmark") {
+        // Embed the evaluator so a downloaded binary needs no source checkout.
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-I", "-B", "-c", include_str!("../../../benchmark.py")])
+            .arg(std::env::current_exe().expect("path to Tandoor"))
+            .args(std::env::args_os().skip(2));
+        #[cfg(unix)]
+        let error = std::os::unix::process::CommandExt::exec(&mut cmd);
+        #[cfg(not(unix))]
+        let error = match cmd.status() {
+            Ok(s) => return ExitCode::from(s.code().unwrap_or(1) as u8),
+            Err(e) => e,
+        };
+        eprintln!("benchmark needs Python 3.9+: {error}");
+        return ExitCode::FAILURE;
     }
     cache::take_secrets();
     let a: Vec<String> = std::env::args().skip(1).collect(); let out: Out = Arc::new(|k, t| if k == 'e' { eprintln!("{t}") } else { println!("{t}") });

@@ -16,6 +16,8 @@ Import a [Gradle variant](#from-gradle) or a [Bazel or Buck2 target](#from-bazel
 
 ## Benchmarks
 
+**Try your own Android app.** Run `tandoor benchmark` in a trusted Gradle checkout, or `./tandoor benchmark -p ../my-app` from this repository. It compares committed HEAD in temporary copies and writes an offline report for each job. [Requirements, checks and options](engine/BENCHMARK.md)
+
 **Tandoor rebuilt the KotlinConf `:core` JVM library in 406 ms after an edit.** That was the lowest median among Tandoor, Bazel, Buck2 and Gradle. All four produced identical bytes for each of the 78 class files after every build.
 
 ![Median milliseconds for edit, unchanged build and undo. Tandoor 406, 10, 379. Bazel 537, 83, 481. Buck2 638, 126, 543. Gradle 777, 601, 743.](docs/assets/jvm.svg)
