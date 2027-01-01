@@ -210,7 +210,8 @@ after a restart.
 Bazel and Buck2 are asked for every module that the application needs.
 Asked only for the application, they skip the classes of the lower modules
 and build just their interfaces, while Gradle and Tandoor always make
-both. NARROW
+both. A separate check of the two low edits, six builds each on a busy
+machine, found no clear gain from the shorter request.
 
 **How to reproduce.** Install Bazelisk and Buck2, set `JAVA_HOME` to JDK 21
 and, for Gradle's build of `:core`, `ANDROID_HOME`.
