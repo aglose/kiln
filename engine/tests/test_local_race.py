@@ -50,6 +50,23 @@ class LocalRace(unittest.TestCase):
                         self.assertIn(f"value_{value}", (e.values / "local_race.xml").read_text())
                     self.assertFalse((e.root / ".git").exists())
 
+    def test_clean_difference_distinguishes_dex_from_packaging_and_later_changes(self):
+        from local_race import clean_difference, sha256
+
+        left, right = self.folder / "left.apk", self.folder / "right.apk"
+        for path in (left, right):
+            with ZipFile(path, "w") as apk:
+                apk.writestr("classes2.dex", "code")
+                apk.comment = path.name.encode()
+        expected = sha256(left)
+        self.assertNotEqual(expected, sha256(right))
+        self.assertEqual(clean_difference(left, right, expected), "packing, order or signing")
+        with ZipFile(right, "w") as apk:
+            apk.writestr("classes2.dex", "different")
+            apk.writestr("private-name", "added")
+        self.assertEqual(clean_difference(left, right, expected), "classes2.dex, other entries")
+        self.assertIn("changed after", clean_difference(right, left, expected))
+
     def test_gradle_keeps_caches_daemon_and_incremental_compilation(self):
         p = PROJECTS["duckduckgo"]
         args = command(p, "gradle", "project", False, True)

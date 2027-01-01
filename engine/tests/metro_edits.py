@@ -397,6 +397,79 @@ fun make(repo: demo.core.Repository): Any { return Service0(repo) }
     assert outputs == clean, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)]
 
 
+def factory_witness(root):
+    """A graph factory call can change bytecode without changing a single lookup."""
+    write(root / "tandoor.xdl", """project {
+  name "factory"
+  defaultVariant "debug"
+  tools { kotlin "2.5.0", androidBuildTools "36.0.0" }
+}
+""")
+    write(root / "app/tandoor.xdl", """androidApplication {
+  namespace "demo.app"
+  applicationId "demo.app"
+  java 11
+  compileSdk 36
+  minSdk 28
+  targetSdk 36
+  versionCode 1
+  versionName "1"
+  buildTypes [debug: { unsigned true }]
+  metro { version "1.6.1" }
+}
+""")
+    main = root / "app/src/main"
+    write(main / "AndroidManifest.xml", "<manifest><application/></manifest>")
+    src = main / "kotlin"
+    write(src / "Graph.kt", """package demo.app
+import dev.zacsweers.metro.DependencyGraph
+@DependencyGraph interface Graph {
+    @DependencyGraph.Factory interface Factory { fun create(): Graph }
+}
+""")
+    write(src / "Use.kt", """package demo.app
+import dev.zacsweers.metro.createGraphFactory
+class Use {
+    val graph by lazy { createGraphFactory<Graph.Factory>().create() }
+}
+""")
+    write(src / "Reader.kt", "package demo.app\nfun read(): String = message()\n")
+
+    def message(typ, body):
+        write(src / "Message.kt", f'package demo.app\nfun message(x: {typ}? = null): String = "{body}" + x\n')
+
+    def check_clean(label):
+        _, _, edited = build(root, label, "--locked", "--offline")
+        shutil.rmtree(root / ".tandoor/debug")
+        _, _, clean = build(root, "clean " + label, "--locked", "--offline", "--once")
+        assert edited == clean, [p for p in edited.keys() | clean.keys() if edited.get(p) != clean.get(p)]
+
+    message("Int", "old")
+    _, _, original = build(root, "factory baseline")
+    message("Int", "new")
+    _, _, body = build(root, "factory body", "--locked", "--offline")
+    apk, = (p for p in original if p.endswith(".apk"))
+    assert body[apk] != original[apk]
+    message("Int", "old")
+    assert original == build(root, "factory undo", "--locked", "--offline")[2]
+    message("Long", "old")
+    check_clean("factory witness")
+
+    # Also cover the graph caller as a direct edit and as a reader
+    # added by Kotlin during a later round of signature invalidation.
+    caller = src / "Use.kt"
+    text = caller.read_text() + 'fun label() = "old" + message()\n'
+    write(caller, text)
+    build(root, "factory reader", "--locked", "--offline")
+    write(caller, text.replace('"old"', '"new"'))
+    check_clean("factory direct")
+    # Re-seed the server after the one-shot control.
+    shutil.rmtree(root / ".tandoor/debug")
+    build(root, "factory reader baseline", "--locked", "--offline")
+    message("Float", "old")
+    check_clean("factory reader signature")
+
+
 @contextmanager
 def workspace():
     with tempfile.TemporaryDirectory() as tmp:
@@ -423,3 +496,5 @@ if __name__ == "__main__":
             contributions(root)
         with workspace() as root:
             delegate_witness(root)
+        with workspace() as root:
+            factory_witness(root)
