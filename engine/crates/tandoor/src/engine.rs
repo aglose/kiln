@@ -416,15 +416,28 @@ impl Engine {
     pub(crate) fn java_part(&self) -> Res<PathBuf> {
         let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t) && !t.starts_with(crate::lock::COMPILER_PLUGIN)).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
-        self.shared("worker", &key, |d| {
+        // Keep using an already compiled local worker. Put workers from the
+        // action cache in a separate folder that release and cache-off jobs
+        // never consult, even if they run later in this same store.
+        let action = if self.shared_path("worker", &key).is_dir() { None } else { self.worker_action(&tools) };
+        self.shared("worker", action.as_ref().map_or(&key, |a| &a.key), |d| {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
             // Kotlin 2.4 has builders where there were operations to change.
             let mut builders = false; for f in self.tool("kotlin")? { builders |= android(tandoor_android::zip::Archive::open(&f))?.find("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class").is_some(); }
             for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" | "KspReads" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "PaparazziVisitor" => has("app.cash.paparazzi:paparazzi-gradle-plugin:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), "DataBinding" => has("androidx.databinding:databinding-compiler-common:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            if let Some(a) = &action {
+                if self.recall_worker(a, d, &files)? { return remove(&from); }
+            }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Tandoor that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
-            remove(&from)
+            remove(&from)?;
+            if let Some(a) = &action {
+                if self.worker_action(&tools).is_some_and(|after| after.key == a.key) {
+                    self.keep("Java worker", Some(a), d, &["tandoor"], None, cp.iter().map(Path::new), []);
+                }
+            }
+            Ok(())
         })
     }
     pub fn heap(&self) -> &str {

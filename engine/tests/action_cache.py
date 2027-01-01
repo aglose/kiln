@@ -437,6 +437,53 @@ fun total() = createGraph<AppGraph>().tasks.sumOf { it.run() }
         assert got == expected, (name, report["steps"])
 
 
+def check_worker(work, base, source):
+    """A first compiler request can reuse the Java bridge from actions alone."""
+    jdk = Path(os.environ["JAVA_HOME"]) if os.environ.get("JAVA_HOME") else Path(shutil.which("javac")).resolve().parents[1]
+    home = work / "worker-jdk"
+    (home / "bin").mkdir(parents=True)
+    for folder in (jdk, jdk / "bin"):
+        for part in folder.iterdir():
+            if part not in (jdk / "bin", jdk / "bin/javac"):
+                (home / part.relative_to(jdk)).symlink_to(part)
+    calls = work / "worker-calls"
+    launcher = home / "bin/javac"
+    launcher.write_text('#!/bin/sh\necho called >> "$BRIDGE_LOG"\nexec "$BRIDGE_JAVAC" "$@"\n')
+    launcher.chmod(0o755)
+    env = dict(JAVA_HOME=str(home), BRIDGE_LOG=str(calls), BRIDGE_JAVAC=str(jdk / "bin/javac"),
+               JAVA_TOOL_OPTIONS="", _JAVA_OPTIONS="", JDK_JAVAC_OPTIONS="", JDK_JAVA_OPTIONS="")
+    seed = Machine(work / "worker-seed", base, **env)
+    seed.build(seed.copy(source, "base"))
+    assert calls.read_text().splitlines() == ["called"]
+    entry, = [p for p in seed.entries() if p.read_bytes().splitlines()[1].startswith(b"worker ")]
+    blob = entry.read_bytes().splitlines()[1].split()[1].decode()
+
+    def trial(name, compile_worker, **settings):
+        job = Machine(work / f"worker-{name}", base, **env)
+        shutil.copytree(seed.store / "actions", job.store / "actions")
+        if name == "damage":
+            bad, = [p for p in job.blobs() if p.name == blob]
+            bad.write_bytes(b"short")
+        root = job.copy(source, "edit")
+        core = root / "core/src/main/kotlin/Core.kt"
+        core.write_text(core.read_text() + "\nprivate fun workerEdit() = 1\n")
+        calls.unlink(missing_ok=True)
+        report, apk = job.build(root, **settings)
+        assert calls.exists() == compile_worker, name
+        assert any(s["step"] == ":core kotlin" and s["why"] != RESTORED for s in report["steps"])
+        assert ("damaged action cache entry of Java worker" in warnings(report)) == (name == "damage")
+        diagnostics = sorted(w["message"].replace(str(root), "ROOT") for w in report["warnings"]
+                             if "damaged action cache entry of Java worker" not in w["message"])
+        return apk, outputs(root), diagnostics
+
+    clean = trial("clean", True, TANDOOR_CACHE="off")
+    assert trial("hit", False) == clean
+    assert trial("damage", True) == clean
+    assert trial("options", True, JDK_JAVAC_OPTIONS="-nowarn") == clean
+    launcher.write_text(launcher.read_text() + "# changed compiler\n")
+    assert trial("changed", True) == clean
+
+
 def check_damage(work, base, source):
     m = Machine(work / "damage", base)
     first = m.copy(source, "first")
@@ -765,7 +812,7 @@ def check_release(work, base, _):
     only_actions()
     first, report, apk = fresh("first")
     assert not restored(report), report["steps"]
-    assert not HINTS.keys() & m.run(work, "cache", "status")["kinds"].keys()
+    assert not (HINTS.keys() | {"worker"}) & m.run(work, "cache", "status")["kinds"].keys()
     # The number of threads is no part of a key, because it must not change a result.
     plain, _, expected = fresh("plain", TANDOOR_CACHE="off", TANDOOR_THREADS="1")
     assert apk == expected
@@ -830,7 +877,7 @@ if __name__ == "__main__":
     os.environ["CI"] = "1"
     # Several builds run side by side.
     os.environ.update(TANDOOR_THREADS="4", TANDOOR_HEAP="1g")
-    checks = [check_remote, check_edits, check_callers, check_compose_callers, check_metro_callers, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds, check_release]
+    checks = [check_remote, check_edits, check_callers, check_compose_callers, check_metro_callers, check_workspaces, check_snapshots, check_worker, check_eviction, check_damage, check_secrets, check_seeds, check_release]
     # Names on the command line choose some of them.
     checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
     with tempfile.TemporaryDirectory() as folder:

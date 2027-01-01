@@ -167,6 +167,23 @@ struct Verified {
     notes: Vec<String>,
 }
 impl Verified {
+    // The bridge runs inside our compiler process. Accept only the selected
+    // top-level classes and their nested classes, compiled with --release 17.
+    fn worker_classes(&self, sources: &[PathBuf]) -> bool {
+        let mut expected = BTreeSet::new();
+        for source in sources {
+            let Some(name) = source.file_stem().and_then(|s| s.to_str()) else { return false };
+            expected.insert(match name { "Calls23" | "Calls24" => "Calls", _ => name });
+        }
+        self.notes.is_empty() && self.dirs == ["tandoor"] && expected.contains("Worker")
+            && expected.iter().all(|name| self.file(&format!("tandoor/{name}.class")).is_some())
+            && self.files.iter().all(|(name, range)| {
+                let Some(class) = name.strip_prefix("tandoor/").and_then(|s| s.strip_suffix(".class")) else { return false };
+                class.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+                    && expected.contains(class.split('$').next().unwrap())
+                    && self.blob[range.clone()].starts_with(b"\xca\xfe\xba\xbe\0\0\0\x3d")
+            })
+    }
     fn file(&self, name: &str) -> Option<&[u8]> {
         let (_, range) = self.files.iter().find(|(p, _)| p == name)?;
         Some(&self.blob[range.clone()])
@@ -801,6 +818,45 @@ impl Engine {
         k.add("java", [jdk.as_deref()?, &std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default()]);
         Some(k)
     }
+    /// A trusted CI seed may contain the javac output of our embedded sources.
+    /// Never fetch or publish executable worker classes through the HTTP cache.
+    pub(crate) fn worker_action(&self, tools: &[&str]) -> Option<Action> {
+        if self.v.build_type != "debug" || crate::server::STAYS.load(Ordering::Relaxed)
+            || !self.p.module(&self.app).is_some_and(|app| self.debuggable(app) && self.minified(app) == Ok(false))
+            || self.actions.settings().remote.is_some()
+            || ["JDK_JAVAC_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"]
+                .iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) { return None; }
+        let mut k = self.jvm_action("worker")?;
+        for name in ["bin/javac", "lib/ct.sym"] {
+            k.add(name, [self.hashes.of(&self.java.join(name)).ok()?.to_hex().as_str()]);
+        }
+        for name in ["LANG", "LC_ALL", "LC_CTYPE"] {
+            if let Some(value) = std::env::var_os(name) { k.add(name, [value.to_str()?]); }
+        }
+        // Tool roles and coordinates select which embedded sources get compiled.
+        // Preserve the order and actual bytes of the complete javac classpath.
+        for tool in tools {
+            k.add("tool", [*tool]);
+            k.add("parts", self.lock.parts(tool));
+            for jar in self.tool(tool).ok()? {
+                if jar.to_str()?.contains(':') { return None; }
+                k.add("input", [jar.file_name()?.to_str()?, self.hashes.of(&jar).ok()?.to_hex().as_str()]);
+            }
+        }
+        Some(k.done())
+    }
+
+    pub(crate) fn recall_worker(&self, action: &Action, at: &Path, sources: &[PathBuf]) -> Res<bool> {
+        match self.actions.cas.get(&action.key) {
+            Found::Hit(out) if out.worker_classes(sources) =>
+                Ok(self.restore("Java worker", action, out, at, &["tandoor"])?.is_some()),
+            Found::Miss => Ok(false),
+            _ => {
+                self.note("ignored a damaged action cache entry of Java worker".into());
+                Ok(false)
+            }
+        }
+    }
     /// Files in the order in which the compiler gets them, with the hash of each. `None`: one lies outside the project.
     pub fn add_files<'a>(&self, k: &mut Key, name: &str, l: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<()> {
         let mut all = vec![];
@@ -1261,6 +1317,30 @@ mod tests {
     fn used(c: &Cas, n: u8, seconds: u64) {
         let f = fs::File::options().write(true).open(c.manifest(&action(n).key)).unwrap();
         f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+    }
+
+    #[test]
+    fn only_selected_java_worker_classes_can_be_restored() {
+        let sources = [PathBuf::from("source/Worker.java"), PathBuf::from("source/Calls24.java")];
+        let class = b"\xca\xfe\xba\xbe\0\0\0\x3d";
+        let mut output = Output { dirs: vec!["tandoor".into()], ..Default::default() };
+        let valid = |out: &Output| {
+            let (raw, blob) = encode(&action(1), out).unwrap();
+            let (h, m) = decode(&raw, &action(1).key).unwrap();
+            verify(&h, m, blob).unwrap().worker_classes(&sources)
+        };
+        output.files.push(("tandoor/Worker.class".into(), class.to_vec()));
+        assert!(!valid(&output));
+        output.files.push(("tandoor/Calls.class".into(), class.to_vec()));
+        output.files.push(("tandoor/Worker$Msg.class".into(), class.to_vec()));
+        assert!(valid(&output));
+        for name in ["tandoor/Other.class", "other/Worker.class", "tandoor/Worker$X/A.class", "tandoor/Worker.java"] {
+            let mut wrong = output.clone();
+            wrong.files[2].0 = name.into();
+            assert!(!valid(&wrong));
+        }
+        output.files[2].1.pop();
+        assert!(!valid(&output));
     }
 
     #[test]

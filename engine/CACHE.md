@@ -26,6 +26,7 @@ No absolute path is part of a key or of a stored result, except for [lint](#lint
 | Kotlin | Classes, names the compiler looked up, the classpath snapshot, the class index, `abi.jar` where modules above compile against it, Compose reports and metrics, and [declared outputs of compiler plugins](COMPILER_PLUGINS.md#declare-what-a-plugin-writes) | Incremental compilation, active compiler plugins that do not declare their outputs or whose options or results name a place Tandoor cannot check, extra arguments that could read or write a file |
 | `R.jar` snapshot | Kotlin's snapshot of a generated `R.jar` and its class index | Never |
 | Java | Classes, the classpath snapshot, and the class index | Annotation processors, data binding |
+| Java worker | Tandoor's own bridge classes for a one-shot, unminified, debuggable debug build | Other variants, persistent server, active HTTP cache or inherited Java compiler options |
 | Dex / R dex | The dex files of a module (per class and joined) and `dex-R` | Incremental dexing |
 | Converted libraries | The dex files of each external library, the classes D8 needs once per app, and L8's dex files for a debuggable app | A library file of the project that changes during the build |
 | Shrink | Everything R8 leaves: dex files, `mapping.txt` and its other reports, small resources, Java resources, dynamic features | Keep rules that name another file, such as `-include`, `-applymapping` or `-printusage` |
@@ -197,6 +198,7 @@ The action cache shares single steps, and a build that finds all of them still p
 ## Security
 
 - **Only let trusted machines write.** The checksums find damage. They do not prove who made a result: whoever can write to the store or the server can put code into an app. Give pull requests from others read access at most.
+- **The local action cache can contain executable worker classes.** A fresh debug job can use the worker compiled by a trusted seed job. Tandoor checks the engine, JDK, javac, release symbols, tool selection and ordered classpath bytes, then verifies the class files before restoring them. The HTTP cache never supplies or receives this entry. Release and cache-off builds use a separate worker directory.
 - **A result can contain private code.** Class files, resources and compiler warnings are stored and uploaded in plain form. Protect the server like the source code. Signing keys, APKs and finished packages are never stored.
 - **Credentials** are read from the environment only. Tandoor removes them from it before it starts anything, so compilers, tools and build files do not get them. Only Tandoor's own server process does. Messages contain neither credentials nor the address, and never quote the remote server's answer.
 - **Redirects are never followed**, with or without a login. Loopback addresses are used without a proxy.
