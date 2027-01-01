@@ -155,8 +155,11 @@ class Arm:
         self.project = self.edits.project
         self.setting = "project"
         self.common_ic = False
-        self.env = dict(os.environ, TANDOOR_CACHE="on", TANDOOR_STORE=str(temp / (tool + "-store")),
-                        XDG_RUNTIME_DIR=str(temp / tool), TANDOOR_STRICT_IMPORT="1")
+        slot = {"main": "main", "candidate": "test", "gradle": "gradle"}[tool]
+        if os.getenv("REVERSE") == "true":
+            slot = {"main": "test", "test": "main", "gradle": "gradle"}[slot]
+        self.env = dict(os.environ, TANDOOR_CACHE="on", TANDOOR_STORE=str(temp / (slot + "-store")),
+                        XDG_RUNTIME_DIR=str(temp / slot), TANDOOR_STRICT_IMPORT="1")
         self.env.pop("CI", None)
         if tool != "gradle":
             # A private runtime path makes it possible to verify continuity of
@@ -165,9 +168,11 @@ class Arm:
             self.runtime.mkdir(mode=0o700)
             self.socket = None
             self.env["PATH"] = str(temp / "bin" / tool) + os.pathsep + self.env["PATH"]
-            self.env["TANDOOR_OUT"] = str(temp / (tool + "-out"))
+            self.env["TANDOOR_OUT"] = str(temp / (slot + "-out"))
         self.lock = None if tool == "gradle" else (self.root / "tandoor.lock").read_bytes()
         self.hashes = {}
+        self.warnings = {}
+        self.app_warnings = {}
 
     def stop(self):
         args = ["./gradlew", "--stop"] if self.tool == "gradle" else ["tandoor", "stop"]
@@ -185,7 +190,17 @@ class Arm:
             args.append("--once")
             env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision}"))
         print(self.tool, revision, case, flush=True)
+        def snapshots():
+            folder = Path(env["TANDOOR_OUT"]) / p.variant / "snapshots"
+            return {f.name: (st.st_ino, st.st_mtime_ns) for f in folder.glob("*.snap") if (st := f.stat())}
+        returning = self.tool != "gradle" and case in ("undo", "seed-b", "seed-a", "branch")
+        if returning:
+            before = snapshots()
         stdout, row = run(self.root, env, args)
+        if returning:
+            after = snapshots()
+            row["rewritten_snapshots"] = sum(before.get(k) != v for k, v in after.items())
+            assert before and after
         if self.tool == "gradle":
             if offline and revision and case != "prime" and not any(
                     msg in stdout for msg in (b"Reusing configuration cache", b"Configuration cache entry reused")):
@@ -224,6 +239,18 @@ class Arm:
                 row["steps"] = profile(data["steps"])
                 if self.edits.app == "duckduckgo":
                     row["app"] = app_profile(data["steps"])
+                def normalize(w):
+                    line = json.dumps(w, sort_keys=True)
+                    for old, new in [(str(self.root), "$ROOT"), (env["TANDOOR_OUT"], "$OUT"),
+                                     (env["TANDOOR_STORE"], "$STORE"), (env["XDG_RUNTIME_DIR"], "$RUNTIME")]:
+                        line = line.replace(old, new)
+                    return line
+                self.warnings[case] = sorted(map(normalize, data["warnings"]))
+                self.app_warnings[case] = sorted(normalize(w) for w in data["warnings"]
+                    if (w["file"] or "").removeprefix(str(self.root) + "/").startswith("app/src/")
+                    and w["file"].endswith(".kt"))
+                row["warnings"] = len(self.warnings[case])
+                row["app_warnings"] = len(self.app_warnings[case])
                 digest = sha256(apk)
                 if same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
@@ -248,14 +275,12 @@ class Arm:
     def warm(self):
         try:
             self.build("prime", 0, offline=False)
-            self.build("test", 0, offline=False)
             # The online and offline invocations can have different configuration keys.
             self.build("prime", 0)
-            self.build("test", 0)
         finally:
             self.stop()
 
-    def session(self, revision, app_only=False, structural=False):
+    def session(self, revision, app_only=False, structural=False, returns=False):
         e = self.edits
         self.hashes.clear()
         rows = {}
@@ -264,7 +289,12 @@ class Arm:
             hot = 50 + revision
             e.change("app-body", hot)
             self.build("warm", revision, marker=f"local_app_{hot}_body")
-            rows["unchanged"] = self.build("unchanged", revision, same="warm")
+            if returns:
+                unchanged = [self.build("unchanged", revision, same="warm") for _ in range(5)]
+                rows["unchanged"] = dict(sorted(unchanged, key=lambda r: r["seconds"])[2],
+                                         all_seconds=[r["seconds"] for r in unchanged])
+            else:
+                rows["unchanged"] = self.build("unchanged", revision, same="warm")
             if structural:
                 measured = {}
                 for case in local_structure.CASES:
@@ -275,17 +305,19 @@ class Arm:
             rows["app-body"] = self.build("app-body", revision, marker=f"local_app_{revision}_body")
             e.change("app-body", hot)
             rows["undo"] = self.build("undo", revision, same="warm", marker=f"local_app_{hot}_body")
-            if app_only:
+            if app_only and not returns:
                 e.change("app-signature", revision)
                 rows["app-signature"] = self.build("app-signature", revision, marker=f"local_app_{hot}_body")
                 return {case: rows[case] for case in APP_CASES}
             with TemporaryDirectory(dir=self.temp) as tmp:
                 switch = e.branches(Path(tmp) / "branches", revision)
-                self.build("seed-b", revision, marker=f"local_app_{revision}_body")
+                redo = self.build("seed-b", revision, marker=f"local_app_{revision}_body")
+                if returns: rows["redo"] = redo
                 switch("a")
                 self.build("seed-a", revision, same="warm", marker=f"local_app_{hot}_body")
                 switch("b")
                 rows["branch"] = self.build("branch", revision, same="seed-b", marker=f"local_app_{revision}_body")
+            if returns: return rows
             for case in CASES[CASES.index("middle-body"):]:
                 e.change(case, revision)
                 marker = None
@@ -360,7 +392,7 @@ def prepare_projects(app, temp, structural=False):
                 file.write_text(text.replace(old, "runtimeClasspath [:libs.compose.ui.tooling]"))
         else:
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
-    other = temp / "other"
+    other = temp / "replica"
     shutil.copytree(tree, other, symlinks=True)
     extra = {}
     if structural and app in ("kotlinconf", "homesafe"):
@@ -373,7 +405,8 @@ def prepare_projects(app, temp, structural=False):
             arm.common_ic = name == "gradle-ic"
             arm.env["GRADLE_USER_HOME"] = str(temp / (name + "-home"))
             extra[name] = arm
-    fixtures = [Edits(path, app) for path in (gradle, tree, other)]
+    roots = (other, tree) if os.getenv("REVERSE") == "true" else (tree, other)
+    fixtures = [Edits(path, app) for path in (gradle, *roots)]
     if structural:
         for edits in fixtures:
             edits.structure = local_structure.StructuralEdits(edits)
@@ -443,40 +476,46 @@ def race():
     if app_only and structural:
         raise ValueError("choose one focused suite")
     arms = prepare_projects(app, temp, structural)
-    for name in TOOLS:
-        arms[name].warm()
-    trials = tune(arms["gradle"])
-    if arms["gradle"].setting == "project":
-        arms.pop("gradle-project", None)
-    for name in ("gradle-project", "gradle-ic"):
-        if name in arms:
-            # Share only downloaded dependencies. Compiled task outputs
-            # and configuration cache entries stay private to each daemon.
-            for subdir in ("wrapper/dists", "caches/modules-2"):
-                src = Path(arms["gradle"].env["GRADLE_USER_HOME"]) / subdir
-                if src.is_dir():
-                    shutil.copytree(src, Path(arms[name].env["GRADLE_USER_HOME"]) / subdir)
-            arms[name].warm()
+    assert app == "duckduckgo" and not structural
+    if app_only:
+        del arms["gradle"]
+    for arm in arms.values():
+        arm.warm()
+    trials = None if app_only else tune(arms["gradle"])
     tools = columns([arms])
     samples = []
     reverse = os.getenv("REVERSE") == "true"
-    final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
-    for r in range(1, 6):
-        session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse, tools)}
+    final = "branch"
+    failures = []
+    for r in range(1, 3 if app_only else 6):
+        session = {tool: arms[tool].session(r, app_only, structural, returns=True) for tool in order(r - 1, runner + reverse, tools)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
                 raise ValueError("candidate differs from main at " + case)
+            a, b = main.warnings[case], candidate.warnings[case]
+            if a != b:
+                print("Warning differences", r, case, len(set(a)-set(b)), len(set(b)-set(a)), flush=True)
+                print("Only main", sorted(set(a)-set(b))[:1], "only candidate", sorted(set(b)-set(a))[:1])
+                failures.append((r, case, "warnings"))
         main.build("clean", r, clean=True, same=final)
+        for case in ("undo", "seed-b", "seed-a", "branch"):
+            a, b = main.app_warnings["clean"], candidate.app_warnings[case]
+            if not a or a != b:
+                print("Clean app Kotlin differences", r, case, len(set(a)-set(b)), len(set(b)-set(a)))
+                print("Only clean", sorted(set(a)-set(b))[:1], "only candidate", sorted(set(b)-set(a))[:1])
+                failures.append((r, case, "clean app warnings"))
+        print("Signed clean APK matches", r, "failures so far", failures, flush=True)
         shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
         result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
                       main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
-                      tuning=trials, setting=arms["gradle"].setting, samples=samples)
+                      tuning=trials, setting=None if app_only else arms["gradle"].setting, samples=samples, failures=failures)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         with redirect_stdout(summary):
-            report(samples, app)
+            print(samples) if app_only else report(samples, app)
+    assert not failures, failures
 
 
 if __name__ == "__main__":

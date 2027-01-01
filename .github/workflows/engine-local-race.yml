@@ -1,5 +1,5 @@
 name: Local edit race
-run-name: Local edit race, ${{ inputs.app }} against ${{ inputs.candidate }}
+run-name: DDG Kotlin snapshot return screen against ${{ inputs.candidate }}
 on:
   workflow_dispatch:
     inputs:
@@ -99,7 +99,7 @@ jobs:
             duckduckgo) sdk=('cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358') ;;
           esac
           python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${sdk[@]}"
-      - name: Alternate five editing sessions and check clean APKs
+      - name: Alternate return sessions and check clean APKs and warnings
         run: |
           command=(python3 -Bu harness/engine/tests/local_race.py)
           if [[ "$SMALL" == true ]]; then
@@ -114,4 +114,5 @@ jobs:
             "${command[@]}"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
         with: { name: "local-${{ matrix.app }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
