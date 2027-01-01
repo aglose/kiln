@@ -206,7 +206,7 @@ class Arm:
                 if self.socket is not None and self.socket != identity:
                     raise ValueError("lost Tandoor server")
                 self.socket = identity
-            data = json.loads(stdout)
+            data = self.result = json.loads(stdout)
             if not data["ok"] or (self.root / "tandoor.lock").read_bytes() != self.lock:
                 raise ValueError("unsuccessful build or lock changed")
             if test:
