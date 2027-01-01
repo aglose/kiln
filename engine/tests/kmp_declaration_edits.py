@@ -250,6 +250,22 @@ def whole(lib):
     lib.clean()
 
 
+def root(lib):
+    """Inline functions of files without a package."""
+    lib.edit(None, Root='''import sample.Kind
+
+inline fun rootWhen(kind: Kind): Int = when (kind) { Kind.Big -> 1; Kind.Small -> 2 }
+inline fun rootBlock(block: () -> Int): Int = block() + 1
+inline val rootValue: Int get() = 4
+object RootObject { inline fun inObject(block: () -> Int): Int = block() }
+fun rootPlain(): Int = 1
+''')
+    for name, call in (("rootWhen", "rootWhen(kind)"), ("rootBlock", "rootBlock { 2 }"), ("rootValue", "rootValue"), ("RootObject", "RootObject.inObject { 1 }")):
+        lib.edit(None, Calls2=f"package sample\n\nimport {name}\n\nfun calls2(kind: Kind): Int = {call}\n")
+    lib.edit("Calls2", Calls2="package sample\n\nimport rootPlain\n\nfun calls2(kind: Kind): Int = rootPlain()\n")
+    lib.clean()
+
+
 def signs(lib):
     """A name ends where Kotlin ends it, which is before most signs that are not ASCII."""
     for sign in "°€…²»½":
@@ -292,6 +308,22 @@ fun named(): Named = mapOf()
                  "fun infers(held: Held) = held.held", "fun infers(): Any = kotlin.reflect.typeOf<Named>()"):
         lib.edit(None, Inferred=f"package sample\n\n{text}\n")
     lib.edit(None, "Alias.kt", "Inferred.kt")
+    declared = '''package sample
+
+import kotlin.reflect.KClass
+
+@Target(AnnotationTarget.TYPE) annotation class Of(val type: KClass<*>)
+@Target(AnnotationTarget.TYPE) annotation class All(val types: Array<KClass<*>>, val count: Int = 1)
+'''
+    lib.edit(None, Annotated=declared)
+    lib.edit("Inferred", Inferred="package sample\n\nfun infers(): Int = 1\n")
+    for type in ("@Of(String::class) String", "List<@Of(Int::class) String>", "@All([String::class, Int::class], 2) String", "Map<Int, @Of(Kind::class) String>",
+                 "(@Of(Item::class) String) -> Unit"):
+        for kind in ("fun annotated()", "val annotated"):
+            lib.edit(None, Annotated=declared + f"{kind}: {type} = TODO()\n")
+            lib.edit(None, Inferred=f"package sample\n\n{kind.replace('annotated', 'infers')} = annotated{kind[13:]}\n")
+            lib.edit(None, Inferred="package sample\n\nfun infers(): Int = 1\n")
+    lib.edit(None, "Annotated.kt", "Inferred.kt")
     lib.edit("Title", Title=title("a: Int = 1", "\"\" + zone + 9"))
     lib.clean()
 
@@ -363,7 +395,7 @@ if __name__ == "__main__":
     os.environ["TANDOOR_CACHE"] = "off"
     for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
-    for check in (plain, rich, whole, signs, types, errors, damaged, cached):
+    for check in (plain, rich, whole, root, signs, types, errors, damaged, cached):
         if sys.argv[1:] and check.__name__ not in sys.argv[1:]:
             continue
         with TemporaryDirectory(prefix="tandoor-kmp-declarations-") as tmp:

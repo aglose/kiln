@@ -121,8 +121,9 @@ pub fn frames(r: &Rec, old: Option<&Rec>) -> BTreeMap<String, String> {
 }
 
 /// Whether Kotlin writes the same about the declarations of this source when it reads them from a class file. It does not
-/// for a type with the names of its parameters, such as `(a: Int) -> Unit`, when another type is inferred from it. And a
-/// class file has the expansion of a type alias, but not the other aliases in it, which the whole compiler looks up.
+/// for a type with the names of its parameters, such as `(a: Int) -> Unit`, when another type is inferred from it, nor for
+/// one with a class as the argument of an annotation, such as `@A(B::class) Int`. And a class file has the expansion of a
+/// type alias, but not the other aliases in it, which the whole compiler looks up.
 fn same_as_class(text: &str) -> bool {
     let Some(all) = tokens(text) else { return false };
     let mut open = vec![];
@@ -131,6 +132,7 @@ fn same_as_class(text: &str) -> bool {
     for (i, &t) in all.iter().enumerate() {
         match t {
             "typealias" => return false,
+            "@" if names_class_for_type(&all[i..]) => return false,
             "(" | "{" | "[" => open.push(false),
             ")" | "}" | "]" => named = open.pop().unwrap_or(true),
             ":" if i > 0 && (identifier(all[i - 1]) || all[i - 1].starts_with('`')) => if let Some(last) = open.last_mut() { *last = true; },
@@ -139,6 +141,35 @@ fn same_as_class(text: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether annotations have a class among their arguments and may belong to a type. They do not before a keyword of a
+/// declaration, or before a name with a type.
+fn names_class_for_type(t: &[&str]) -> bool {
+    let (mut i, mut class) = (0, false);
+    while t.get(i) == Some(&"@") {
+        i += 1;
+        while t.get(i).is_some_and(|w| identifier(w) || w.starts_with('`')) && matches!(t.get(i + 1), Some(&"." | &":")) { i += 2; }
+        // The brackets of several annotations come instead of a name.
+        if t.get(i) != Some(&"[") { i += 1; }
+        if t.get(i) == Some(&"<") { return true; }
+        if !matches!(t.get(i), Some(&"(" | &"[")) { continue; }
+        let mut depth = 0;
+        loop {
+            match t.get(i) {
+                Some(&"(" | &"[" | &"{") => depth += 1,
+                Some(&")" | &"]" | &"}") => depth -= 1,
+                Some(&":") => class |= t.get(i + 1) == Some(&":"),
+                None => return true,
+                _ => (),
+            }
+            i += 1;
+            if depth == 0 { break; }
+        }
+    }
+    class && t.get(i + 1) != Some(&":") && !matches!(t.get(i), Some(&"package" | &"import" | &"class" | &"interface" | &"object" | &"fun" | &"val" | &"var"
+        | &"constructor" | &"public" | &"private" | &"protected" | &"internal" | &"open" | &"abstract" | &"final" | &"sealed" | &"data" | &"enum" | &"annotation"
+        | &"value" | &"inner" | &"companion" | &"override" | &"lateinit" | &"const" | &"inline" | &"operator" | &"infix" | &"tailrec" | &"vararg"))
 }
 
 fn names(frame: &str) -> impl Iterator<Item = (&str, &str)> { frame.lines().skip(1).filter_map(|l| l.split_once(' ')) }
@@ -230,10 +261,11 @@ fn parts(dir: &Path, facade: &str) -> Option<Vec<PathBuf>> {
 
 /// Whether a class in a facade, named here by what follows the `$`, comes from the code of a function or property in it.
 /// Kotlin also makes classes out of declarations of other files: `annotationImpl$` and `sam$` with the type they
-/// implement. Such a copy can have positions or values that only the source has, like the defaults of an annotation.
+/// implement, and `$wm$` for an enum in an inline function. Such a copy can have positions or values that only the source
+/// has, like the defaults of an annotation, or stand for a class that exists.
 fn own_class(frame: &str, inner: &str) -> bool {
     let first = inner.split('$').next().unwrap();
-    inner == "WhenMappings" || !matches!(first, "annotationImpl" | "sam") && names(frame).any(|(n, _)| n.trim_start_matches('?') == first)
+    inner == "WhenMappings" || !matches!(first, "annotationImpl" | "sam") && !inner.contains("$wm$") && names(frame).any(|(n, _)| n.trim_start_matches('?') == first)
 }
 
 /// Code of these may differ when what it uses comes from a class file and not from a source: an inline function of this
@@ -247,7 +279,7 @@ fn same_from_classes(bytes: &[u8], classes: &Path) -> bool {
         let map = &rest[..find(rest, b"*E").unwrap_or(rest.len())];
         for line in map.split(|&c| c == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { return false };
-            if line.contains('/') && classes.join(format!("{line}.class")).exists() { return false; }
+            if classes.join(format!("{line}.class")).exists() { return false; }
         }
     }
     true
@@ -466,20 +498,36 @@ mod tests {
     #[test]
     fn some_sources_differ_from_their_classes() {
         for code in ["typealias A = Int", "fun f(): (a: Int) -> Unit = {}", "class A { val x: List<(Int, b: (Int) -> Int) -> Unit>? = null }",
-            "val x: suspend T.(a: Int, Int)\n -> Unit = {}", "fun f(g: (`a b`: Int) /* c */ -> Unit) {}", "fun f(g: (@A(1) a: Int) -> Unit) {}"] {
+            "val x: suspend T.(a: Int, Int)\n -> Unit = {}", "fun f(g: (`a b`: Int) /* c */ -> Unit) {}", "fun f(g: (@A(1) a: Int) -> Unit) {}",
+            "fun f(): @A(B::class) String = x", "val x: List<@a.A(1, b = [C::class]) String>? = null", "fun f(): @N @A(@D(B::class)) @N String = x",
+            "fun f(a: (@A(B::class) Int) -> Int) {}", "fun f(a: Map<Int, @A(B::class) Int>) {}", "val x: @`a b`(B::class) suspend () -> Unit = {}",
+            "fun f(): @[N A(B::class)] Int = 1", "fun f(): @A<B>(1) Int = 1"] {
             assert!(!same_as_class(code), "{code}");
         }
         for code in ["fun f(a: Int): (Int) -> Unit = {}", "class A(val a: Int) { val x: (Map<Int, Int>, () -> Int) -> Unit = { _, _ -> } }",
-            "fun f(a: Any) = when (a) { is Int -> 1; (1) -> 2; else -> g(a) { b: Int -> b } }"] {
+            "fun f(a: Any) = when (a) { is Int -> 1; (1) -> 2; else -> g(a) { b: Int -> b } }",
+            "@file:OptIn(A::class)\npackage a", "@S(with = B::class) @N data class A(@S(B::class) val a: Int, @S(B::class) b: Int)", "@N @Throws(E::class)\nfun f() {}",
+            "fun f(): @A(1, \"b\") List<@N Int> = l@{ return@l g(A::class) }", "@[N S(B::class)] class A"] {
             assert!(same_as_class(code), "{code}");
         }
     }
 
     #[test]
+    fn inline_functions_of_this_module_are_found_in_every_package() {
+        let classes = std::env::temp_dir().join(unique());
+        for name in ["RoKt", "a/InKt"] { put(&classes.join(format!("{name}.class")), b"").unwrap(); }
+        let same = |from: &str| same_from_classes(format!("..SMAP\nE.kt\nKotlin\n*S Kotlin\n*F\n+ 1 E.kt\na/EKt\n+ 2 I.kt\n{from}\n*L\n1#1,5:1\n*E\n").as_bytes(), &classes);
+        assert!(same("kotlin/collections/CollectionsKt"));
+        assert!(!same("a/InKt"));
+        assert!(!same("RoKt"));
+        remove(&classes).unwrap();
+    }
+
+    #[test]
     fn classes_from_other_declarations_are_not_its_own() {
         let frame = frame("package a\nfun f(): Int = 1\nval x = 1\nfun sam() {}").unwrap();
-        for inner in ["f$1", "f$1$2", "x$1", "WhenMappings"] { assert!(own_class(&frame, inner), "{inner}"); }
-        for inner in ["annotationImpl$a_A$0", "sam$a_I$0", "EntriesMappings", "g$1", "", "WhenMappings$1"] { assert!(!own_class(&frame, inner), "{inner}"); }
+        for inner in ["f$1", "f$1$2", "x$1", "f$$inlined$sortedBy$1", "WhenMappings"] { assert!(own_class(&frame, inner), "{inner}"); }
+        for inner in ["annotationImpl$a_A$0", "sam$a_I$0", "f$$inlined$g$1$wm$GKt$WhenMappings", "EntriesMappings", "g$1", "", "WhenMappings$1"] { assert!(!own_class(&frame, inner), "{inner}"); }
     }
 
     #[test]

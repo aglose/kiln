@@ -428,8 +428,9 @@ deleted file, for the first file of a package, and when the new code uses
 serialization or an inline function of the same module. It does the same
 where a class file says less than its source: when the new code creates an
 annotation or an adapter for a function interface of its own, and when one
-of the other files declares a `typealias` or names the parameters of a
-function type, as in `(count: Int) -> Unit`.
+of the other files declares a `typealias`, names the parameters of a
+function type, as in `(count: Int) -> Unit`, or annotates a type with a
+class, as in `@Of(Item::class) Int`.
 
 It adds a new file to the Kotlin module metadata, replaces the lookup
 records of the compiled files and repeats the warnings of the others. [The edit checks](tests/kmp_declaration_edits.py) compare
