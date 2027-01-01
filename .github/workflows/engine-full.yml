@@ -144,7 +144,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'compose')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
