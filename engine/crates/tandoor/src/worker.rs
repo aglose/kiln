@@ -42,6 +42,9 @@ impl Workers {
         self.0.read().unwrap().as_ref().is_none_or(|w| w.call(Msg::step("ping")).is_ok())
     }
 
+    /// Of the JVM that runs now.
+    pub fn pid(&self) -> Option<u32> { self.0.read().unwrap().as_ref().map(Worker::pid) }
+
     pub fn compiler(&self, start: impl Fn() -> Result<Worker, String>)
         -> Result<Compiler<'_>, String>
     {

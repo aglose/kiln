@@ -152,6 +152,8 @@ pub fn android<T>(r: tandoor_android::Result<T>) -> Res<T> { r.map_err(|e| e.to_
 
 /// Where a project's builds leave their files.
 pub fn out_dir(root: &Path) -> PathBuf { std::env::var_os("TANDOOR_OUT").map_or_else(|| root.join(".tandoor"), PathBuf::from) }
+/// The part of it for a variant.
+fn folder(out: &Path, v: &Variant) -> PathBuf { out.join(if v.name.is_empty() { "main" } else { &v.name }) }
 /// The state another process or an earlier build left. Steps that were at work when a build was killed are not in it: their files may be half new.
 fn load(dir: &Path, version: &str) -> Res<Saved> {
     let mut s: Saved = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -188,13 +190,26 @@ impl Engine {
         }
         let java = match std::env::var_os("JAVA_HOME") { Some(h) if !h.is_empty() => PathBuf::from(h), _ => { let j = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("java")).find(|f| f.is_file())).ok_or("no Java found: set JAVA_HOME to a JDK")?; fs::canonicalize(&j).map_err(err(&j))?.ancestors().nth(2).unwrap().to_path_buf() } };
         if !java.join("bin/javac").is_file() { return Err(format!("{} is not a JDK (it has no bin/javac): set JAVA_HOME", java.display())); }
-        let name = if v.name.is_empty() { "main" } else { &v.name }; let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
+        let dir = folder(&out, &v); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Tandoor changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = settings::given_threads().unwrap_or_else(|| settings::Machine::here().threads());
         compiler.dirs.lock().unwrap().insert(dir.clone());
         Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, package_edits: Default::default(), state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), delegation_index: Default::default(), fanout: Default::default(), predictions: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+    }
+    /// The next build's engine, for another variant of the same project with the same lock. Only the compilers stay, which know
+    /// nothing of variants. All else is read from disk again, because two variants can share a name and so a folder.
+    pub fn in_variant(self, p: Project, v: Variant, app: &str) -> Res<Engine> {
+        let (lock, store, compiler, out) = (self.lock.clone(), self.store.clone(), self.compiler.clone(), out_dir(&p.root));
+        drop(self);
+        let pid = compiler.workers.pid().map(|p| p.to_string());
+        let file = folder(&out, &v).join("worker.pid");
+        // This is where opening a folder looks for a killed Tandoor's compilers, to wait for their end. These are ours.
+        if pid.is_some() && fs::read_to_string(&file).ok() == pid { remove(&file)?; }
+        let e = Self::open_with(p, lock, v, app, store, compiler, out)?;
+        if let Some(pid) = pid { write(&file, pid.as_bytes())?; }
+        Ok(e)
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
