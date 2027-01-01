@@ -197,10 +197,18 @@ fn isolation<'a>(at: &Path, request: &'a Msg, edit: &'a Edit, last: &Local) -> O
     Some(vec![file, witness_for(at, request, file)?])
 }
 
+// Metro lowers createGraph and createGraphFactory differently when the
+// graph is binary instead of source (Factory.Impl.INSTANCE vs Companion).
+// The lookup rows and ABI can be identical. An alias still names the
+// intrinsic in its import, and a star import leaves it at the call site.
+fn graph_caller(text: &str) -> bool {
+    text.contains("createGraph")
+}
+
 // Re-emitting a handwritten delegate against binary interfaces may
 // reorder methods without changing the ABI or lookup rows.
 fn plain_source(text: &str) -> bool {
-    !text.contains('@') && (!text.contains("by") || shape::delegates(text).is_some_and(|d| d.is_empty()))
+    !graph_caller(text) && !text.contains('@') && (!text.contains("by") || shape::delegates(text).is_some_and(|d| d.is_empty()))
 }
 
 fn witness_for<'a>(at: &Path, request: &'a Msg, file: &str) -> Option<&'a str> {
@@ -576,8 +584,8 @@ impl Engine {
                 && !row.iter().any(|h| diff.contains(h))).then_some((row.len(), file, row.as_slice(), required))
         }).collect();
         calm.sort_unstable();
-        // Metro generates nothing for a file without annotations. What it
-        // generated for a witness would count as changed, see compile.rs.
+        // A witness must not introduce generated code or re-emit an
+        // intrinsic against a binary graph.
         let plain = |required| calm.iter().filter_map(|&(_, file, row, already_needed)| {
             if already_needed != required { return None; }
             let text = fs::read_to_string(file).ok()?;
@@ -657,6 +665,12 @@ impl Engine {
         version: &str,
         local: Option<Local>,
     ) -> Res<(Answer, Option<String>)> {
+        // Never compile a graph caller alone, even as an ordinary body
+        // edit. Kotlin can also pull one in later as an implicit reader.
+        let safe = |file: &str| fs::read_to_string(file).is_ok_and(|s| !graph_caller(&s));
+        if !request.list("modified").all(safe) {
+            return self.retry_metro(at, request, why);
+        }
         let mut check_abi = false;
         let mut attempt = request.clone().with("verify-metro", "true");
         for file in edit.outside.iter().flat_map(|o| &o.witnesses) { attempt = attempt.with("witness", file); }
@@ -732,7 +746,8 @@ impl Engine {
             return self.retry_kotlin(at, request).map(|answer| (answer, None));
         }
         let verified = result.ok().filter(|a| {
-            restored && !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
+            restored && a.msg.list("implicit-source").all(safe)
+                && !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
                 && (!carry || a.msg.get("compiled").is_some() && roots.iter()
                     .all(|p| a.msg.list("compiled").any(|f| f == *p)))
                 && (edit.outside.is_some() || planned.as_deref().is_none_or(|files| only_modified(files, &a.msg)))
@@ -834,6 +849,13 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn graph_calls_are_not_plain_witnesses() {
+        assert!(!plain_source("import dev.zacsweers.metro.createGraphFactory as factory\nval g by lazy { factory<G.Factory>() }"));
+        assert!(!plain_source("import dev.zacsweers.metro.*\nfun graph() = createGraph<G>()"));
+        assert!(plain_source("val g by lazy { ordinaryFactory() }"));
+    }
 
     #[test]
     fn isolated_call_requires_one_exact_safe_call_rename() {

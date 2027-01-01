@@ -118,6 +118,24 @@ def dex_digest(apk):
         return sorted((f.filename, f.CRC, f.file_size) for f in z.infolist() if re.fullmatch(r"classes\d*\.dex", f.filename))
 
 
+def clean_difference(incremental, clean, expected):
+    # The last test build may have replaced the APK since the timed edit.
+    if sha256(incremental) != expected:
+        return "incremental APK changed after the edit"
+    kinds = set()
+    with ZipFile(incremental) as left, ZipFile(clean) as right:
+        before, after = set(left.namelist()), set(right.namelist())
+        for name in before | after:
+            if name in before and name in after and left.read(name) == right.read(name):
+                continue
+            # Keep project-supplied paths out of the logs.
+            if re.fullmatch(r"classes[0-9]*\.dex|AndroidManifest\.xml|resources\.arsc", name):
+                kinds.add(name)
+            else:
+                kinds.add("other entries")
+    return ", ".join(sorted(kinds)) or "packing, order or signing"
+
+
 def profile(steps):
     # No project-supplied strings in the report, including exception details.
     times = defaultdict(float)
@@ -226,7 +244,11 @@ class Arm:
                     row["app"] = app_profile(data["steps"])
                 digest = sha256(apk)
                 if same and digest != self.hashes[same]:
-                    raise ValueError("wrong restored or clean APK")
+                    if clean:
+                        detail = clean_difference(self.last_apk, apk, self.hashes[same])
+                        raise ValueError(f"clean APK differs from {same} ({detail})")
+                    raise ValueError(f"restored APK differs from {same}")
+                self.last_apk = apk
                 self.hashes[case] = digest
         if case.endswith("-signature"):
             # A change in the boxed parameter type must change the packaged DEX.
