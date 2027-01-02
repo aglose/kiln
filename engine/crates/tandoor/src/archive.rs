@@ -13,6 +13,7 @@ pub const QUIET: Duration = Duration::from_secs(10);
 /// About 100 MB each. Those used last stay.
 const KEEP: usize = 5;
 const FILE: &str = "classes.jsa";
+const SIZE: &str = "classes.size";
 const NAMES: &str = "classes.txt";
 /// Java writes what it thinks of an archive to standard output, where the answers go.
 const LOG: [&str; 2] = ["-Xlog:disable", "-Xlog:all=warning:stderr"];
@@ -35,17 +36,54 @@ pub fn options(store: &Path, java: &Path, options: &[String], heap: &str, class_
     }
     let _ = fs::write(to.join("used"), b"");
     let mut o: Vec<String> = LOG.map(String::from).into();
-    // Without the archive this JDK cannot make one, but its list still helps.
-    if to.join(FILE).is_file() { o.push(format!("-XX:SharedArchiveFile={}", s(&to.join(FILE)))); }
+    // Without the archive this JDK cannot make one, but its list still helps. Check its length first: JDK 17 maps a truncated archive and faults.
+    let file = to.join(FILE);
+    let expected = fs::read_to_string(to.join(SIZE)).ok().and_then(|t| t.trim().parse::<u64>().ok());
+    if expected.is_some() && fs::metadata(&file).ok().map(|m| m.len()) == expected {
+        o.push(format!("-XX:SharedArchiveFile={}", s(&file)));
+    }
     if to.join(NAMES).is_file() { o.push(format!("-Dtandoor.classes={}", s(&to.join(NAMES)))); }
     (o, None)
+}
+
+/// Whether every `arg` in `args` is read-only and cannot load an extra plugin or write outside `work`.
+fn safe_args<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut next_value = false;
+    for v in args {
+        if next_value {
+            if v.is_empty() || v.starts_with('-') { return false; }
+            next_value = false;
+            continue;
+        }
+        match v {
+            "-no-stdlib" | "-no-reflect" | "-no-jdk" | "-Werror" | "-nowarn" | "-progressive" | "-Xmulti-platform"
+            | "-Xuse-inline-scopes-numbers" | "-Xallow-unstable-dependencies" | "-Xuse-metadata-on-incremental-classpath" => {}
+            "-jvm-target" | "-module-name" | "-jdk-home" | "-language-version" | "-api-version" => next_value = true,
+            _ if v.starts_with("-opt-in=") || v.starts_with("-Xcommon-sources=") || v.starts_with("-Xfragments=")
+                || v.starts_with("-Xfragment-sources=") || v.starts_with("-Xfragment-refines=")
+                || v.starts_with("-Xfriend-paths=") => {}
+            _ if v.starts_with("-Xcompiler-plugin-order=") => {
+                let order = &v["-Xcompiler-plugin-order=".len()..];
+                if order.is_empty() || !order.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-,>".contains(&b)) { return false; }
+            }
+            _ => {
+                let t = v.to_ascii_lowercase();
+                if !(t.starts_with("-x") && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=+.:,*".contains(&b))
+                    && !["dump", "report", "profile", "plugin", "path", "file", "dir", "root", "output", "script", "dest"].iter().any(|w| t.contains(w)))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    !next_value
 }
 
 /// The whole compilation that `q` is a part of, with all its results in `work`. `None` if it might write anywhere else. `known` are the
 /// compiler plugins that do not: those of Kotlin and Metro, and not one that only this project has.
 fn elsewhere(q: &Msg, work: &str, known: &[String]) -> Option<Msg> {
     if q.get("step") != Some("kotlin") || ["edit-session", "ledger-source", "child-plugin"].iter().any(|k| q.get(k).is_some()) { return None; }
-    if !q.list("plugin").all(|p| known.iter().any(|k| k == p)) { return None; }
+    if !q.list("plugin").all(|p| known.iter().any(|k| k == p)) || !safe_args(q.list("arg")) { return None; }
     let at = format!("{}/", q.get("module-out")?);
     let mut to = Msg::default();
     for (k, v) in &q.0 {
@@ -60,7 +98,6 @@ fn elsewhere(q: &Msg, work: &str, known: &[String]) -> Option<Msg> {
                 if v.replace(&at, "").contains('/') && !v.contains(":stabilityConfigurationPath=") { return None; }
                 v.replace(&at, &format!("{work}/"))
             }
-            "arg" if ["dump", "report", "profile"].iter().any(|w| v.split('=').next().unwrap().to_ascii_lowercase().contains(w)) => return None,
             _ => v.clone(),
         };
         to = to.with(k, v);
@@ -128,8 +165,10 @@ fn publish(tmp: &Path, to: &Path, class_path: &str, ended: bool) -> Res {
     let made = tmp.join(FILE);
     if ended && made.is_file() {
         let keep = new.join(FILE);
-        // On the disk before its name is: Java checks the size of an archive, not each byte.
+        let bytes = fs::metadata(&made).map_err(err(&made))?.len();
+        // On the disk before its name is, with its length recorded so a truncated file is never handed to Java.
         fs::File::open(&made).and_then(|f| f.sync_all()).and_then(|_| fs::rename(&made, &keep)).map_err(err(&made))?;
+        fs::write(new.join(SIZE), bytes.to_string()).map_err(err(&new))?;
     }
     fs::write(new.join("used"), b"").map_err(err(&new))?;
     fs::rename(&new, to).map_err(err(to))
@@ -199,9 +238,13 @@ mod tests {
         assert_eq!(q.list("plugin-option").last(), Some("abi:outputDir=/t/work/abi.jar"));
         assert!(!q.0.iter().any(|x| x.1.contains("/.tandoor/")));
         assert!(elsewhere(&request(), "/t/work", &[]).is_none());
-        for (k, v) in [("edit-session", "x"), ("ledger-source", "/p/A.kt"), ("child-plugin", "/s/x.jar"), ("plugin", "/p/own.jar"), ("plugin-option", "x:log=/p/log"), ("arg", "-Xdump-perf=/p/perf")] {
-            assert!(elsewhere(&request().with(k, v), "/t/work", &known).is_none(), "{k}");
+        for (k, v) in [("edit-session", "x"), ("ledger-source", "/p/A.kt"), ("child-plugin", "/s/x.jar"), ("plugin", "/p/own.jar"), ("plugin-option", "x:log=/p/log"),
+            ("arg", "-Xdump-perf=/p/perf"), ("arg", "-P=plugin:androidx.compose.compiler.plugins.kotlin:reportsDestination=/p/reports"),
+            ("arg", "-P"), ("arg", "-Xplugin=/p/custom.jar"), ("arg", "-d"), ("arg", "@/p/args")] {
+            assert!(elsewhere(&request().with(k, v), "/t/work", &known).is_none(), "{k}={v}");
         }
+        assert!(elsewhere(&request().with("arg", "-jvm-target").with("arg", "17").with("arg", "-jdk-home").with("arg", "/jdk")
+            .with("arg", "-Xcompiler-plugin-order=a>b").with("arg", "-opt-in=kotlin.RequiresOptIn"), "/t/work", &known).is_some());
         let replace = |key: &str, value: &str| { let mut q = request(); q.0.iter_mut().find(|x| x.0 == key).unwrap().1 = value.into(); q };
         let whole = elsewhere(&replace("changes", "known").with("modified", "/p/report/A.kt").with("removed", "/p/B.kt"), "/t/work", &known).unwrap();
         assert!(whole.get("changes") == Some("unknown") && whole.get("modified").is_none() && whole.get("removed").is_none());
@@ -231,6 +274,9 @@ mod tests {
         fs::remove_dir_all(&made.to).unwrap(); fs::remove_dir_all(tmp.join("new")).ok();
         publish(&tmp, &made.to, &made.class_path, true).unwrap();
         assert!(ask("").0.iter().any(|x| x.contains("SharedArchiveFile")));
+        // A truncated archive is not passed to Java (JDK 17 faults instead of falling back).
+        fs::write(made.to.join(FILE), b"half").unwrap();
+        assert!(!ask("").0.iter().any(|x| x.contains("SharedArchiveFile")));
         fs::write(java.join("release"), b"22").unwrap();
         assert!(ask("").0.is_empty(), "another JDK in the same place");
         fs::remove_dir_all(d).unwrap();

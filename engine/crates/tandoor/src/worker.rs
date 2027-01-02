@@ -150,7 +150,7 @@ impl Worker {
 }
 impl Worker {
     pub fn pid(&self) -> u32 { self.child.lock().unwrap().id() }
-    pub fn kill(&self) { let _ = self.child.lock().unwrap().kill(); }
+    pub fn kill(&self) { let mut c = self.child.lock().unwrap(); let _ = c.kill(); let _ = c.wait(); }
     /// No more requests: waits until the process has ended by itself, and says whether it was content. `kill` still works meanwhile.
     pub fn finish(&self) -> bool {
         // Its input ends when nobody holds it any more.

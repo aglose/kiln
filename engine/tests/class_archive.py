@@ -82,7 +82,7 @@ def check(temp):
             assert time.monotonic() < end, "an idle server made no archive"
             time.sleep(1)
         archive, = archives(store)
-        assert sorted(f.name for f in archive.iterdir()) == ["classes.jsa", "classes.txt", "used"]
+        assert sorted(f.name for f in archive.iterdir()) == ["classes.jsa", "classes.size", "classes.txt", "used"]
         assert "org.jetbrains.kotlin." in (archive / "classes.txt").read_text()
         time.sleep(1)
         assert not list(store.glob("cds/new-*")), "the folder of the other compilation is still there"
