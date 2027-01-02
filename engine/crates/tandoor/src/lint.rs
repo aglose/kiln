@@ -131,6 +131,21 @@ impl Vital {
     pub fn failed(&self) -> Res {
         self.result.get().cloned().unwrap_or(Ok(()))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(app: &str, beside_shrink: bool) -> Self {
+        Self {
+            app: app.into(),
+            tool: PathBuf::new(),
+            sdk: PathBuf::new(),
+            targets: vec![app.into()],
+            features: vec![],
+            extra_roots: vec![],
+            offline: true,
+            beside_shrink,
+            result: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 // One lint command has a separate 2 GiB JVM. Keep the serial path on

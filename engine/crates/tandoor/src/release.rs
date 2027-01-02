@@ -468,10 +468,10 @@ fn merge_compose_mapping(source: &Path, compose: &Path, target: &Path) -> Res {
 
         // Match Java BufferedReader.readLine() semantics: split on \n, \r\n, or \r,
         // and write each line terminated with \n.
-        let mut pending: Vec<u8> = Vec::new();
-        let next_line = |reader: &mut BufReader<fs::File>, raw: &mut Vec<u8>, pending: &mut Vec<u8>| -> Res<Option<Vec<u8>>> {
-            let buf = if !pending.is_empty() {
-                std::mem::take(pending)
+        let mut pending: Option<Vec<u8>> = None;
+        let next_line = |reader: &mut BufReader<fs::File>, raw: &mut Vec<u8>, pending: &mut Option<Vec<u8>>| -> Res<Option<Vec<u8>>> {
+            let buf = if let Some(rest) = pending.take() {
+                rest
             } else {
                 raw.clear();
                 let n = reader.read_until(b'\n', raw).map_err(err(source))?;
@@ -481,7 +481,7 @@ fn merge_compose_mapping(source: &Path, compose: &Path, target: &Path) -> Res {
                 std::mem::take(raw)
             };
             if let Some(cr) = buf.iter().position(|&b| b == b'\r') {
-                *pending = buf[cr + 1..].to_vec();
+                *pending = Some(buf[cr + 1..].to_vec());
                 return Ok(Some(buf[..cr].to_vec()));
             }
             Ok(Some(buf))
@@ -736,6 +736,20 @@ mod tests {
             "# compiler: R8\n# pg_map_id: deadbeef\n# pg_map_hash: SHA-256 {expected_hash}\n{expected_body}"
         );
         assert_eq!(merged, expected);
+
+        // Match BufferedReader.readLine() on \r\r\n and \r\r at EOF (empty line preserved).
+        for raw_src in [
+            "# pg_map_hash: SHA-256 0\na -> b:\r\r\n",
+            "# pg_map_hash: SHA-256 0\na -> b:\r\r",
+        ] {
+            fs::write(&source, raw_src).unwrap();
+            fs::write(&compose, "frag\n").unwrap();
+            merge_compose_mapping(&source, &compose, &target).unwrap();
+            let merged = fs::read_to_string(&target).unwrap();
+            let body = "a -> b:\n\nfrag\n";
+            let h = format!("{:x}", Sha256::digest(body.as_bytes()));
+            assert_eq!(merged, format!("# pg_map_hash: SHA-256 {h}\n{body}"), "{raw_src:?}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -297,7 +297,7 @@ impl Engine {
             let lint_after: Vec<String> = all.iter().flat_map(|m| {
                 let p = m.path.as_str();
                 [n(p, "resources"), n(p, "kotlin"), n(p, "javac"), n(p, "manifest")]
-            }).collect();
+            }).chain(std::iter::once(n(a, "hilt"))).collect();
             let mem = if check.beside_shrink() { 0 } else { self.step_memory() };
             p.add(self, n(a, "vital lint"), lint_after, 50.0, mem, move || check.check(self));
         }
@@ -350,5 +350,40 @@ impl Engine {
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
         Ok(Built { file: self.product(app, bundle), modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tandoor_xdl::project::Variant;
+
+    #[test]
+    fn vital_lint_waits_for_hilt_in_checked_apk_plan() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        crate::files::write(&root.join("tandoor.xdl"), b"project { name \"demo\", tools { kotlin \"2.5.0\", androidBuildTools \"36.0.0\", androidBuilder \"9.5.3\" } }\n").unwrap();
+        crate::files::write(&root.join("local.properties"), format!("sdk.dir={}\n", root.display()).as_bytes()).unwrap();
+        crate::files::write(&root.join("platforms/android-36/android.jar"), b"test boot jar").unwrap();
+        crate::files::write(&root.join("store/files/test/d8.jar"), b"test tool").unwrap();
+        crate::files::write(&root.join("app/tandoor.xdl"), b"androidApplication { namespace \"demo.app\", applicationId \"demo.app\", compileSdk 36, minSdk 24, targetSdk 36, hilt {}, buildTypes { put [\"release\": { debuggable false, minify true }] } }\n").unwrap();
+        let project = tandoor_xdl::load(&root, &[]).unwrap();
+        let mut lock = crate::lock::Lock::default();
+        lock.lists.insert("tool d8".into(), vec!["d8".into()]);
+        lock.libraries.insert("d8".into(), vec![crate::lock::Entry {
+            file: "d8.jar".into(), sum: "test".into(), from: String::new(), at: None,
+        }]);
+        let mut store = crate::files::Store::open();
+        store.dir = root.join("store");
+        let variant = Variant { name: "release".into(), flavors: vec![], build_type: "release".into() };
+        let engine = Engine::open_in(project, lock, variant, ":app", Arc::new(store), root.join("out")).unwrap();
+        for beside in [false, true] {
+            let vital = crate::lint::Vital::for_test(":app", beside);
+            let (plan, _) = engine.checked_apk_plan(":app", false, Some(&vital)).unwrap();
+            let hilt_idx = plan.steps.iter().position(|s| s.name == ":app hilt").expect(":app hilt step");
+            let lint = plan.steps.iter().find(|s| s.name == ":app vital lint").expect(":app vital lint step");
+            assert!(lint.after.contains(&hilt_idx), "beside={beside}: :app vital lint must wait for :app hilt");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
