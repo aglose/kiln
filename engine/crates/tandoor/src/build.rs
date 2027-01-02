@@ -86,7 +86,7 @@ impl Engine {
         for (m, snapshot_edges) in all.iter().copied().zip(snapshots) {
             let a = m.path.as_str();
             let plain = self.plain_kotlin(m);
-            let emit = plain && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary);
+            let emit = plain && !self.skip_incremental_index() && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary);
             let mut wait = vec![n(a, "generate"), n(a, "resources")];
             let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect();
             let mut full = vec![];

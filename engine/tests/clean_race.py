@@ -559,8 +559,10 @@ def prepare_stability(tree, env):
 
 # ---- kind "offline": how fast is the build itself
 
-def build(tool, offline, settings=None, **options):
+def build(tool, offline, settings=None, extra_env=None, **options):
     env = environment(tool)
+    if extra_env:
+        env.update(extra_env)
     output, stats = measured(APP, env, command(tool, offline, settings, **options), f"{tool} build")
     return output, stats
 
@@ -722,6 +724,22 @@ def probe(engine):
 
 # ---- kind "job": how long is a fresh CI job
 
+def sdk_packages(tool):
+    app, case, *_ = config()
+    return [*SDK[app], *([LINT_SDK] if tool == "tandoor" and lints(app, case) else [])]
+
+
+def sdk_arriving():
+    return RACE / "sdk-arriving/packages"
+
+
+def sdk_install(*args):
+    # Match actions/engine's parallel SDK downloader and keep its background
+    # worker under this arm's HOME so stop_all() can reap it on failure.
+    env = dict(os.environ, HOME=str(HOME), TANDOOR_SDK_ARRIVING=str(sdk_arriving()))
+    run(HERE, env, [sys.executable, "-I", "-B", HERE.parent / "sdk_packages.py", *args], "SDK packages")
+
+
 def engine_install(step):
     # The same verified release as before, using the CI action's start/finish protocol.
     commit, digest = (HERE / "ci_actions.pin").read_text().strip().split(":")
@@ -733,7 +751,7 @@ def begin(tool, pair, cache):
     """The machine as GitHub hands it over, but for the checkout and the JDK, which are the same for both."""
     stop_all()
     fresh(tool)
-    wipe(HOME, STORE, gradle_home(), NOTHING, RACE / "tool")
+    wipe(HOME, STORE, gradle_home(), NOTHING, RACE / "tool", sdk_arriving().parent)
     reset_sdk()
     HOME.mkdir()
     NOTHING.mkdir()
@@ -743,6 +761,7 @@ def begin(tool, pair, cache):
         out.write("GRADLE_BUILD_ACTION_SETUP_COMPLETED=\n")
     (RACE / "begin.json").write_text(json.dumps([tool, pair, cache, time.time()]))
     if tool == "tandoor":
+        sdk_install("--start", *sdk_packages(tool))
         engine_install("fetch")
 
 
@@ -762,21 +781,31 @@ def finish(tool, pair, cache):
 
     def mark(name):
         marks.append((name, time.time() - start - sum(t for _, t in marks)))
-    downloads = gradle_home() / "caches/modules-2" if tool == "gradle" else STORE / "files"
-    if downloads.is_dir() != (cache == "usual"):
-        raise Failed("the cache was not in the state that this build is for")
-    install_sdk([*SDK[app], *([LINT_SDK] if tool == "tandoor" and lints(app, case) else [])])
-    mark("sdk")
-    if tool == "tandoor":
-        engine_install("fetched")
-        mark("engine wait")
-    paused = time.time()
-    kept = from_libraries(tool, gradle_home(), STORE)
-    start += time.time() - paused
-    output, stats = build(tool, False)
-    mark("build")
-    total = time.time() - start
-    stop_all()
+    try:
+        downloads = gradle_home() / "caches/modules-2" if tool == "gradle" else STORE / "files"
+        if downloads.is_dir() != (cache == "usual"):
+            raise Failed("the cache was not in the state that this build is for")
+        packages = sdk_packages(tool)
+        later = tool == "tandoor" and any(p.startswith("ndk;") for p in packages)
+        if tool == "gradle":
+            install_sdk(packages)
+            mark("sdk")
+        else:
+            sdk_install("--finish", *(["--later", "ndk;"] if later else []))
+            mark("sdk")
+            engine_install("fetched")
+            mark("engine wait")
+        paused = time.time()
+        kept = from_libraries(tool, gradle_home(), STORE)
+        start += time.time() - paused
+        output, stats = build(tool, False, extra_env={"TANDOOR_SDK_ARRIVING": str(sdk_arriving())} if later else None)
+        mark("build")
+        if later:
+            sdk_install("--finish")
+            mark("ndk wait")
+        total = time.time() - start
+    finally:
+        stop_all()
     now = from_libraries(tool, gradle_home(), STORE)
     stats["cached"] = {folder: dict(restored=len(kept[folder]), new=len(now[folder] - kept[folder])) for folder in now}
     if (tool, cache) == ("tandoor", "usual") and any(n["new"] for n in stats["cached"].values()):

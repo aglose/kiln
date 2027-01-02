@@ -591,13 +591,25 @@ impl Engine {
         Ok(text)
     }
 
+    /// One-shot builds without the action cache on Kotlin 2.5+ do not run JVM
+    /// incremental compilation or serve later edits, so classpath snapshots
+    /// and class shape indexes have no consumer.
+    pub(crate) fn skip_incremental_index(&self) -> bool {
+        !crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.cache_enabled()
+            && crate::compile::kotlin_at_least(&self.p.kotlin_version, 2, 5)
+    }
+
     pub fn index(&self, out: &str, path: &Path, kotlin: &Msg, snapshot: Option<String>, restored: Option<(String, String)>) -> Res<Option<Ver>> {
         if !path.exists() { self.saved.lock().unwrap().outs.remove(out); return Ok(None); }
-        if let (Some(snap), Some((all, id))) = (snapshot.as_ref(), restored) {
-            if Path::new(snap).is_file() && self.dir.join("classes").join(&id).is_file() {
-                let v = Ver { all, snap: snap.clone(), classes: id };
-                self.saved.lock().unwrap().outs.insert(out.into(), v.clone());
-                return Ok(Some(v));
+        let skip = self.skip_incremental_index();
+        if !skip {
+            if let (Some(snap), Some((all, id))) = (snapshot.as_ref(), restored) {
+                if Path::new(snap).is_file() && !id.is_empty() && self.dir.join("classes").join(&id).is_file() {
+                    let v = Ver { all, snap: snap.clone(), classes: id };
+                    self.saved.lock().unwrap().outs.insert(out.into(), v.clone());
+                    return Ok(Some(v));
+                }
             }
         }
         let mut tree = vec![];
@@ -607,7 +619,12 @@ impl Engine {
             }
             hash(tree.iter().flat_map(|(n, h, _)| [n.as_bytes(), h.as_bytes().as_slice()]))
         } else { self.hashes.of(path)?.to_hex()[..32].to_string() };
-        if let Some(v) = self.ver(out).filter(|v| v.all == all && Path::new(&v.snap).is_file() && self.dir.join("classes").join(&v.classes).is_file()) { return Ok(Some(v)); }
+        if skip {
+            let v = Ver { all, snap: String::new(), classes: String::new() };
+            self.saved.lock().unwrap().outs.insert(out.into(), v.clone());
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.ver(out).filter(|v| v.all == all && Path::new(&v.snap).is_file() && !v.classes.is_empty() && self.dir.join("classes").join(&v.classes).is_file()) { return Ok(Some(v)); }
         let mut text = String::new();
         if path.is_dir() {
             // All shared targets compete for one slot. The full digest, not the
@@ -648,7 +665,11 @@ impl Engine {
     /// Only Kotlin sees this version, so the processor index can run later.
     pub fn look_abi(&self, out: &str, jar: &Path, classes: &Path, kotlin: &Msg, snapshot: Option<String>) -> Res {
         let all = self.hashes.of(jar)?.to_hex()[..32].to_string();
-        let snap = match snapshot { Some(s) => s, None => self.snapshot(classes, kotlin)? };
+        let snap = match snapshot {
+            Some(s) => s,
+            None if self.skip_incremental_index() => String::new(),
+            None => self.snapshot(classes, kotlin)?,
+        };
         self.saved.lock().unwrap().outs.insert(out.into(), Ver { all, snap, classes: String::new() });
         Ok(())
     }
@@ -660,6 +681,7 @@ impl Engine {
         Ok(a.msg.get("file").ok_or("the snapshot step gave no file")?.into())
     }
     pub fn classes(&self, v: &Ver) -> Res<Arc<Classes>> {
+        if v.classes.is_empty() { return Err("class index unavailable".into()); }
         if let Some(c) = self.classes.lock().unwrap().get(&v.classes) { return Ok(c.clone()); }
         let f = self.dir.join("classes").join(&v.classes); let t = fs::read_to_string(&f).map_err(err(&f))?; let list = |x: &str| x.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let c: Classes = t.lines().filter_map(|l| { let mut p = l.split('\t'); Some((p.next()?.to_string(), Class { shape: p.next()?.into(), declared: list(p.next()?), mentioned: list(p.next()?), supers: list(p.next()?) })) }).collect();
@@ -676,7 +698,8 @@ impl Engine {
     pub fn changed_classes(&self, a: &[(String, Ver)], b: &[(String, Ver)]) -> Res<HashSet<String>> {
         let (x, y): (HashMap<&str, &Ver>, HashMap<&str, &Ver>) = (a.iter().map(|e| (e.0.as_str(), &e.1)).collect(), b.iter().map(|e| (e.0.as_str(), &e.1)).collect()); let mut out = HashSet::new(); let none = Arc::new(Classes::new());
         for k in x.keys().chain(y.keys()).collect::<HashSet<_>>() {
-            let (p, q) = (x.get(k), y.get(k)); if p.map(|v| &v.classes) == q.map(|v| &v.classes) { continue; }
+            let (p, q) = (x.get(k), y.get(k));
+            if p == q || (p.is_some_and(|v| !v.classes.is_empty()) && p.map(|v| &v.classes) == q.map(|v| &v.classes)) { continue; }
             let (p, q) = (p.map_or(Ok(none.clone()), |v| self.classes(v))?, q.map_or(Ok(none.clone()), |v| self.classes(v))?);
             out.extend(p.keys().chain(q.keys()).filter(|c| p.get(*c).map(|c| &c.shape) != q.get(*c).map(|c| &c.shape)).cloned());
         }
@@ -684,6 +707,9 @@ impl Engine {
     }
     /// The names that differ between two states of a class path, as Kotlin compares them: members of subclasses included.
     pub fn changed_names(&self, a: &[(String, Ver)], b: &[(String, Ver)], kotlin: &Msg) -> Res<Arc<OnceLock<Res<NameDiff>>>> {
+        if a != b && a.iter().chain(b).any(|(_, v)| v.snap.is_empty()) {
+            return Err("classpath snapshot unavailable".into());
+        }
         let list = |l: &[(String, Ver)]| l.iter().map(|e| e.1.snap.clone()).collect::<Vec<_>>(); let (x, y) = (list(a), list(b)); let k = hash(x.iter().map(String::as_str).chain(["->"]).chain(y.iter().map(String::as_str)));
         let cell = self.diffs.lock().unwrap().entry(k).or_default().clone();
         cell.get_or_init(|| {
@@ -1084,4 +1110,42 @@ fn persist_only_changed_state_and_recover_incomplete_writes() {
     assert!(!dir.join(BUSY).exists());
     assert!(load(&dir, "test").unwrap().steps.is_empty());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_shot_without_cache_skips_class_index_and_snapshots_on_kotlin_2_5() {
+    let root = std::env::temp_dir().join(format!("tandoor-skip-index-{}", unique()));
+    let out = root.join("out");
+    write(&root.join("tandoor.xdl"), b"project { name \"demo\", tools { kotlin \"2.5.0\" } }\n").unwrap();
+    write(&root.join("lib/tandoor.xdl"), b"jvmLibrary {}\n").unwrap();
+    let p = tandoor_xdl::load(&root, &[]).unwrap();
+    let v = p.module(":lib").unwrap().variants().remove(0);
+    let store = Arc::new(Store::open());
+    let e = Engine::open_in(p, Lock::default(), v, ":lib", store.clone(), out.clone()).unwrap();
+    assert!(e.skip_incremental_index());
+
+    // Even malformed class bytes are not parsed or snapshotted when indexing is skipped.
+    let classes = e.at(":lib").join("kotlin");
+    write(&classes.join("A.class"), b"not-a-classfile").unwrap();
+    let ver = e.index(":lib kotlin", &classes, &Msg::default(), None, None).unwrap().unwrap();
+    assert!(!ver.all.is_empty() && ver.snap.is_empty() && ver.classes.is_empty());
+    assert!(!e.dir.join("classes").exists() && !e.dir.join("snapshots").exists());
+
+    // Identical unindexed versions report no diff; differing unindexed versions
+    // never silently pass as unchanged and supers() falls back to Ver.all.
+    assert!(e.changed_classes(&[(":lib kotlin".into(), ver.clone())], &[(":lib kotlin".into(), ver.clone())]).unwrap().is_empty());
+    let changed = Ver { all: "other".into(), snap: String::new(), classes: String::new() };
+    assert!(e.changed_classes(&[(":lib kotlin".into(), ver.clone())], &[(":lib kotlin".into(), changed.clone())]).is_err());
+    assert!(e.changed_names(&[(":lib kotlin".into(), ver.clone())], &[(":lib kotlin".into(), changed.clone())], &Msg::default()).is_err());
+    assert_eq!(e.supers(&ver).unwrap(), format!("all:{}", ver.all));
+    assert!(e.classes(&ver).is_err());
+
+    // Kotlin < 2.5 keeps snapshots enabled for JVM IC.
+    write(&root.join("tandoor.xdl"), b"project { name \"demo\", tools { kotlin \"2.4.21\" } }\n").unwrap();
+    let p24 = tandoor_xdl::load(&root, &[]).unwrap();
+    let v24 = p24.module(":lib").unwrap().variants().remove(0);
+    let e24 = Engine::open_in(p24, Lock::default(), v24, ":lib", store, out).unwrap();
+    assert!(!e24.skip_incremental_index());
+
+    remove(&root).unwrap();
 }

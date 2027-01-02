@@ -123,7 +123,10 @@ def build(root, label, *flags, check_restore=False, diagnostics=False):
     versions = json.loads((out / "state.json").read_text())["outs"]
     for name, version in versions.items():
         if name.endswith(" kotlin"):
-            files.extend([out / "classes" / version["classes"], Path(version["snap"])])
+            if version["classes"]:
+                files.append(out / "classes" / version["classes"])
+            if version["snap"]:
+                files.append(Path(version["snap"]))
     files.extend(out.glob("*/names"))
     files.append(Path(report["apk"]))
     outputs = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in files}
@@ -440,8 +443,9 @@ class Use {
 
     def check_clean(label):
         _, _, edited = build(root, label, "--locked", "--offline")
+        subprocess.run(["tandoor", "stop"], cwd=root, check=True)
         shutil.rmtree(root / ".tandoor/debug")
-        _, _, clean = build(root, "clean " + label, "--locked", "--offline", "--once")
+        _, _, clean = build(root, "clean " + label, "--locked", "--offline")
         assert edited == clean, [p for p in edited.keys() | clean.keys() if edited.get(p) != clean.get(p)]
 
     message("Int", "old")
