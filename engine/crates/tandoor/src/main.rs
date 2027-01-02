@@ -775,8 +775,11 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
     let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     let vital = lint::before_release(e, e.module(&app)?, how.offline)?;
     let r = e.build_checked(&app, how.bundle, vital.as_ref());
-    // Keep the original lint diagnostic, including when another step also failed.
-    if let Some(check) = vital { check.check(e)?; }
+    // Keep the original lint diagnostic, including when another step also failed,
+    // without running lint after an earlier compile error stopped the build.
+    if let Some(check) = vital {
+        if r.is_ok() { check.check(e)?; } else { check.failed()?; }
+    }
     let mut launched = None;
     if how.run {
         if let Ok(b) = &r {

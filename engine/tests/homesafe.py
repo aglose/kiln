@@ -138,6 +138,7 @@ def classify_message(message):
 STEP_LABELS = {
     "ksp": "ksp",
     "compose": "compose",
+    "compose groups": "compose",
     "compose mapping": "compose",
     "manifest": "manifest",
     "aapt": "resources",

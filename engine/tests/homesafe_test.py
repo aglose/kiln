@@ -199,6 +199,7 @@ class Readiness(unittest.TestCase):
             (":androidApp small resources", "resources"),
             (":androidApp library dex", "dex"),
             (":androidApp java files", "java"),
+            (":androidApp compose groups", "compose"),
             (":androidApp compose mapping", "compose"),
             (":compose:kotlinSign bundle", "package"),
             ("org.example:compose:1.0 res", "resources"),

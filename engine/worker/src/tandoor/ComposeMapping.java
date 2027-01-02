@@ -12,10 +12,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /** Add Compose stack traces to the final R8 + L8 mapping. The original is an input to other steps. */
 public final class ComposeMapping implements Tools.Run {
+    private record ClassBytes(String name, byte[] bytes) {}
+
     @Override public void run(Map<String, List<String>> in, BiConsumer<String, String> out, BiConsumer<String, String> log) throws Exception {
-        var source = Path.of(Tools.one(in, "mapping"));
+        var mappingPath = Tools.opt(in, "mapping", null);
+        var source = mappingPath == null ? null : Path.of(mappingPath);
         var target = Path.of(Tools.one(in, "out"));
-        if (Files.exists(target) && Files.isSameFile(source, target)) throw new Tools.No("Compose mapping needs a separate output file");
+        if (source != null && Files.exists(target) && Files.isSameFile(source, target)) throw new Tools.No("Compose mapping needs a separate output file");
 
         // Kotlin 2.3.0-2.3.10 exposed append(byte[]) and ErrorReporter.reportError(Throwable);
         // Kotlin 2.3.20+ switched to append(String, byte[]) and split ErrorReporter callbacks.
@@ -48,30 +51,45 @@ public final class ComposeMapping implements Tools.Run {
             throw new Tools.No("Unsupported compose-group-mapping API: " + e.getMessage());
         }
 
-        // ProduceMappingFileTask uses all runtime classes. Preserve the order
-        // of the inputs and JAR entries, and stabilize loose class traversal.
-        for (var input : Tools.all(in, "in")) {
-            var path = Path.of(input);
-            if (Files.isDirectory(path)) {
-                try (var files = Files.walk(path)) {
-                    for (var file : files.filter(f -> f.toString().endsWith(".class") && Files.isRegularFile(f)).sorted().toList()) {
-                        append(mapping, appendNamed, appendBytes, file.getFileName().toString(), Files.readAllBytes(file));
-                    }
+        // ProduceMappingFileTask uses all runtime classes. Read inputs in parallel
+        // while preserving the exact order of inputs, JAR entries, and sorted loose classes.
+        var inputs = Tools.all(in, "in");
+        int threads = Math.min(Math.max(1, Tools.num(in, "threads", "1")), Math.max(1, inputs.size()));
+        var namedMethod = appendNamed;
+        var bytesMethod = appendBytes;
+        Tools.ordered(threads, inputs, ComposeMapping::readInput, classes -> {
+            for (var c : classes) append(mapping, namedMethod, bytesMethod, c.name(), c.bytes());
+        });
+        var compose = new StringBuilder();
+        invoke(writeProguardMapping, mapping, compose);
+        if (source != null) {
+            merge(source, target, compose);
+        } else {
+            Files.createDirectories(target.toAbsolutePath().getParent());
+            Files.writeString(target, compose, UTF_8);
+        }
+    }
+
+    private static List<ClassBytes> readInput(String input) throws IOException {
+        var path = Path.of(input);
+        var entries = new ArrayList<ClassBytes>();
+        if (Files.isDirectory(path)) {
+            try (var files = Files.walk(path)) {
+                for (var file : files.filter(f -> f.toString().endsWith(".class") && Files.isRegularFile(f)).sorted().toList()) {
+                    entries.add(new ClassBytes(file.getFileName().toString(), Files.readAllBytes(file)));
                 }
-            } else {
-                try (var zip = new ZipFile(input)) {
-                    for (var entries = zip.entries(); entries.hasMoreElements();) {
-                        var entry = entries.nextElement();
-                        if (entry.getName().endsWith(".class")) try (var bytes = zip.getInputStream(entry)) {
-                            append(mapping, appendNamed, appendBytes, entry.getName(), bytes.readAllBytes());
-                        }
+            }
+        } else {
+            try (var zip = new ZipFile(input)) {
+                for (var all = zip.entries(); all.hasMoreElements();) {
+                    var entry = all.nextElement();
+                    if (entry.getName().endsWith(".class")) try (var bytes = zip.getInputStream(entry)) {
+                        entries.add(new ClassBytes(entry.getName(), bytes.readAllBytes()));
                     }
                 }
             }
         }
-        var compose = new StringBuilder();
-        invoke(writeProguardMapping, mapping, compose);
-        merge(source, target, compose);
+        return entries;
     }
 
     private static void append(Object mapping, Method named, Method bytesOnly, String name, byte[] bytes) throws Exception {

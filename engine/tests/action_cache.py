@@ -731,7 +731,7 @@ class Gone { fun unused() = 2 }
 
 
 RELEASE = {":ui resources", ":ui manifest", ":ui kotlin", ":app manifest", ":app link", ":app kotlin",
-           ":app profile rules", ":app shrink", ":app library dex", ":app compose mapping", ":app profile"}
+           ":app profile rules", ":app compose groups", ":app shrink", ":app library dex", ":app profile"}
 
 
 def check_release(work, base, _):

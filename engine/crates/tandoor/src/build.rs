@@ -259,7 +259,11 @@ impl Engine {
         if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
         self.check_features(app, bundle)?; let features = self.features(app)?;
         let (mut used, mut libs) = self.parts(app)?; for f in &features { let (m, l) = self.parts(f)?; used.extend(m); libs.extend(l); }
-        let mut roots = used.clone(); roots.push(app); roots.extend(&features); let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
+        let mut roots = used.clone(); roots.push(app); roots.extend(&features);
+        if let Some(check) = vital {
+            for r in check.extra_roots() { roots.push(self.module(r)?); }
+        }
+        let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); tandoor_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(tandoor_android::Error::new)).map_err(|e| e.to_string())?;
 
@@ -287,24 +291,34 @@ impl Engine {
         if !small { for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path || m.is_feature()) {
             let mut below = self.closure(&[m])?; below.pop(); p.add(self, n(&m.path, "dex"), [n(&m.path, "kotlin"), n(&m.path, "javac")].into_iter().chain((m.path == app.path).then(|| n(a, "hilt"))), 0.4, 250, move || self.dex(app, m, &below));
         } }
+        if let Some(check) = vital {
+            // All classes and manifests are compiled in the main plan, without a
+            // serial pre-pass blocking library resources or link.
+            let lint_after: Vec<String> = all.iter().flat_map(|m| {
+                let p = m.path.as_str();
+                [n(p, "resources"), n(p, "kotlin"), n(p, "javac"), n(p, "manifest")]
+            }).chain(std::iter::once(n(a, "hilt"))).collect();
+            let mem = if check.beside_shrink() { 0 } else { self.step_memory() };
+            p.add(self, n(a, "vital lint"), lint_after, 50.0, mem, move || check.check(self));
+        }
         if users {
             let code: Vec<String> = p.steps.iter().map(|s| s.name.clone()).filter(|s| s.ends_with(" dex") || s.ends_with(" kotlin") || s.ends_with(" javac") || s.ends_with(" hilt")).chain([n(a, "link")]).chain(features.iter().map(|f| n(&f.path, "link"))).collect(); let mut done = vec![n(a, "shrink"), n(a, "one dex")];
+            let lint_gate = vital.filter(|check| !check.beside_shrink()).map(|_| n(a, "vital lint"));
             for f in features.iter().copied() {
                 if small { p.add(self, n(&f.path, "java files"), code.clone(), 0.3, 100, move || self.java_files(f)); } else { p.add(self, n(&f.path, "one dex"), code.clone(), 1.0, 500, move || self.one_feature_dex(app, f)); done.push(n(&f.path, "one dex")); }
             }
             if small {
                 p.add(self, n(a, "java files"), code.clone(), 0.5, 100, move || self.java_files(app)); p.add(self, n(a, "profile rules"), code.clone(), 2.0, 300, move || self.whole_profile(app));
-                if let Some(check) = vital {
-                    // All classes and manifests are final. Start alongside profile expansion.
-                    // The pack step below waits for every step, including this check.
-                    p.add(self, n(a, "vital lint"), code.clone(), 50.0, 0, move || check.check(self));
+                if self.compose_mapping_enabled(app) {
+                    // Scan pre-R8 classes in parallel with profile expansion and java files.
+                    p.add(self, n(a, "compose groups"), code.clone(), 1.0, 300, move || self.compose_groups(app));
                 }
                 // Reserve the entire compiler heap for R8. Lint has a JVM of its own.
-                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]).chain(features.iter().map(|f| n(&f.path, "java files"))), 40.0, self.step_memory(), move || self.shrink(app));
-            } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
+                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]).chain(lint_gate).chain(features.iter().map(|f| n(&f.path, "java files"))), 40.0, self.step_memory(), move || self.shrink(app));
+            } else { p.add(self, n(a, "one dex"), code.into_iter().chain(lint_gate), 3.0, 800, move || self.one_dex(app)); }
             p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
             if small && self.compose_mapping_enabled(app) {
-                p.add(self, n(a, "compose mapping"), [n(a, "library dex")], 1.0, 300, move || self.compose_mapping(app));
+                p.add(self, n(a, "compose mapping"), [n(a, "library dex"), n(a, "compose groups")], 0.05, 50, move || self.compose_mapping(app));
             }
             if !self.debuggable(app) { p.add(self, n(a, "profile"), [n(a, "library dex")], 1.0, 300, move || self.profile(app)); }
         }
@@ -326,7 +340,7 @@ impl Engine {
         let (p, _) = self.checked_apk_plan(app, bundle, vital)?;
         let app = self.module(app)?;
         let shrink = p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink"));
-        if shrink { self.plan_compiler(&p); }
+        if shrink && vital.is_none() { self.plan_compiler(&p); }
         if shrink || (!bundle && vital.is_none() && self.v.build_type == "debug" && self.debuggable(app)) {
             self.plan_shared_compiler(&p, shrink);
         }
@@ -336,5 +350,40 @@ impl Engine {
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
         Ok(Built { file: self.product(app, bundle), modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tandoor_xdl::project::Variant;
+
+    #[test]
+    fn vital_lint_waits_for_hilt_in_checked_apk_plan() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        crate::files::write(&root.join("tandoor.xdl"), b"project { name \"demo\", tools { kotlin \"2.5.0\", androidBuildTools \"36.0.0\", androidBuilder \"9.5.3\" } }\n").unwrap();
+        crate::files::write(&root.join("local.properties"), format!("sdk.dir={}\n", root.display()).as_bytes()).unwrap();
+        crate::files::write(&root.join("platforms/android-36/android.jar"), b"test boot jar").unwrap();
+        crate::files::write(&root.join("store/files/test/d8.jar"), b"test tool").unwrap();
+        crate::files::write(&root.join("app/tandoor.xdl"), b"androidApplication { namespace \"demo.app\", applicationId \"demo.app\", compileSdk 36, minSdk 24, targetSdk 36, hilt {}, buildTypes { put [\"release\": { debuggable false, minify true }] } }\n").unwrap();
+        let project = tandoor_xdl::load(&root, &[]).unwrap();
+        let mut lock = crate::lock::Lock::default();
+        lock.lists.insert("tool d8".into(), vec!["d8".into()]);
+        lock.libraries.insert("d8".into(), vec![crate::lock::Entry {
+            file: "d8.jar".into(), sum: "test".into(), from: String::new(), at: None,
+        }]);
+        let mut store = crate::files::Store::open();
+        store.dir = root.join("store");
+        let variant = Variant { name: "release".into(), flavors: vec![], build_type: "release".into() };
+        let engine = Engine::open_in(project, lock, variant, ":app", Arc::new(store), root.join("out")).unwrap();
+        for beside in [false, true] {
+            let vital = crate::lint::Vital::for_test(":app", beside);
+            let (plan, _) = engine.checked_apk_plan(":app", false, Some(&vital)).unwrap();
+            let hilt_idx = plan.steps.iter().position(|s| s.name == ":app hilt").expect(":app hilt step");
+            let lint = plan.steps.iter().find(|s| s.name == ":app vital lint").expect(":app vital lint step");
+            assert!(lint.after.contains(&hilt_idx), "beside={beside}: :app vital lint must wait for :app hilt");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
