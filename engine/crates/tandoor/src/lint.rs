@@ -92,24 +92,44 @@ impl Prepared {
     }
 }
 
-/// Holds one invocation's result until the release command has reported it.
-/// A failure elsewhere in the plan can stop the scheduler before lint starts.
+/// Holds fatal release-build lint setup and its result so compilation runs
+/// inside the main APK/bundle plan instead of a serial pre-pass.
 pub struct Vital {
-    job: Prepared,
+    app: String,
+    tool: PathBuf,
+    sdk: PathBuf,
+    targets: Vec<String>,
+    features: Vec<String>,
+    extra_roots: Vec<String>,
+    offline: bool,
+    beside_shrink: bool,
     result: std::sync::OnceLock<Res>,
 }
 
 impl Vital {
+    pub fn extra_roots(&self) -> &[String] { &self.extra_roots }
+    pub fn beside_shrink(&self) -> bool { self.beside_shrink }
+
     pub fn check(&self, e: &Engine) -> Res {
         self.result.get_or_init(|| {
+            let app = e.module(&self.app)?;
+            let targets: Vec<&Module> = self.targets.iter().map(|p| e.module(p)).collect::<Res<_>>()?;
+            let features: Vec<&Module> = self.features.iter().map(|p| e.module(p)).collect::<Res<_>>()?;
+            let job = build_prepared(e, app, &self.tool, &self.sdk, &targets, &features, BTreeMap::new(), true, self.offline)?;
             let mut errors = vec![];
-            for r in self.job.run(e)?.0 {
+            for r in job.run(e)?.0 {
                 let text = r["text"].as_str().unwrap().trim();
                 if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
                 else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
             }
             if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
         }).clone()
+    }
+
+    /// Propagate a fatal lint error if lint already ran, without triggering
+    /// lint after an earlier compilation failure stopped the build.
+    pub fn failed(&self) -> Res {
+        self.result.get().cloned().unwrap_or(Ok(()))
     }
 }
 
@@ -119,17 +139,37 @@ fn beside_shrink(threads: usize, memory_mb: u32, commands: usize) -> bool {
     threads >= 4 && memory_mb >= 15 * 1024 && commands == 1
 }
 
+/// Predict how many invocations `plan_lint` will produce without compiling
+/// custom rule modules yet. Conservative when checks might differ.
+fn predicted_commands(e: &Engine, app: &Module, targets: &[&Module]) -> usize {
+    if targets.len() <= 1 || app.kind != ModuleKind::AndroidApplication { return targets.len().max(1); }
+    let mut checks = BTreeMap::new();
+    for &m in targets {
+        let Ok(set) = e.predicted_lint_checks(m) else { return targets.len(); };
+        checks.insert(m.path.clone(), set);
+    }
+    let plan = plan_lint(&e.p.root, app, targets, &checks);
+    usize::from(!plan.shared.is_empty()) + plan.separate.len()
+}
+
 pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res<Option<Vital>> {
     if !app.lint.check_release_builds || e.debuggable(app) { return Ok(None); }
-    let mode = if e.minified(app).unwrap_or(false) { Mode::BeforeShrink } else { Mode::Vital };
-    let check = Vital { job: prepare(e, app, mode, offline)?, result: Default::default() };
+    let setup = setup_lint(e, app, true, offline)?;
+    let minified = e.minified(app).unwrap_or(false);
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if beside_shrink(e.threads.min(cpus), crate::engine::machine_memory(), check.job.commands.len())
-        && mode == Mode::BeforeShrink {
-        return Ok(Some(check));
-    }
-    check.check(e)?;
-    Ok(None)
+    let commands = predicted_commands(e, app, &setup.targets);
+    let beside = minified && beside_shrink(e.threads.min(cpus), crate::engine::machine_memory(), commands);
+    Ok(Some(Vital {
+        app: app.path.clone(),
+        tool: setup.tool,
+        sdk: setup.sdk,
+        targets: setup.targets.iter().map(|m| m.path.clone()).collect(),
+        features: setup.features.iter().map(|m| m.path.clone()).collect(),
+        extra_roots: setup.rule_modules.iter().map(|m| m.path.clone()).collect(),
+        offline,
+        beside_shrink: beside,
+        result: Default::default(),
+    }))
 }
 
 enum Report { Module, Combined, Test }
@@ -232,11 +272,21 @@ fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { Full, Vital, BeforeShrink }
+enum Mode { Full, Vital }
 
-/// Build all classes and manifests that lint needs before scheduling its checks.
-fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared> {
-    let vital = mode != Mode::Full;
+struct LintSetup<'a> {
+    tool: PathBuf,
+    sdk: PathBuf,
+    targets: Vec<&'a Module>,
+    features: Vec<&'a Module>,
+    rule_modules: Vec<&'a Module>,
+    roots: Vec<&'a Module>,
+    tests: BTreeMap<&'a str, Vec<(Module, Vec<PathBuf>)>>,
+}
+
+/// Resolve tool, targets, custom rule modules, and fetch all lint artifacts
+/// before compilation starts.
+fn setup_lint<'a>(e: &'a Engine, app: &'a Module, vital: bool, offline: bool) -> Res<LintSetup<'a>> {
     let sdk = e.sdk_root_without_ndk()?;
     let version = std::env::var_os("TANDOOR_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
@@ -259,10 +309,12 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
         }
     }
     for m in &used { if let Some(n) = &m.lint.publish { rules.insert(n); } }
+    let mut rule_modules = vec![];
     let mut roots = vec![app];
     for n in rules {
         let m = e.module(n)?;
         if m.kind != ModuleKind::JvmLibrary { return Err(format!("{n}: lint checks need a JVM library")); }
+        rule_modules.push(m);
         roots.push(m);
     }
     // SDK lint resolves classes across modules in a single descriptor.
@@ -276,7 +328,7 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
             if m.dependencies_in(Scope::Unit, &v).next().is_some() {
                 if let Some(t) = e.p.module(&format!("{}@test", m.path)) {
                     let files = e.written(t);
-                    if !files.is_empty() { tests.entry(&m.path).or_insert_with(Vec::new).push((t.clone(), files)); }
+                    if !files.is_empty() { tests.entry(m.path.as_str()).or_insert_with(Vec::new).push((t.clone(), files)); }
                 }
             }
             if m.path == app.path && m.kind == ModuleKind::AndroidApplication &&
@@ -285,7 +337,7 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
                 t.path.push_str("@androidTest");
                 t.android.as_mut().unwrap().tested_app = Some(m.path.clone());
                 let files = e.written(&t);
-                if !files.is_empty() { tests.entry(&m.path).or_insert_with(Vec::new).push((t, files)); }
+                if !files.is_empty() { tests.entry(m.path.as_str()).or_insert_with(Vec::new).push((t, files)); }
             }
         }
     }
@@ -307,9 +359,30 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
     crate::solve::fetch(&e.p, &e.lock, lint_inputs, &e.store, offline)?;
     roots.extend(&features);
     roots.extend(used);
-    e.prepare_lint(app, &roots, mode)?;
+    Ok(LintSetup { tool, sdk, targets, features, rule_modules, roots, tests })
+}
+
+/// Build all classes and manifests that lint needs before scheduling its checks.
+fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared> {
+    let vital = mode != Mode::Full;
+    let setup = setup_lint(e, app, vital, offline)?;
+    e.prepare_lint(app, &setup.roots, mode)?;
+    build_prepared(e, app, &setup.tool, &setup.sdk, &setup.targets, &setup.features, setup.tests, vital, offline)
+}
+
+fn build_prepared<'a>(
+    e: &'a Engine,
+    app: &'a Module,
+    tool: &Path,
+    sdk: &Path,
+    targets: &[&'a Module],
+    features: &[&'a Module],
+    mut tests: BTreeMap<&'a str, Vec<(Module, Vec<PathBuf>)>>,
+    vital: bool,
+    offline: bool,
+) -> Res<Prepared> {
     let mut checks = BTreeMap::new();
-    for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
+    for &m in targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
     // Lint loads each registry once in an aggregate app analysis. An
     // isolated library may otherwise load an older, incompatible copy from
     // its own compile graph. Use the app's resolved AAR for that registry.
@@ -327,7 +400,7 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
             by_artifact
         };
         let resolved = rules(app, &checks[&app.path]);
-        for &m in &targets {
+        for &m in targets {
             if m.path == app.path { continue; }
             let local = checks.get_mut(&m.path).unwrap();
             for (id, jar) in rules(m, local) {
@@ -343,7 +416,7 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
     // Partition targets so compatible features and libraries share the
     // app's combined invocation while modules with incompatible baselines,
     // lint.xml, custom rules or CLI policies run in isolated reports.
-    let plan = plan_lint(&e.p.root, app, &targets, &checks);
+    let plan = plan_lint(&e.p.root, app, targets, &checks);
     let combined = plan.shared.len() > 1;
     let shared_set: BTreeSet<&str> = plan.shared.iter().map(String::as_str).collect();
     let linked: BTreeSet<&str> = if combined { shared_set.clone() } else { BTreeSet::new() };
@@ -371,12 +444,12 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
             e.notes.lock().unwrap().insert(note);
         }
     }
-    let baselines = dependency_baselines(&e.p.root, app, &targets)?;
+    let baselines = dependency_baselines(&e.p.root, app, targets)?;
     let mut production = String::new();
     let mut invocations = vec![];
-    for m in targets {
+    for &m in targets {
         let mut sources = if app.lint.ignore_test_sources || m.lint.ignore_test_sources { BTreeSet::new() } else { e.test_sources(m) };
-        let separate = tests.remove(&m.path).unwrap_or_default();
+        let separate = tests.remove(m.path.as_str()).unwrap_or_default();
         for (_, files) in &separate {
             for f in files { sources.remove(f); }
         }
@@ -392,15 +465,15 @@ fn prepare(e: &Engine, app: &Module, mode: Mode, offline: bool) -> Res<Prepared>
                 for file in ["project.xml", "results.xml", "results.sarif"] { files::remove(&out.join(file))?; }
             }
         } else {
-            invocations.push(e.lint_invocation(m, &xml, Report::Module, baselines.get(&m.path), &sdk, vital, offline)?);
+            invocations.push(e.lint_invocation(m, &xml, Report::Module, baselines.get(&m.path), sdk, vital, offline)?);
         }
         for (t, files) in separate {
             let xml = e.lint_module(&t, m, files.into_iter().collect(), mod_checks, &BTreeSet::new())?;
-            invocations.push(e.lint_invocation(&t, &xml, Report::Test, None, &sdk, false, offline)?);
+            invocations.push(e.lint_invocation(&t, &xml, Report::Test, None, sdk, false, offline)?);
         }
     }
-    if combined { invocations.insert(0, e.lint_invocation(app, &production, Report::Combined, None, &sdk, vital, offline)?); }
-    Ok(Prepared { tool, sdk, commands: invocations })
+    if combined { invocations.insert(0, e.lint_invocation(app, &production, Report::Combined, None, sdk, vital, offline)?); }
+    Ok(Prepared { tool: tool.to_path_buf(), sdk: sdk.to_path_buf(), commands: invocations })
 }
 
 fn escape(s: &str) -> String {
@@ -867,11 +940,8 @@ impl Engine {
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
             0.5, 50, || self.manifest(app));
-        // A release with fatal checks compiles here, before packaging sees
-        // the saved Kotlin steps. Standalone --vital keeps its usual loaders.
         match mode {
             Mode::Full => self.plan_compiler(&plan),
-            Mode::BeforeShrink => self.plan_shared_compiler(&plan, true),
             Mode::Vital => {}
         }
         let result = sched::run(&plan.steps, &Limits::new(self.threads, 2600), false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
@@ -903,6 +973,33 @@ impl Engine {
         }
         files::put(&jar, &android(zip::stored(&entries.into_iter().collect::<Vec<_>>()))?)?;
         Ok(jar)
+    }
+
+    fn predicted_lint_checks(&self, m: &Module) -> Res<BTreeSet<PathBuf>> {
+        let mut jars = BTreeSet::new();
+        for c in &m.lint.checks {
+            match c {
+                On::File(f) => { jars.insert(self.p.root.join(&m.dir).join(f)); }
+                On::Module(n) => { jars.insert(self.at(n).join("lint-checks.jar")); }
+                On::Library(_) if self.libs("lint", m).is_empty() => return Err(format!("{}: missing lint checks in tandoor.lock", m.path)),
+                _ => {}
+            }
+        }
+        for n in self.libs("lint", m) { jars.extend(self.lock.files(n, &self.store)?); }
+        for n in self.lint_inputs(m) {
+            if n.starts_with(':') {
+                if let Some(p) = &self.module(n)?.lint.publish { jars.insert(self.at(p).join("lint-checks.jar")); }
+                continue;
+            }
+            let paths = if let Some(f) = n.strip_prefix("./") { vec![self.p.root.join(f)] } else { self.lock.files(n, &self.store)? };
+            for f in paths.iter().filter(|f| f.extension().is_some_and(|x| x == "aar")) {
+                let zip = android(Archive::open(f))?;
+                if zip.find("lint.jar").is_some() {
+                    jars.insert(self.dir.join("lint-checks").join(format!("{}.jar", self.sum(n))));
+                }
+            }
+        }
+        Ok(jars)
     }
 
     fn lint_checks(&self, m: &Module) -> Res<BTreeSet<PathBuf>> {

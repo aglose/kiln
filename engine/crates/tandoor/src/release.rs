@@ -160,8 +160,41 @@ impl Engine {
         let step = format!("{} profile rules", app.path);
         self.keyed_or_restored(&step, hash([self.sums(&rules)?, self.program_sum(app)?, self.tool_sum("android")]), &[&out], || {
             let action = (|| -> Option<Action> { let mut k = self.jvm_action("profilerules")?; k.add("tools", ["android", "worker"].map(|t| self.tool_sum(t))); self.add_contents(&mut k, "rules", &rules)?; self.add_program(&mut k, app)?; Some(k.done()) })();
-            let (own, mods, jars) = self.program(app)?; let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for f in own.iter().chain(&mods).chain(&jars) { q = q.with("classes", s(f)); }
-            let hit = self.restore_or_run(&step, action.as_ref(), &self.at(&app.path), &["profile-rules.txt"], rules.iter().chain(&jars).map(PathBuf::as_path), || self.noted(q))?; Ok((vec![], hit))
+            let (own, mods, jars) = self.program(app)?;
+            let (_, libs) = self.parts(app)?;
+            let android_tool = self.tool("android")?;
+            let hit = self.restore_or_run(&step, action.as_ref(), &self.at(&app.path), &["profile-rules.txt"], rules.iter().chain(&jars).map(PathBuf::as_path), || {
+                let (r_jar, ext_jars) = jars.split_first().ok_or("missing R-all.jar")?;
+                if ext_jars.is_empty() {
+                    let mut q = Msg::step("profile").with("out", s(&out));
+                    for f in &android_tool { q = q.with("tool", s(f)); }
+                    for f in &rules { q = q.with("rules", s(f)); }
+                    for f in own.iter().chain(&mods).chain(&jars) { q = q.with("classes", s(f)); }
+                    return self.noted(q);
+                }
+                // External library JARs rarely change across clean builds or app edits.
+                // Cache their wildcard expansion in the shared store by rules and library hashes,
+                // then feed the exact expanded lines with the original rules for project classes.
+                let ext_key = hash([
+                    self.sums(&rules)?,
+                    hash(libs.iter().map(|l| self.sum(l))),
+                    self.tool_sum("android"),
+                ]);
+                let cached = self.shared("profile-rules", &ext_key, |d| {
+                    let mut q = Msg::step("profile").with("out", s(&d.join("rules.txt")));
+                    for f in &android_tool { q = q.with("tool", s(f)); }
+                    for f in &rules { q = q.with("rules", s(f)); }
+                    for f in ext_jars { q = q.with("classes", s(f)); }
+                    self.noted(q)?;
+                    Ok(())
+                })?.join("rules.txt");
+                let mut q = Msg::step("profile").with("out", s(&out));
+                for f in &android_tool { q = q.with("tool", s(f)); }
+                for f in &rules { q = q.with("rules", s(f)); }
+                q = q.with("rules", s(&cached));
+                for f in own.iter().chain(&mods).chain(std::iter::once(r_jar)) { q = q.with("classes", s(f)); }
+                self.noted(q)
+            })?; Ok((vec![], hit))
         })?; Ok(())
     }
     /// The profile as Android reads it, for the dex files as they are packed.
@@ -275,26 +308,51 @@ impl Engine {
         ))
     }
 
+    /// Scan pre-R8 runtime classes into the Compose stack-trace fragment.
+    /// Runs before R8 because none of its inputs depend on shrinking.
+    pub fn compose_groups(&self, app: &Module) -> Res {
+        let at = self.at(&app.path);
+        let out = at.join("compose-mapping.txt");
+        let key = hash([self.program_sum(app)?, self.tool_sum("compose-mapping")]);
+        let step = format!("{} compose groups", app.path);
+        self.keyed_or_restored(&step, key, &[&out], || {
+            let action = (|| -> Option<Action> {
+                let mut k = self.jvm_action("composegroups")?;
+                k.add("tools", ["compose-mapping", "worker"].map(|t| self.tool_sum(t)));
+                self.add_program(&mut k, app)?;
+                Some(k.done())
+            })();
+            let mut q = Msg::step("compose-mapping").with("out", s(&out)).with("threads", self.threads.to_string());
+            for jar in self.tool("compose-mapping")? { q = q.with("tool", s(&jar)); }
+            let mut inputs = vec![];
+            for of in std::iter::once(app).chain(self.features(app)?) {
+                let (own, mods, jars) = self.program(of)?;
+                for file in mods.iter().chain(&jars).chain(&own).filter(|f| f.exists()) {
+                    q = q.with("in", s(file));
+                    inputs.push(file.clone());
+                }
+            }
+            let hit = self.restore_or_run(&step, action.as_ref(), &at, &["compose-mapping.txt"], inputs.iter().map(PathBuf::as_path), || self.noted(q))?;
+            Ok((vec![], hit))
+        })?;
+        Ok(())
+    }
+
     /// Merge Compose group names into the complete R8/L8 map. Never append
     /// to a previous output, even when rerunning only this step.
     pub fn compose_mapping(&self, app: &Module) -> Res {
         let at = self.at(&app.path);
         let input = at.join("mapping-base.txt");
+        let compose = at.join("compose-mapping.txt");
         let out = at.join("mapping.txt");
-        let key = hash([self.program_sum(app)?, self.tool_sum("compose-mapping"),
-                        self.hashes.of(&input)?.to_hex().to_string()]);
+        let key = hash([
+            self.hashes.of(&input)?.to_hex().to_string(),
+            self.hashes.of(&compose)?.to_hex().to_string(),
+        ]);
         let step = format!("{} compose mapping", app.path);
-        self.keyed_or_restored(&step, key, &[&out], || {
-            let action = (|| -> Option<Action> { let mut k = self.jvm_action("composemapping")?; k.add("tools", ["compose-mapping", "worker"].map(|t| self.tool_sum(t))); self.add_program(&mut k, app)?; self.add_contents(&mut k, "mapping", std::slice::from_ref(&input))?; Some(k.done()) })();
-            let mut q = Msg::step("compose-mapping").with("mapping", s(&input)).with("out", s(&out));
-            for jar in self.tool("compose-mapping")? { q = q.with("tool", s(&jar)); }
-            for of in std::iter::once(app).chain(self.features(app)?) {
-                let (own, mods, jars) = self.program(of)?;
-                for file in mods.iter().chain(&jars).chain(&own).filter(|f| f.exists()) {
-                    q = q.with("in", s(file));
-                }
-            }
-            let hit = self.restore_or_run(&step, action.as_ref(), &at, &["mapping.txt"], [input.as_path()], || self.noted(q))?; Ok((vec![], hit))
+        self.keyed(&step, key, &[&out], || {
+            merge_compose_mapping(&input, &compose, &out)?;
+            Ok(vec![])
         })?;
         Ok(())
     }
@@ -302,7 +360,7 @@ impl Engine {
     /// Java's newer library classes for older Android versions: those that the application uses.
     pub fn used_desugaring(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let enabled = self.compose_mapping_enabled(app); let names = at.join(if enabled { "mapping-base.txt" } else { "mapping.txt" });
-        if !enabled { remove(&at.join("mapping-base.txt"))?; }
+        if !enabled { remove(&at.join("mapping-base.txt"))?; remove(&at.join("compose-mapping.txt"))?; }
         let (out, profile) = (at.join("dex-library"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
         let Some(config) = self.desugar_config(a)? else { remove(&out)?; remove(&profile)?; if small { fs::copy(&map, &names).map_err(err(&names))?; } return Ok(()) };
         let mut dex = vec![at.join(if small { "r8/dex" } else { "dex-all" })]; for f in self.features(app)? { dex.extend(self.feature_dex(app, f)?); } let sdk = self.sdk(a)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), enabled.to_string()]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
@@ -387,6 +445,94 @@ impl Engine {
         let id = match h.strip_prefix("ref: ") { None => h.to_string(), Some(r) => match fs::read_to_string(git.join(r)) { Ok(t) => t.trim().into(), Err(_) => return none("NO_VALID_GIT_FOUND") } }; format!("repositories {{\n  system: GIT\n  local_root_path: \"$PROJECT_DIR\"\n  revision: \"{id}\"\n}}\n")
     }
 }
+/// Merge an R8/L8 mapping with a pre-scanned Compose fragment while preserving
+/// `# pg_map_id` and recomputing `# pg_map_hash: SHA-256 ` over the normalized body.
+/// Matches `ComposeMapping.merge` byte for byte.
+fn merge_compose_mapping(source: &Path, compose: &Path, target: &Path) -> Res {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+    const HASH: &[u8] = b"# pg_map_hash: SHA-256 ";
+
+    let parent = target.parent().ok_or_else(|| format!("no parent for {}", target.display()))?;
+    fs::create_dir_all(parent).map_err(err(parent))?;
+    let tmp = target.with_file_name(format!(".{}.new", crate::files::unique()));
+    let write_merged = (|| -> Res {
+        let mut reader = BufReader::with_capacity(64 << 10, fs::File::open(source).map_err(err(source))?);
+        let mut file = fs::File::create_new(&tmp).map_err(err(&tmp))?;
+        let mut out = BufWriter::with_capacity(64 << 10, &mut file);
+        let mut offsets = Vec::new();
+        let mut pos = 0u64;
+        let mut digest = Sha256::new();
+        let mut in_header = true;
+        let mut raw = Vec::new();
+
+        // Match Java BufferedReader.readLine() semantics: split on \n, \r\n, or \r,
+        // and write each line terminated with \n.
+        let mut pending: Vec<u8> = Vec::new();
+        let next_line = |reader: &mut BufReader<fs::File>, raw: &mut Vec<u8>, pending: &mut Vec<u8>| -> Res<Option<Vec<u8>>> {
+            let buf = if !pending.is_empty() {
+                std::mem::take(pending)
+            } else {
+                raw.clear();
+                let n = reader.read_until(b'\n', raw).map_err(err(source))?;
+                if n == 0 { return Ok(None); }
+                if raw.last() == Some(&b'\n') { raw.pop(); }
+                if raw.last() == Some(&b'\r') { raw.pop(); }
+                std::mem::take(raw)
+            };
+            if let Some(cr) = buf.iter().position(|&b| b == b'\r') {
+                *pending = buf[cr + 1..].to_vec();
+                return Ok(Some(buf[..cr].to_vec()));
+            }
+            Ok(Some(buf))
+        };
+
+        while let Some(line) = next_line(&mut reader, &mut raw, &mut pending)? {
+            if in_header && line.starts_with(b"#") {
+                if line.starts_with(HASH) {
+                    out.write_all(HASH).map_err(err(&tmp))?;
+                    pos += HASH.len() as u64;
+                    offsets.push(pos);
+                    out.write_all(&[0u8; 64]).map_err(err(&tmp))?;
+                    pos += 64;
+                } else {
+                    out.write_all(&line).map_err(err(&tmp))?;
+                    pos += line.len() as u64;
+                }
+                out.write_all(b"\n").map_err(err(&tmp))?;
+                pos += 1;
+            } else {
+                in_header = false;
+                out.write_all(&line).map_err(err(&tmp))?;
+                out.write_all(b"\n").map_err(err(&tmp))?;
+                digest.update(&line);
+                digest.update(b"\n");
+            }
+        }
+        let compose_bytes = fs::read(compose).map_err(err(compose))?;
+        out.write_all(&compose_bytes).map_err(err(&tmp))?;
+        digest.update(&compose_bytes);
+        out.flush().map_err(err(&tmp))?;
+        drop(out);
+
+        if !offsets.is_empty() {
+            let hex = format!("{:x}", digest.finalize());
+            for offset in offsets {
+                file.seek(SeekFrom::Start(offset)).map_err(err(&tmp))?;
+                file.write_all(hex.as_bytes()).map_err(err(&tmp))?;
+            }
+            file.flush().map_err(err(&tmp))?;
+        }
+        drop(file);
+        fs::rename(&tmp, target).map_err(err(target))
+    })();
+    if let Err(e) = write_merged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// False if these rules may make R8 read or write another file, which no key would have. Rather too often than too seldom.
 pub fn self_contained(rules: &str) -> bool {
     const OTHER_FILES: [&str; 16] = ["include", "basedirectory", "injars", "outjars", "libraryjars", "applymapping", "obfuscationdictionary",
@@ -565,6 +711,31 @@ mod tests {
         assert!(!e.compose_mapping_enabled(app));
         assert_eq!(e.compose_mapping_diagnostic(app), None);
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn merge_compose_mapping_preserves_map_id_and_updates_sha256() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(crate::files::unique());
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("mapping-base.txt");
+        let compose = root.join("compose-mapping.txt");
+        let target = root.join("mapping.txt");
+        fs::write(
+            &source,
+            "# compiler: R8\r\n# pg_map_id: deadbeef\n# pg_map_hash: SHA-256 0000000000000000000000000000000000000000000000000000000000000000\r\ncom.example.App -> a.a:\r\n    void run() -> a",
+        ).unwrap();
+        let fragment = "ComposeStackTrace -> $$compose:\n    1:1:void Screen():10:10 -> m$1\n";
+        fs::write(&compose, fragment).unwrap();
+        merge_compose_mapping(&source, &compose, &target).unwrap();
+        let merged = fs::read_to_string(&target).unwrap();
+        let expected_body = format!("com.example.App -> a.a:\n    void run() -> a\n{fragment}");
+        let expected_hash = format!("{:x}", Sha256::digest(expected_body.as_bytes()));
+        let expected = format!(
+            "# compiler: R8\n# pg_map_id: deadbeef\n# pg_map_hash: SHA-256 {expected_hash}\n{expected_body}"
+        );
+        assert_eq!(merged, expected);
         fs::remove_dir_all(&root).unwrap();
     }
 }

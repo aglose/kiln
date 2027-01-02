@@ -69,9 +69,14 @@ impl Workers {
         if !stays && m.get("step") == Some("shrink") {
             // Shrink reserves the whole scheduler budget. Wait for the old
             // process to exit before granting the new one the same -Xmx.
-            let _slot = self.exclusive();
+            // Keep a healthy R8 JVM in the slot so post-R8 steps reuse it
+            // instead of starting a third cold JVM.
+            let mut slot = self.0.write().unwrap();
+            drop(slot.take());
             let r8 = start(true)?;
-            return Ok(r8.call(m));
+            let answer = r8.call(m);
+            if answer.is_ok() { *slot = Some(r8); }
+            return Ok(answer);
         }
         Ok(self.compiler(|| start(stays))?.call(m))
     }
@@ -236,6 +241,44 @@ mod tests {
             let modes: Vec<_> = starts.borrow().iter().map(|&(c2, _)| c2).collect();
             assert_eq!(modes, if stays { vec![true] } else { vec![false, true, false] });
         }
+        std::fs::remove_file(log).unwrap();
+    }
+
+    #[test]
+    fn one_shot_shrink_reuses_r8_worker_for_post_shrink_steps() {
+        let script = r#"
+            while read -r key id && read -r key step && read -r blank; do
+                printf 'id\t%s\nok\ttrue\n\n' "$id"
+            done
+        "#;
+        let log = std::env::temp_dir().join(crate::files::unique());
+        let gone = |pid: u32| !Command::new("kill").args(["-0", &pid.to_string()])
+            .stderr(Stdio::null()).status().unwrap().success();
+        let workers = Workers::default();
+        let starts = std::cell::RefCell::new(Vec::new());
+        let start = |c2| {
+            let mut pids = starts.borrow_mut();
+            if let Some(&(_, pid)) = pids.last() { assert!(gone(pid)); }
+            let w = Worker::start(Path::new("/bin/sh"), &["-c".into(), script.into()], "", &log).unwrap();
+            pids.push((c2, w.pid()));
+            Ok(w)
+        };
+        for step in ["kotlin", "profile", "shrink", "l8-shrink", "profile", "compose-mapping"] {
+            assert!(workers.request(Msg::step(step), false, start).unwrap().is_ok());
+        }
+        // Only two JVMs started: pre-R8 compiler and R8 (reused for post-R8 steps).
+        let modes: Vec<_> = starts.borrow().iter().map(|&(c2, _)| c2).collect();
+        assert_eq!(modes, vec![false, true]);
+        let r8_pid = starts.borrow()[1].1;
+        assert_eq!(workers.pid(), Some(r8_pid));
+        assert!(!gone(r8_pid));
+        // A second shrink still replaces the existing JVM exclusively.
+        assert!(workers.request(Msg::step("shrink"), false, start).unwrap().is_ok());
+        assert!(gone(r8_pid));
+        let modes: Vec<_> = starts.borrow().iter().map(|&(c2, _)| c2).collect();
+        assert_eq!(modes, vec![false, true, true]);
+        drop(workers);
+        assert!(gone(starts.borrow().last().unwrap().1));
         std::fs::remove_file(log).unwrap();
     }
 }
