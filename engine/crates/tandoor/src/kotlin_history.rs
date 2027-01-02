@@ -45,6 +45,8 @@ struct ResultFiles {
     compressed: bool,
     source: Option<edit::Source>,
     warnings: Vec<String>,
+    /// Kotlin's snapshot of these classes.
+    snap: Option<String>,
 }
 
 /// Include the ordered request (tools, options, sources, output locations and
@@ -162,6 +164,7 @@ impl ResultFiles {
             compressed,
             source: None,
             warnings: vec![],
+            snap: None,
         })
     }
 
@@ -256,15 +259,20 @@ impl History {
         }
     }
 
-    pub fn restore(&mut self, at: &Path, key: &str) -> Res<Option<Vec<String>>> {
+    /// Say which snapshot belongs to a result. Nothing to do if it was not kept.
+    pub fn snapshot(&mut self, key: &str, snap: String) {
+        if let Some(result) = self.recent.iter_mut().find(|r| r.key == key) { result.snap = Some(snap); }
+    }
+
+    pub fn restore(&mut self, at: &Path, key: &str) -> Res<Option<(Vec<String>, Option<String>)>> {
         let Some(index) = self.recent.iter().position(|r| r.key == key) else {
             return Ok(None);
         };
         let result = self.recent.remove(index).unwrap();
         result.restore(at)?;
-        let warnings = result.warnings.clone();
+        let found = (result.warnings.clone(), result.snap.clone());
         self.recent.push_back(result);
-        Ok(Some(warnings))
+        Ok(Some(found))
     }
 }
 
@@ -333,7 +341,7 @@ mod tests {
         assert!(h.restore(&at, "other").unwrap().is_none());
         remove(&at.join("ic")).unwrap();
         remove(&at.join("names")).unwrap();
-        assert_eq!(h.restore(&at, "first").unwrap().unwrap(), ["warning"]);
+        assert_eq!(h.restore(&at, "first").unwrap().unwrap().0, ["warning"]);
         assert!(!at.join("kotlin/Extra.class").exists());
         for path in ["kotlin/Graph.class", "ic/sub/.data", "names"] {
             assert_eq!(fs::read(at.join(path)).unwrap(), b"first");
@@ -482,7 +490,7 @@ mod tests {
         assert_eq!(h.recent.len(), 2);
         assert!(h.recent.iter().all(|r| r.compressed && r.size < LIMIT));
         remove(&at).unwrap();
-        assert_eq!(h.restore(&at, "first").unwrap().unwrap(), ["first"]);
+        assert_eq!(h.restore(&at, "first").unwrap().unwrap().0, ["first"]);
         assert_eq!(fs::read(at.join("kotlin/Graph.class")).unwrap(), b"first");
         assert_eq!(fs::read(at.join("names")).unwrap(), b"first");
         let cache = fs::read(at.join("ic/cache")).unwrap();

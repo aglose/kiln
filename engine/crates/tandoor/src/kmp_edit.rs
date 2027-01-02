@@ -365,6 +365,18 @@ fn with_facade(module: &[u8], package: &str, name: &str) -> Option<(bool, Vec<u8
     done.then_some((false, out))
 }
 
+/// Whether Kotlin's snapshot cannot tell the new classes from the old ones. Plain files have no inline functions, whose
+/// bodies it contains. A constant in a field may be private and is still not worth a closer look.
+fn same_snapshot(before: &BTreeMap<String, Vec<u8>>, temp: &Path) -> bool {
+    let constant = |b: &[u8]| b.windows(13).any(|w| w == b"ConstantValue");
+    let after: Vec<_> = crate::files::list_all(temp).into_iter().filter(|f| f.extension().is_some_and(|x| x == "class")).collect();
+    after.len() == before.len() && after.iter().all(|file| {
+        let (Some(old), Ok(new)) = (before.get(&crate::files::below(file, temp)), fs::read(file)) else { return false };
+        *old == new || !constant(old) && !constant(&new)
+            && matches!((crate::shape::class(old), crate::shape::class(&new)), (Ok(Some(a)), Ok(Some(b))) if a == b)
+    })
+}
+
 impl Engine {
     /// Remember that the outputs of this compile are complete, so that the next edit can build on them.
     pub fn plain_kmp_done(&self, at: &Path, r: &mut Rec, warnings: Vec<String>) {
@@ -402,12 +414,17 @@ impl Engine {
 
     /// Compile the files of the plan against all other classes of the module. After `None` the outputs are incomplete
     /// and only a whole compile can replace them. It also reports any diagnostic in its usual form.
-    pub fn plain_kmp_edit(&self, at: &Path, q: &Msg, r: &Rec, plan: &Plan, libraries: &str) -> Res<Option<Msg>> {
+    /// The flag says that Kotlin's snapshot of the old classes is also the one of the new classes.
+    pub fn plain_kmp_edit(&self, at: &Path, q: &Msg, r: &Rec, plan: &Plan, libraries: &str) -> Res<Option<(Msg, bool)>> {
         let classes = at.join("kotlin");
         let folder = |file: &str| r.frames[file].lines().next().unwrap().replace('.', "/");
         // The old declarations must not be found next to the new ones.
+        let mut before = BTreeMap::new();
         for file in &plan.files {
-            for old in facade(file).and_then(|f| parts(&classes.join(folder(file)), &f)).unwrap_or_default() { remove(&old)?; }
+            for old in facade(file).and_then(|f| parts(&classes.join(folder(file)), &f)).unwrap_or_default() {
+                before.insert(crate::files::below(&old, &classes), fs::read(&old).map_err(err(&old))?);
+                remove(&old)?;
+            }
         }
         let worker = self.worker()?;
         let temp = at.join(format!(".edit-{}", unique()));
@@ -426,8 +443,9 @@ impl Engine {
         let trial = worker.call(single);
         let done = trial.is_ok_and(|a| a.notes.is_empty() && a.msg.get("names-kept") == Some("true"))
             && self.publish_plain(&temp, &classes, r, plan)?;
+        let same = done && same_snapshot(&before, &temp);
         remove(&temp)?;
-        Ok(done.then(|| Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")).with("edit-session", session)))
+        Ok(done.then(|| (Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")).with("edit-session", session), same)))
     }
 
     fn publish_plain(&self, temp: &Path, classes: &Path, r: &Rec, plan: &Plan) -> Res<bool> {
@@ -470,6 +488,35 @@ mod tests {
 
     fn lines(code: &str) -> Option<Vec<String>> {
         frame(&format!("package a.b\nimport c.d\n\n{code}\n")).map(|f| f.lines().map(String::from).collect())
+    }
+
+    #[test]
+    fn a_snapshot_stays_only_if_no_other_module_can_see_the_edit() {
+        // A class with a text, which is either the value of a string or the name of an attribute.
+        let class = |name: u8, text: &[u8]| {
+            let mut b = b"\xca\xfe\xba\xbe\0\0\0=\0\x06\x01\0\x01".to_vec();
+            b.push(name);
+            b.extend(b"\x07\0\x01\x01\0\x10java/lang/Object\x07\0\x03\x01\0");
+            b.push(text.len() as u8);
+            b.extend(text);
+            b.extend(b"\0\x21\0\x02\0\x04\0\0\0\0\0\0\0\0");
+            b
+        };
+        let temp = std::env::temp_dir().join(unique());
+        let check = |old: &[(&str, Vec<u8>)], new: &[(&str, Vec<u8>)]| {
+            remove(&temp).unwrap();
+            for (name, bytes) in new { put(&temp.join(name), bytes).unwrap(); }
+            same_snapshot(&old.iter().map(|(n, b)| (n.to_string(), b.clone())).collect(), &temp)
+        };
+        let old = ("a/AKt.class", class(b'A', b"old"));
+        let new = ("a/AKt.class", class(b'A', b"new"));
+        assert!(check(&[old.clone()], &[new.clone(), ("META-INF/core.kotlin_module", vec![1])]));
+        assert!(!check(&[old.clone()], &[("a/AKt.class", class(b'B', b"old"))]));
+        assert!(!check(&[old.clone()], &[("a/AKt.class", class(b'A', b"ConstantValue"))]));
+        assert!(!check(&[old.clone()], &[new.clone(), ("a/AKt$f.class", class(b'C', b"new"))]));
+        assert!(!check(&[old.clone(), ("a/AKt$f.class", class(b'C', b"old"))], &[new]));
+        assert!(!check(&[], &[old]));
+        remove(&temp).unwrap();
     }
 
     #[test]
