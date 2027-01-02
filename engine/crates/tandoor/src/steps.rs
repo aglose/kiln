@@ -308,6 +308,12 @@ impl Engine {
             .filter(|o| o.key == rec.key && o.files == rec.files)
         {
             if check || intact(&dir, &step.outputs, &o.gives) {
+                if !check && step.attach == "classes" && !self.skip_incremental_index() {
+                    let id = format!("{} steps/{}", m.path, step.name);
+                    if self.ver(&id).is_none_or(|v| v.snap.is_empty() || v.classes.is_empty()) {
+                        self.look(&id, &dir, &self.kotlin_tools()?)?;
+                    }
+                }
                 return Ok(());
             }
         }
@@ -325,10 +331,11 @@ impl Engine {
                 return Err("step outputs differ from the declaration".into());
             }
             if step.attach == "classes" {
+                let tools = if self.skip_incremental_index() { crate::worker::Msg::default() } else { self.kotlin_tools()? };
                 self.look(
                     &format!("{} steps/{}", m.path, step.name),
                     &dir,
-                    &self.kotlin_tools()?,
+                    &tools,
                 )?;
             }
         }

@@ -284,8 +284,15 @@ impl Engine {
         let pseudo = self.pseudo_locales();
         let crunch = self.v.build_type != "debug"; // As in Gradle: it goes by the name.
         let sets: Vec<Vec<ResFile>> = dirs.iter().enumerate().map(|(i, d)| { let mut l = android(list_res(d))?; self.use_stripped(m, i, &mut l); Ok(l) }).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
+        let r_id = format!("{} R.jar", m.path);
         let mut r = Rec { key: hash([a.namespace.clone(), self.tool_sum("aapt2"), crunch.to_string(), pseudo.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
-        if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
+        if old.as_ref().is_some_and(|o| o.files == r.files) {
+            if !self.skip_incremental_index() && self.ver(&r_id).is_none_or(|v| v.snap.is_empty() || v.classes.is_empty()) {
+                let (snap, classes) = self.r_jar_index(&jar)?;
+                self.index(&r_id, &jar, &Msg::default(), Some(snap), classes)?;
+            }
+            return Ok(());
+        }
         let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let flat = at.join("res"); let mut parsed = vec![]; let mut jobs = vec![]; let mut want = BTreeSet::new();
         for (i, set) in sets.iter().enumerate() {
             let sy = android(tandoor_android::par_map(set, 2, parse_file))?; android(check_duplicates(&set.iter().zip(&sy).collect::<Vec<_>>()))?; parsed.extend(sy); let to = flat.join(i.to_string());
@@ -301,8 +308,13 @@ impl Engine {
             self.keep(&step, action.as_ref(), &at, &["res"], None, jobs.iter().map(|j| j.0.path.as_path()), []);
         }
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
-        let (snap, classes) = self.r_jar_index(&jar)?;
-        self.index(&format!("{} R.jar", m.path), &jar, &Msg::default(), Some(snap), classes)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        if self.skip_incremental_index() {
+            self.index(&r_id, &jar, &Msg::default(), None, None)?;
+        } else {
+            let (snap, classes) = self.r_jar_index(&jar)?;
+            self.index(&r_id, &jar, &Msg::default(), Some(snap), classes)?;
+        }
+        self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// Member-level Kotlin snapshot and class index of a generated `R.jar`, shared across builds in the store.
     fn r_jar_index(&self, jar: &Path) -> Res<(String, Option<(String, String)>)> {
@@ -942,7 +954,10 @@ impl Engine {
     fn hierarchy(&self, mods: &[&Module]) -> Res<String> {
         let mut k = vec![]; for m in mods { for p in ["kotlin", "javac", "kapt/classes"] { if let Some(v) = self.ver(&format!("{} {p}", m.path)) { k.push(self.supers(&v)?); } } } Ok(hash(k))
     }
-    pub fn supers(&self, v: &crate::engine::Ver) -> Res<String> { Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")]))) }
+    pub fn supers(&self, v: &crate::engine::Ver) -> Res<String> {
+        if v.classes.is_empty() { return Ok(format!("all:{}", v.all)); }
+        Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")])))
+    }
     /// The classes R of an application, or those that a feature of it brings along.
     pub fn r_dex(&self, app: &Module, of: &Module) -> Res {
         let step = format!("{} R dex", of.path);

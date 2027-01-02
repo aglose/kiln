@@ -163,11 +163,16 @@ class CleanRace(unittest.TestCase):
                 if step == "fetched":
                     raise race.Failed("verification failed")
 
+            def sdk(*args):
+                self.assertEqual(json.loads((root / "begin.json").read_text())[:3], ["tandoor", "1", "usual"])
+                events.append(("sdk", *args))
+
             with patch.dict("os.environ", APP="kotlinconf", CASE="debug", GITHUB_ENV=str(root / "env")), patch.multiple(
                 race, RACE=root, HOME=root / "home", STORE=root / "store", NOTHING=root / "nothing",
                 gradle_home=lambda: root / "gradle", stop_all=lambda: None, fresh=lambda tool: None,
-                reset_sdk=lambda: None, settle=lambda: None, engine_install=install,
-                install_sdk=lambda packages: events.append("sdk"), build=lambda *args: self.fail("unverified build")
+                reset_sdk=lambda: None, settle=lambda: None, engine_install=install, sdk_install=sdk,
+                install_sdk=lambda packages: self.fail("Tandoor arm should use sdk_packages.py"),
+                build=lambda *args, **kwargs: self.fail("unverified build")
             ):
                 race.begin("tandoor", "1", "usual")
                 (root / "store/files").mkdir(parents=True)
@@ -175,7 +180,63 @@ class CleanRace(unittest.TestCase):
                 with self.assertRaisesRegex(race.Failed, "verification failed"):
                     race.finish("tandoor", "1", "usual")
                 race.begin("gradle", "1", "usual")
-            self.assertEqual(events, ["fetch", "restore", "sdk", "fetched"])
+            self.assertEqual(events, [
+                ("sdk", "--start", *race.SDK["kotlinconf"]),
+                "fetch",
+                "restore",
+                ("sdk", "--finish"),
+                "fetched",
+            ])
+
+    def test_tandoor_overlaps_sdk_and_ndk_while_gradle_stays_serial(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            events = []
+            build_envs = []
+
+            def fake_build(tool, offline, settings=None, extra_env=None, **options):
+                events.append(("build", tool, offline))
+                build_envs.append((tool, extra_env))
+                return "{}", dict(seconds=1.0, used_mib=100, cpu_seconds=1.0)
+
+            with patch.dict("os.environ", APP="homesafe", CASE="lint", GITHUB_ENV=str(root / "env"),
+                            RUNNER_INDEX="0", ENGINE_COMMIT="e", GITHUB_SHA="s", GITHUB_RUN_ID="1"), patch.multiple(
+                race, RACE=root, HOME=root / "home", STORE=root / "store", NOTHING=root / "nothing",
+                gradle_home=lambda: root / "gradle", stop_all=lambda: None, fresh=lambda tool: None,
+                reset_sdk=lambda: None, settle=lambda: None,
+                engine_install=lambda step: events.append(("engine", step)),
+                sdk_install=lambda *args: events.append(("sdk", *args)),
+                install_sdk=lambda packages: events.append(("gradle_sdk", list(packages))),
+                build=fake_build, keep=lambda tool, output: dict(result="abc"),
+                check=lambda env: [], write=lambda rows, kind: None,
+                environment=lambda tool: {}
+            ):
+                race.begin("tandoor", "1", "usual")
+                (root / "store/files").mkdir(parents=True)
+                events.append("restore")
+                race.finish("tandoor", "1", "usual")
+
+                race.begin("gradle", "1", "usual")
+                (root / "gradle/caches/modules-2").mkdir(parents=True)
+                events.append("gradle_restore")
+                race.finish("gradle", "1", "usual")
+
+            self.assertEqual(events, [
+                ("sdk", "--start", *race.SDK["homesafe"], race.LINT_SDK),
+                ("engine", "fetch"),
+                "restore",
+                ("sdk", "--finish", "--later", "ndk;"),
+                ("engine", "fetched"),
+                ("build", "tandoor", False),
+                ("sdk", "--finish"),
+                "gradle_restore",
+                ("gradle_sdk", list(race.SDK["homesafe"])),
+                ("build", "gradle", False),
+            ])
+            self.assertEqual(build_envs, [
+                ("tandoor", {"TANDOOR_SDK_ARRIVING": str(root / "sdk-arriving/packages")}),
+                ("gradle", None),
+            ])
 
     def test_a_filled_store_has_the_layout_of_a_store(self):
         with TemporaryDirectory() as folder:
