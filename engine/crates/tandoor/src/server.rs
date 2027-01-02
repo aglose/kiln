@@ -4,7 +4,7 @@
 //! that start with `o` (output), `e` (error) or `x` (the exit code, last). To a client with another program or another environment it says `n` and ends,
 //! so that nothing old answers for something new and no old process stays behind.
 use crate::engine::{hash, Engine, Res};
-use std::{fs, io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{fs, io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{mpsc::RecvTimeoutError, Arc, Mutex}, time::{Duration, Instant}};
 
 /// It ends by itself after this long without work.
 const IDLE: Duration = Duration::from_secs(3 * 60 * 60);
@@ -94,15 +94,22 @@ pub fn serve(root: &Path, run: impl Fn(&[String], &mut Option<Engine>, &Out) -> 
     let at = socket(root).ok_or("there is no private folder for the socket")?; if UnixStream::connect(&at).is_ok() { return Ok(()); } let _ = fs::remove_file(&at); let l = UnixListener::bind(&at).map_err(|e| format!("{}: {e}", at.display()))?;
     // Since when nothing is asked, and how many commands are waiting or at work.
     let last = Arc::new(Mutex::new((Instant::now(), 0usize))); let (tx, rx) = std::sync::mpsc::channel::<(UnixStream, Vec<String>)>();
-    { let (last, at) = (last.clone(), at.clone()); std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(60)); let g = last.lock().unwrap(); if g.1 == 0 && g.0.elapsed() > IDLE { let _ = fs::remove_file(&at); std::process::exit(0); } }); }
+    { let (last, at) = (last.clone(), at.clone()); std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(60)); let g = last.lock().unwrap(); if g.1 == 0 && g.0.elapsed() > IDLE { crate::archive::stop(); let _ = fs::remove_file(&at); std::process::exit(0); } }); }
     { let (last, at) = (last.clone(), at.clone()); std::thread::spawn(move || for s in l.incoming() {
         let Ok(mut s) = s else { continue }; let mut args = vec![]; for l in BufReader::new(&s).lines() { match l { Ok(l) if !l.is_empty() => args.push(l), _ => break } } if args.len() < 3 { continue; }
         // The compilers end as soon as nobody speaks to them any more, and what a build had begun is on disk.
-        if args[2] == "stop" { let _ = fs::remove_file(&at); let _ = s.write_all(b"x0\n"); std::process::exit(0); }
+        if args[2] == "stop" { crate::archive::stop(); let _ = fs::remove_file(&at); let _ = s.write_all(b"x0\n"); std::process::exit(0); }
         let mut g = last.lock().unwrap(); if g.1 > 0 { let _ = s.write_all(b"ewaiting for the build that is running (`tandoor stop` ends it)\n"); } g.1 += 1; drop(g); if tx.send((s, args)).is_err() { return; }
     }); }
     let mut e: Option<Engine> = None;
-    for (mut s, mut args) in rx {
+    loop {
+        let next = if e.as_ref().is_some_and(Engine::wants_archive) { rx.recv_timeout(crate::archive::QUIET) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        let (mut s, mut args) = match next {
+            Ok(next) => next,
+            Err(RecvTimeoutError::Timeout) => { e.as_ref().unwrap().make_archive(); let Ok(next) = rx.recv() else { break }; next }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        crate::archive::stop();
         let who = args.remove(0); let env = args.remove(0); if who != me { let _ = fs::remove_file(&at); drop(e); let _ = s.write_all(b"n\n"); return Ok(()); }
         tandoor_xdl::outside::use_environment(serde_json::from_str(&env).ok());
         let w = Arc::new(Mutex::new(s)); let out: Out = { let w = w.clone(); Arc::new(move |k, t| { let mut b = String::new(); for l in t.lines() { b.push(k); b.push_str(l); b.push('\n'); } let _ = w.lock().unwrap().write_all(b.as_bytes()); }) };

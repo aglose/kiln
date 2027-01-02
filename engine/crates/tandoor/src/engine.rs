@@ -125,6 +125,7 @@ struct Compiler {
     kotlin: Mutex<KotlinPlan>,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
+    training: Mutex<Option<crate::archive::Training>>,
 }
 
 pub struct VariantState {
@@ -441,9 +442,13 @@ impl Engine {
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Tandoor that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
-            remove(&from)
-        })
+            // Java can save loaded classes only if they came from a jar.
+            let entries = crate::files::list(d, &|n| n.ends_with(".class")).into_iter().map(|f| Ok((crate::files::below(&f, d), fs::read(&f).map_err(err(&f))?))).collect::<Res<Vec<_>>>()?;
+            write(&d.join("worker.jar"), &android(tandoor_android::zip::stored(&entries))?)?;
+            remove(&from)?; remove(&d.join("tandoor"))
+        }).map(|d| d.join("worker.jar"))
     }
+    pub(crate) fn training(&self) -> &Mutex<Option<crate::archive::Training>> { &self.compiler.training }
     pub fn heap(&self) -> &str {
         self.compiler.heap.get_or_init(|| settings::given_heap().unwrap_or_else(|| settings::Machine::here().heap(self.p.modules.iter().filter(|m| !m.is_synthetic()).count())))
     }
@@ -502,8 +507,8 @@ impl Engine {
 
     fn start_worker(&self, shrink: bool, r8: &[&str]) -> Res<Worker> {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
-        let heap = self.heap(); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
-        o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
+        let heap = self.heap(); let mut o: Vec<String> = ["-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
+        o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         if !self.lock.list("tool kapt").is_empty() {
             for part in ["api", "code", "comp", "file", "jvm", "main", "model", "parser", "processing", "tree", "util"] {
                 o.push(format!("--add-opens=jdk.compiler/com.sun.tools.javac.{part}=ALL-UNNAMED"));
@@ -511,11 +516,19 @@ impl Engine {
         }
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
-        if shrink { self.finish_compiler_plan(); }
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        let given = std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default();
+        // R8 has a process of its own, without the compilers.
+        let (archive, training) = if shrink && !stays { Default::default() } else { crate::archive::options(&self.store.dir, &self.java, &o, heap, &cp.join(":"), &given) };
+        *self.compiler.training.lock().unwrap() = training;
+        // Archived classes start none of the collections that class data used to. Without those the young generation grew from 250 to
+        // 700 MB in a session of small edits, each in memory that it had not touched before, and took up to a tenth longer on macOS.
+        if stays && archive.iter().any(|x| x.starts_with("-XX:SharedArchiveFile=")) { o.extend(["-XX:GCTimeRatio=19", "-XX:NewSize=256m"].map(String::from)); }
+        o.extend(archive); o.extend([format!("-Xmx{heap}"), format!("-Didea.home.path={}", self.dir.display())]);
+        if shrink { self.finish_compiler_plan(); }
         o.extend(worker_jit(stays, shrink, self.kotlin_plan()).iter().copied().map(String::from));
         o.extend(r8.iter().copied().map(String::from));
-        o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
+        o.extend(given.split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
         for dir in self.compiler.dirs.lock().unwrap().iter() {
             write(&dir.join("worker.pid"), w.pid().to_string().as_bytes())?;
@@ -548,8 +561,9 @@ impl Engine {
         let r8 = if !stays && m.get("step") == Some("shrink") {
             r8_jit(settings::Machine::here(), self.threads, self.step_memory(), &m)
         } else { &[] };
+        let compile = (stays && m.get("step") == Some("kotlin")).then(|| m.clone());
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2, r8))? {
-            Ok(a) => Ok(a),
+            Ok(a) => { if let Some(q) = compile { self.remember_compile(&q); } Ok(a) }
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
     }

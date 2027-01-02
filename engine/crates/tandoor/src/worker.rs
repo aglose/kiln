@@ -78,7 +78,7 @@ impl Workers {
 }
 
 type Waiting = Arc<Mutex<(HashMap<u64, mpsc::Sender<Msg>>, bool)>>;
-pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<ChildStdin>, waiting: Waiting, next: std::sync::atomic::AtomicU64 }
+pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<Option<ChildStdin>>, waiting: Waiting, next: std::sync::atomic::AtomicU64 }
 impl Worker {
     pub fn start(java: &Path, options: &[String], class_path: &str, log: &Path) -> io::Result<Worker> {
         // Options from the environment would change what the compilers do without anyone seeing it.
@@ -88,7 +88,7 @@ impl Worker {
     pub fn run(command: &mut Command, log: &Path) -> io::Result<Worker> {
         let mut child = tandoor_android::own_pipes_only(command).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(std::fs::File::create(log)?).spawn()?;
-        let input = Mutex::new(child.stdin.take().unwrap()); let out = child.stdout.take().unwrap(); let waiting: Waiting = Default::default(); let w = waiting.clone();
+        let input = Mutex::new(child.stdin.take()); let out = child.stdout.take().unwrap(); let waiting: Waiting = Default::default(); let w = waiting.clone();
         std::thread::spawn(move || {
             let mut cur = Msg::default();
             for l in BufReader::with_capacity(1 << 16, out).lines() {
@@ -137,7 +137,7 @@ impl Worker {
         };
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let (tx, rx) = mpsc::channel(); let mut b = vec![]; m.write(id, &mut b);
         { let mut g = self.waiting.lock().unwrap(); if g.1 { return Err(gone()); } g.0.insert(id, tx); }
-        { let mut i = self.input.lock().unwrap(); if i.write_all(&b).and_then(|_| i.flush()).is_err() { return Err(gone()); } }
+        { let mut i = self.input.lock().unwrap(); if i.as_mut().is_none_or(|i| i.write_all(&b).and_then(|_| i.flush()).is_err()) { return Err(gone()); } }
         let msg = match timeout {
             Some(end) => rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).map_err(|_| gone())?,
             None => rx.recv().map_err(|_| gone())?,
@@ -148,7 +148,20 @@ impl Worker {
         Ok(Answer { msg, notes })
     }
 }
-impl Worker { pub fn pid(&self) -> u32 { self.child.lock().unwrap().id() } }
+impl Worker {
+    pub fn pid(&self) -> u32 { self.child.lock().unwrap().id() }
+    pub fn kill(&self) { let mut c = self.child.lock().unwrap(); let _ = c.kill(); let _ = c.wait(); }
+    /// No more requests: waits until the process has ended by itself, and says whether it was content. `kill` still works meanwhile.
+    pub fn finish(&self) -> bool {
+        // Its input ends when nobody holds it any more.
+        if self.input.lock().unwrap().take().is_none() { return false; }
+        loop {
+            if let Ok(None) = self.child.lock().unwrap().try_wait() {} else { break }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        self.child.lock().unwrap().wait().is_ok_and(|s| s.success())
+    }
+}
 impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap(); let _ = c.kill(); let _ = c.wait(); } }
 
 #[cfg(test)]
