@@ -781,12 +781,12 @@ def finish(tool, pair, cache):
 
     def mark(name):
         marks.append((name, time.time() - start - sum(t for _, t in marks)))
-    downloads = gradle_home() / "caches/modules-2" if tool == "gradle" else STORE / "files"
-    if downloads.is_dir() != (cache == "usual"):
-        raise Failed("the cache was not in the state that this build is for")
-    packages = sdk_packages(tool)
-    later = tool == "tandoor" and any(p.startswith("ndk;") for p in packages)
     try:
+        downloads = gradle_home() / "caches/modules-2" if tool == "gradle" else STORE / "files"
+        if downloads.is_dir() != (cache == "usual"):
+            raise Failed("the cache was not in the state that this build is for")
+        packages = sdk_packages(tool)
+        later = tool == "tandoor" and any(p.startswith("ndk;") for p in packages)
         if tool == "gradle":
             install_sdk(packages)
             mark("sdk")

@@ -1082,7 +1082,7 @@ impl Engine {
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
             if modified.is_empty() && removed.is_empty() {
-                if o.saw == r.saw {
+                let ensure_indexed = || -> Res {
                     let id = if emit { &abi_id } else { &step };
                     if !skip_index && self.ver(id).is_none_or(|v| v.snap.is_empty() || (!emit && v.classes.is_empty())) {
                         let tools = self.kotlin_tools()?;
@@ -1092,6 +1092,10 @@ impl Engine {
                             self.index(&step, &out, &tools, None, None)?;
                         }
                     }
+                    Ok(())
+                };
+                if o.saw == r.saw {
+                    ensure_indexed()?;
                     let ran = self.ran.lock().unwrap();
                     if let Some(dep) = r.saw.iter().filter_map(|(id, _)| id.strip_suffix(" abi.jar"))
                         .find(|dep| ran.contains_key(&format!("{dep} kotlin"))) {
@@ -1110,6 +1114,7 @@ impl Engine {
                     }
                     let evidence = crate::why::kotlin(o, &r, &names, ns);
                     if !names.any(ns) {
+                        ensure_indexed()?;
                         self.skipped.lock().unwrap().insert(step.clone(), evidence);
                         // The compiler didn't run. Preserve the source fingerprints
                         // and cache digest alongside the last compiled snapshots.
@@ -1680,6 +1685,7 @@ impl Engine {
             k.add(part, l);
         }
         let config = k.clone().done().key;
+        if r.saw.iter().any(|(_, v)| v.snap.is_empty()) { return Ok((None, None, config)); }
         // Keep every input, including module order, in the prefix. A hint supplies
         // only the old snapshot names, never the key of a different compilation.
         let Some(base) = self.sources_and_libraries(k, c, src, r, |_| String::new()) else { return Ok((None, None, config)) };
@@ -1693,6 +1699,7 @@ impl Engine {
         Ok((Some(action), reuse.then_some(base), config))
     }
     fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
+        if r.saw.iter().any(|(_, v)| v.classes.is_empty()) { return None; }
         let mut k = self.jvm_action("javac")?;
         // The classpath snapshot bundled with javac output is Kotlin's.
         k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
@@ -2039,6 +2046,30 @@ fn files_in_the_options_of_plugins() {
         assert!(!named_files(&format!("conf={other}")).1, "{other}");
     }
     remove(&d).unwrap();
+}
+
+#[test]
+fn unindexed_dependency_versions_disable_action_cache_keys() {
+    let root = std::env::temp_dir().join(format!("tandoor-unindexed-action-{}", crate::files::unique()));
+    let out = root.join("out");
+    crate::files::write(&root.join("tandoor.xdl"), b"project { name \"demo\", tools { kotlin \"2.5.0\" } }\n").unwrap();
+    crate::files::write(&root.join("lib/tandoor.xdl"), b"jvmLibrary {}\n").unwrap();
+    crate::files::write(&root.join("lib/src/main/kotlin/A.kt"), b"fun a() = 1\n").unwrap();
+    let p = tandoor_xdl::load(&root, &[]).unwrap();
+    let m = p.module(":lib").unwrap().clone();
+    let v = m.variants().remove(0);
+    let store = std::sync::Arc::new(crate::files::Store::open());
+    let e = Engine::open_in(p, crate::lock::Lock::default(), v, ":lib", store, out).unwrap();
+    let c = Path_ { jars: vec![], libs: vec![], saw: vec![], key: "k".into() };
+    let src = vec![root.join("lib/src/main/kotlin/A.kt")];
+    let mut files = BTreeMap::new();
+    files.insert(s(&src[0]), "deadbeef".into());
+    let unindexed = Ver { all: "abc".into(), snap: String::new(), classes: String::new() };
+    let r = Rec { key: "k".into(), files, saw: vec![(":dep kotlin".into(), unindexed)], ..Default::default() };
+    let (action, base, _) = e.kotlin_action(&m, &Msg::default(), &c, &src, &r, false).unwrap();
+    assert!(action.is_none() && base.is_none());
+    assert!(e.javac_action(&[], &c, &src, &r).is_none());
+    remove(&root).unwrap();
 }
 /// The Compose compiler also writes to the folder that such an option names.
 fn writes_reports(option: &str) -> bool { option.contains(":reportsDestination=") || option.contains(":metricsDestination=") }

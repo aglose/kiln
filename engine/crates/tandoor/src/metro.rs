@@ -588,6 +588,7 @@ impl Engine {
         let changed: Vec<&String> = new.files.iter().filter(|(f, h)| old.files.get(*f) != Some(*h)).map(|x| x.0).collect();
         if old.key != new.key || !old.files.keys().eq(new.files.keys())
             || !old.saw.iter().map(|(id, _)| id).eq(new.saw.iter().map(|(id, _)| id))
+            || old.saw.iter().chain(&new.saw).any(|(_, v)| v.snap.is_empty())
             || old.compiled.len() != new.compiled.len()
             || changed.iter().any(|f| !new.frames.contains_key(*f) || old.frames.get(*f) != new.frames.get(*f)) { return Ok(None); }
         let Ok(bytes) = fs::read(at.join("names")) else { return Ok(None) };
